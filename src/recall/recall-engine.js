@@ -2,7 +2,7 @@
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
 import { embedTexts, rerankDocuments } from '../ai/llm-client.js';
-import { isUserManuallyHidden } from '../core/hide-manager.js';
+import { isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection } from '../core/prompt-assembler.js';
 import {
   getEffectiveKeepVisible,
@@ -91,9 +91,7 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
 
 function canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) {
   if (!ep || (ep.endTurn ?? ep.startTurn) > currentTurn) return false;
-  for (let turn = ep.startTurn; chat && turn <= (ep.endTurn ?? ep.startTurn); turn++) {
-    if (isUserManuallyHidden(chat[turn])) return false;
-  }
+  if (chat && isEpisodeManuallyHidden(ep, chat)) return false;
   const isHiddenFloor = Boolean(chat?.[ep.startTurn]?.is_system);
   return isHiddenFloor || ep.pinned || Boolean(ep.hook && !ep.hookResolved) || ep.startTurn < visibleStartTurn;
 }
@@ -450,7 +448,11 @@ export class RecallCoordinator {
       this.startPrefetch(params);
       result = await this.inflightPrefetch.promise;
     }
-    if (this.revision !== revision || (result && result !== this.lastCommit)) return null;
+    if (this.revision !== revision) return null;
+    if (result && result !== this.lastCommit) {
+      setPromptFn?.('');
+      return null;
+    }
     if (!result) {
       setPromptFn?.('');
       return null;

@@ -227,13 +227,13 @@ ${sliceText}
   ];
 }
 
-export function collectEligibleTurnsInRange(chat, startTurn, endTurn) {
+export function collectEligibleTurnsInRange(chat, startTurn, endTurn, { includeHidden = false } = {}) {
   const out = [];
   if (!Array.isArray(chat)) return out;
   const hi = Math.min(chat.length - 1, endTurn);
   for (let i = Math.max(0, startTurn); i <= hi; i++) {
     const msg = chat[i];
-    if (isEligibleForMemory(msg)) {
+    if (isEligibleForMemory(msg, { includeHidden })) {
       out.push({ turn: i, msg });
     }
   }
@@ -253,6 +253,8 @@ export async function extractRangeIntoLedger({
   charName,
   cardBrief,
   verifyStillCurrent = () => true,
+  includeHidden = false,
+  isMidRangeRepair = false,
   signal,
 }) {
   signal?.throwIfAborted();
@@ -263,10 +265,12 @@ export async function extractRangeIntoLedger({
   for (let turn = startTurn; turn <= endTurn; turn++) {
     if (!chat[turn]) throw new Error('抽取范围包含未加载楼层');
   }
-  const slice = collectEligibleTurnsInRange(chat, startTurn, endTurn);
+  const slice = collectEligibleTurnsInRange(chat, startTurn, endTurn, { includeHidden });
   if (slice.length === 0) {
-    ledger.lastExtractedTurn = Math.max(ledger.lastExtractedTurn, endTurn);
-    return { skipped: true };
+    if (!isMidRangeRepair) {
+      ledger.lastExtractedTurn = Math.max(ledger.lastExtractedTurn, endTurn);
+    }
+    return { skipped: true, eligibleCount: 0, episodesCount: 0, factsCount: 0 };
   }
 
   const messages = buildExtractionMessages(ledger, slice, {
@@ -291,8 +295,15 @@ export async function extractRangeIntoLedger({
       lastErr = err;
       continue;
     }
-    const applied = applyExtractionBatch(ledger, parsed, { startTurn, endTurn });
-    return { skipped: false, parsed, applied };
+    const applied = applyExtractionBatch(ledger, parsed, { startTurn, endTurn, isMidRangeRepair });
+    return {
+      skipped: false,
+      eligibleCount: slice.length,
+      episodesCount: applied.createdEpisodes.length,
+      factsCount: applied.createdFacts.length,
+      parsed,
+      applied,
+    };
   }
   throw lastErr || new Error('后勤抽取失败');
 }

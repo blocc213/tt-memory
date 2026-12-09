@@ -381,11 +381,13 @@ export function applyRpgPatch(ledger, patch) {
  * Applies one incremental extraction batch [startTurn..endTurn] onto ledger,
  * recording a compact undo checkpoint so swipe/delete can roll back cleanly.
  */
-export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn }) {
+export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, isMidRangeRepair = false }) {
   if (!Number.isInteger(endTurn) || endTurn < 0) {
     throw new Error(`Invalid endTurn: ${endTurn}`);
   }
 
+  const prevWatermark = ledger.lastExtractedTurn;
+  const isHistoricalRepair = Boolean(isMidRangeRepair);
   const snapshot = {
     scene: cloneJson(ledger.scene),
     aliases: cloneJson(ledger.aliases),
@@ -401,7 +403,7 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn })
     }
   }
 
-  if (extraction?.scene && typeof extraction.scene === 'object') {
+  if (!isHistoricalRepair && extraction?.scene && typeof extraction.scene === 'object') {
     const sc = extraction.scene;
     if (typeof sc.timeAndPlace === 'string' && sc.timeAndPlace.trim()) {
       ledger.scene.timeAndPlace = sc.timeAndPlace.trim();
@@ -437,15 +439,17 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn })
       ])).slice(0, 12);
       ledger.dossiers[name] = {
         name,
-        summary: typeof d.summary === 'string' && d.summary.trim() ? d.summary.trim() : prev.summary,
+        summary: (!isHistoricalRepair || endTurn >= (prev.updatedAtTurn ?? -1)) && typeof d.summary === 'string' && d.summary.trim()
+          ? d.summary.trim()
+          : prev.summary,
         tags: mergedTags,
-        updatedAtTurn: endTurn,
+        updatedAtTurn: isHistoricalRepair ? (prev.updatedAtTurn ?? endTurn) : endTurn,
       };
     }
   }
 
   const createdFacts = [];
-  if (Array.isArray(extraction?.facts)) {
+  if (!isHistoricalRepair && Array.isArray(extraction?.facts)) {
     for (const f of extraction.facts) {
       const created = applyFactUpdate(ledger, f, endTurn);
       if (created) createdFacts.push(created);
@@ -509,21 +513,25 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn })
     }
   }
 
-  if (extraction?.rpgPatch && typeof extraction.rpgPatch === 'object') {
+  if (!isHistoricalRepair && extraction?.rpgPatch && typeof extraction.rpgPatch === 'object') {
     applyRpgPatch(ledger, extraction.rpgPatch);
   }
 
-  ledger.undoLog.push({
-    prevLastExtractedTurn: ledger.lastExtractedTurn,
-    startTurn,
-    endTurn,
-    snapshot,
-  });
-  if (ledger.undoLog.length > 60) {
-    ledger.undoLog.splice(0, ledger.undoLog.length - 60);
+  if (isMidRangeRepair && endTurn <= prevWatermark) {
+    // Mid-history repair: avoid pushing out-of-order endTurn onto sequential tail undoLog
+    ledger.indexMeta.rebuild = true;
+  } else {
+    ledger.undoLog.push({
+      prevLastExtractedTurn: prevWatermark,
+      startTurn,
+      endTurn,
+      snapshot,
+    });
+    if (ledger.undoLog.length > 60) {
+      ledger.undoLog.splice(0, ledger.undoLog.length - 60);
+    }
+    ledger.lastExtractedTurn = Math.max(prevWatermark, endTurn);
   }
-
-  ledger.lastExtractedTurn = Math.max(ledger.lastExtractedTurn, endTurn);
   ledger.indexMeta.dirty = true;
 
   return { createdFacts, createdEpisodes };
@@ -551,38 +559,30 @@ export function rollbackLedgerToTurn(ledger, targetTurn) {
   const missingCheckpoint = ledger.lastExtractedTurn > targetTurn && (
     restoredSnapshot ? newLastTurn > targetTurn : !ledger.undoLog.length
   );
-  if (missingCheckpoint) {
-    ledger.episodes = [];
-    ledger.facts = [];
-    ledger.scene = createEmptySceneState();
-    ledger.aliases = {};
-    ledger.dossiers = {};
-    ledger.rpg = createEmptyRpgState();
-    ledger.undoLog = [];
-    newLastTurn = -1;
-    restoredSnapshot = null;
-  }
-
-  if (restoredSnapshot) {
+  if (!missingCheckpoint && restoredSnapshot) {
     ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= newLastTurn);
     ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= newLastTurn);
     ledger.scene = cloneJson(restoredSnapshot.scene);
     ledger.aliases = cloneJson(restoredSnapshot.aliases);
     ledger.dossiers = cloneJson(restoredSnapshot.dossiers);
     ledger.rpg = cloneJson(restoredSnapshot.rpg);
+  } else if (targetTurn < 0) {
+    ledger.episodes = [];
+    ledger.facts = [];
+    ledger.scene = createEmptySceneState();
+    ledger.aliases = {};
+    ledger.dossiers = {};
+    ledger.rpg = createEmptyRpgState();
+    newLastTurn = -1;
+    ledger.undoLog = [];
   } else {
-    if (missingCheckpoint || targetTurn < 0) {
-      ledger.episodes = [];
-      ledger.facts = [];
+    // Even if >60-batch undoLog evicted the scene/RPG checkpoint, preserve all valid historical episodes & facts <= targetTurn!
+    ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= targetTurn);
+    ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= targetTurn);
+    if (missingCheckpoint) {
       ledger.scene = createEmptySceneState();
-      ledger.aliases = {};
-      ledger.dossiers = {};
-      ledger.rpg = createEmptyRpgState();
-      newLastTurn = -1;
       ledger.undoLog = [];
-    } else {
-      ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= targetTurn);
-      ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= targetTurn);
+      newLastTurn = (ledger.episodes.length > 0 || ledger.facts.length > 0) ? targetTurn : -1;
     }
   }
 

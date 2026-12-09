@@ -2,6 +2,7 @@
 // Story mode emits pure narrative memory cues (zero RPG/table jargon).
 // RPG mode additionally emits the world-adapted RPG status/inventory/quest panel.
 
+import { isEpisodeManuallyHidden } from './hide-manager.js';
 import {
   getActiveFactsAtTurn,
   getRelationTimeline,
@@ -196,8 +197,8 @@ export function assembleMemoryInjection({
   );
 
   const episodeMap = new Map();
-  const available = (ep) => ep.endTurn <= currentTurn
-    && !(chat && chat.slice(ep.startTurn, ep.endTurn + 1).some((msg) => msg?.is_system && !msg.tt_memory_hidden));
+  const available = (ep) => (ep.endTurn ?? ep.startTurn) <= currentTurn
+    && !(chat && isEpisodeManuallyHidden(ep, chat));
   for (const ep of ledger.episodes || []) {
     if (available(ep) && ep.pinned) episodeMap.set(ep.id, ep);
   }

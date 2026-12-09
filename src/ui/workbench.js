@@ -32,7 +32,9 @@ export class MemoryWorkbenchUI {
     this.episodeQuery = '';
     this.episodeFilter = 'all'; // 'all' | 'pinned' | 'hooks'
     this.editingEpisodeId = null;
-    this.backfillState = { running: false, text: '' };
+    this.backfillState = { running: false, text: '', batchSize: 8, includeHidden: true, rangeStart: 1, rangeEnd: '' };
+    this.confirmResetArmed = false;
+    this.confirmResetTimer = null;
     this.fetchedModels = { chat: [], embedding: [], rerank: [] };
     this.statusMessage = '';
     this.overlay = null;
@@ -987,18 +989,35 @@ export class MemoryWorkbenchUI {
       ${this.ctrl.ledger ? `
         <section class="ttm-card">
           <div class="ttm-card-header">
-            <h3>🛠️ 旧存档一键扫描补建记忆</h3>
-            <span class="ttm-muted">进度：已归档 ${Math.max(0, this.ctrl.ledger.lastExtractedTurn + 1)} / ${this.ctrl.getCurrentTurnIndex() + 1} 楼</span>
+            <h3>🛠️ 旧存档扫描补建 · 指定区间补救 · 一键清空记忆</h3>
+            <span class="ttm-muted" id="ttm-bf-watermark">进度：已归档 ${Math.max(0, this.ctrl.ledger.lastExtractedTurn + 1)} / ${Math.max(0, this.ctrl.getCurrentTurnIndex() + 1)} 楼 · 当前共 ${this.ctrl.ledger.episodes.length} 条事件</span>
           </div>
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
             <label class="ttm-field-inline">
               <span>每批扫描楼层数：</span>
-              <input type="number" id="ttm-bf-batch" min="2" max="25" value="8" style="width:68px;">
+              <input type="number" id="ttm-bf-batch" min="2" max="25" value="${esc(this.backfillState.batchSize ?? 8)}" style="width:68px;">
             </label>
-            <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-bf-start" ${this.backfillState.running ? 'disabled' : ''}>▶️ 开始从上次位置补齐旧楼层</button>
-            <button type="button" class="ttm-btn ttm-btn-danger" id="ttm-bf-stop" ${!this.backfillState.running ? 'disabled' : ''}>⏹️ 停止扫描</button>
-            <span class="ttm-muted">${esc(this.backfillState.text)}</span>
+            <label class="ttm-field-inline" title="若旧存档之前用过小白X或其他插件自动隐藏了老楼层，务必勾选此项，否则灰色隐藏楼层会被跳过！">
+              <input type="checkbox" id="ttm-bf-include-hidden" ${this.backfillState.includeHidden !== false ? 'checked' : ''}>
+              <span>包含并接管已被旧插件隐藏的灰色楼层（推荐勾选）</span>
+            </label>
           </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-bf-start" ${this.backfillState.running ? 'disabled' : ''}>▶️ 从上次进度继续补齐旧楼层</button>
+            <button type="button" class="ttm-btn ttm-btn-danger" id="ttm-bf-stop" ${!this.backfillState.running ? 'disabled' : ''}>⏹️ 停止扫描</button>
+            <button type="button" class="ttm-btn ttm-btn-danger" id="ttm-reset-ledger" ${this.backfillState.running ? 'disabled' : ''} style="margin-left:auto;">
+              ${this.confirmResetArmed ? '⚠️ 再点一次确认清空全部记忆！' : '🗑️ 一键清空当前存档全部记忆'}
+            </button>
+          </div>
+
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.08);">
+            <span class="ttm-muted">误删了某几楼记忆？单独补扫区间：</span>
+            <input type="number" id="ttm-bf-range-start" min="1" placeholder="起始楼" value="${esc(this.backfillState.rangeStart || 1)}" style="width:82px;">
+            <span>~</span>
+            <input type="number" id="ttm-bf-range-end" min="1" placeholder="结束楼" value="${esc(this.backfillState.rangeEnd || Math.max(1, this.ctrl.getCurrentTurnIndex() + 1))}" style="width:82px;">
+            <button type="button" class="ttm-btn" id="ttm-bf-rescan-range" ${this.backfillState.running ? 'disabled' : ''}>🔄 重新提炼该区间楼层</button>
+          </div>
+          <div id="ttm-bf-progress" class="ttm-muted" style="margin-top:8px;">${esc(this.backfillState.text)}</div>
         </section>
 
         <section class="ttm-card">
@@ -1194,31 +1213,115 @@ export class MemoryWorkbenchUI {
       this.render();
     });
 
+    const ensureLogisticsReadyBeforeScan = async () => {
+      const draft = collectDraftSettings();
+      const savedLogi = this.ctrl.settings.logisticsApi;
+      const logiDirty = ['source', 'format', 'useTtProxy', 'baseUrl', 'apiKey', 'model']
+        .some((k) => savedLogi[k] !== draft.logisticsApi[k]);
+      if (logiDirty) {
+        if (draft.logisticsApi.source === 'custom' && !draft.logisticsApi.model) {
+          throw new Error('请先在上方填写并保存「小秘书模型名称」后再启动扫描');
+        }
+        await this.ctrl.updateSettings({
+          ...this.ctrl.settings,
+          enabled: draft.enabled,
+          logisticsApi: draft.logisticsApi,
+        });
+        this.settingsDraft = null;
+      } else if (savedLogi.source === 'custom' && !savedLogi.model) {
+        throw new Error('请先在上方配置「后台小秘书 API」并填写模型名称');
+      }
+    };
+
+    const updateLiveBackfillDom = (txt) => {
+      this.backfillState.text = txt;
+      this.setStatus(txt);
+      const progEl = this.overlay?.querySelector('#ttm-bf-progress');
+      if (progEl) progEl.textContent = txt;
+      const wmEl = this.overlay?.querySelector('#ttm-bf-watermark');
+      if (wmEl && this.ctrl.ledger) {
+        wmEl.textContent = `进度：已归档 ${Math.max(0, this.ctrl.ledger.lastExtractedTurn + 1)} / ${Math.max(0, this.ctrl.getCurrentTurnIndex() + 1)} 楼 · 当前共 ${this.ctrl.ledger.episodes.length} 条事件`;
+      }
+    };
+
     container.querySelector('#ttm-bf-start')?.addEventListener('click', async () => {
       const batchSize = Math.min(25, Math.max(2, Number(container.querySelector('#ttm-bf-batch').value) || 8));
-      this.backfillState = { running: true, text: '准备开始扫描...' };
+      const includeHidden = Boolean(container.querySelector('#ttm-bf-include-hidden')?.checked);
+      this.backfillState = { ...this.backfillState, batchSize, includeHidden, running: true, text: '准备开始扫描...' };
       this.render();
       try {
-        await this.ctrl.runLegacyBackfill({
+        await ensureLogisticsReadyBeforeScan();
+        const stats = await this.ctrl.runLegacyBackfill({
           batchSize,
-          onProgress: (txt) => {
-            this.backfillState.text = txt;
-            this.setStatus(txt);
-            this.refreshIfOpen();
-          },
+          includeHidden,
+          onProgress: updateLiveBackfillDom,
         });
-        this.backfillState = { running: false, text: '全部历史楼层补齐完成！' };
-        this.setStatus('旧存档记忆已全部扫描补齐！');
+        const doneMsg = `补齐完成！共调用 ${stats.totalBatches} 批（${stats.totalEligible} 层对话），新增 ${stats.totalEpisodes} 条事件、${stats.totalFacts} 条关系/事实。`;
+        this.backfillState = { ...this.backfillState, running: false, text: doneMsg };
+        this.setStatus(doneMsg);
       } catch (err) {
-        this.backfillState = { running: false, text: `已中止：${err.message}` };
-        this.setStatus(`扫描中止：${err.message}`);
+        const errMsg = err?.message || String(err);
+        this.backfillState = { ...this.backfillState, running: false, text: `未完成：${errMsg}` };
+        this.setStatus(`扫描提示：${errMsg}`);
+      }
+      this.render();
+    });
+
+    container.querySelector('#ttm-bf-rescan-range')?.addEventListener('click', async () => {
+      const batchSize = Math.min(25, Math.max(2, Number(container.querySelector('#ttm-bf-batch').value) || 8));
+      const includeHidden = Boolean(container.querySelector('#ttm-bf-include-hidden')?.checked);
+      const rangeStart = Number(container.querySelector('#ttm-bf-range-start').value) || 1;
+      const rangeEnd = Number(container.querySelector('#ttm-bf-range-end').value) || (this.ctrl.getCurrentTurnIndex() + 1);
+      this.backfillState = { ...this.backfillState, batchSize, includeHidden, rangeStart, rangeEnd, running: true, text: `准备重扫 #${rangeStart}~#${rangeEnd} 楼...` };
+      this.render();
+      try {
+        await ensureLogisticsReadyBeforeScan();
+        const stats = await this.ctrl.rescanTurnRange({
+          startFloor: rangeStart,
+          endFloor: rangeEnd,
+          batchSize,
+          includeHidden,
+          onProgress: updateLiveBackfillDom,
+        });
+        const doneMsg = `区间 #${rangeStart}~#${rangeEnd} 补扫完成！新增/更新 ${stats.totalEpisodes} 条事件。`;
+        this.backfillState = { ...this.backfillState, running: false, text: doneMsg };
+        this.setStatus(doneMsg);
+      } catch (err) {
+        const errMsg = err?.message || String(err);
+        this.backfillState = { ...this.backfillState, running: false, text: `区间补扫中止：${errMsg}` };
+        this.setStatus(`区间补扫失败：${errMsg}`);
+      }
+      this.render();
+    });
+
+    container.querySelector('#ttm-reset-ledger')?.addEventListener('click', async () => {
+      if (!this.confirmResetArmed) {
+        this.confirmResetArmed = true;
+        clearTimeout(this.confirmResetTimer);
+        this.confirmResetTimer = setTimeout(() => {
+          this.confirmResetArmed = false;
+          this.refreshIfOpen();
+        }, 4500);
+        this.setStatus('⚠️ 请在 4 秒内再次点击红色按钮，确认清空当前存档的全部记忆与索引！');
+        this.render();
+        return;
+      }
+      clearTimeout(this.confirmResetTimer);
+      this.confirmResetArmed = false;
+      this.setStatus('正在清空当前存档记忆并恢复隐藏楼层...');
+      try {
+        const res = await this.ctrl.resetCurrentChatMemory();
+        this.backfillState = { ...this.backfillState, running: false, text: '记忆已清空，可随时点击「▶️ 从上次进度继续补齐旧楼层」从 #1 楼重新扫描。' };
+        this.setStatus(`已彻底清空当前存档全部记忆与检索节点（同时恢复了 ${res.restoredFloors} 层自动隐藏对话）！`);
+      } catch (err) {
+        this.setStatus(`清空记忆失败：${err.message}`);
       }
       this.render();
     });
 
     container.querySelector('#ttm-bf-stop')?.addEventListener('click', () => {
       this.ctrl.stopLegacyBackfill();
-      this.backfillState = { running: false, text: '已请求停止' };
+      this.backfillState = { ...this.backfillState, running: false, text: '已请求停止' };
       this.render();
     });
 

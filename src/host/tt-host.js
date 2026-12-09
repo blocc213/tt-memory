@@ -16,13 +16,13 @@ export const EXT_NAMESPACE = 'tt-memory';
 export function fnv1aHex(input) {
   const str = String(input ?? '');
   let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
+  let h2 = 0x9e3779b9;
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
-    h1 ^= code & 0xff;
+    h1 ^= code;
     h1 = Math.imul(h1, 0x01000193);
-    h2 ^= (code >> 8) & 0xff;
-    h2 = Math.imul(h2, 0x01000193);
+    h2 ^= code ^ (i + 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
   }
   const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
@@ -116,7 +116,6 @@ export async function saveChatLedger(handle, ledger) {
 export class TriviumMemoryGraph {
   constructor(dbApi) {
     this.dbApi = dbApi;
-    this.openHandles = new Map(); // namespace -> DatabaseHandle
     this.syncQueue = Promise.resolve();
   }
 
@@ -131,17 +130,15 @@ export class TriviumMemoryGraph {
       : 'lexical';
     const namespace = buildTriviumNamespace(stableId, dim, profileKey);
 
-    let db = this.openHandles.get(namespace);
-    if (!db) {
-      db = await this.dbApi.open(namespace, {
-        dim,
-        storageMode: 'mmap',
-        syncMode: 'normal',
-        loadTextIndex: true,
-        autoBuildQuiver: true,
-      });
-      this.openHandles.set(namespace, db);
-    }
+    // Always acquire via dbApi.open() per Database.md contract: host shares open instances
+    // in O(1) and transparently reopens namespaces closed by TT-Sync or archive imports.
+    const db = await this.dbApi.open(namespace, {
+      dim,
+      storageMode: 'mmap',
+      syncMode: 'normal',
+      loadTextIndex: true,
+      autoBuildQuiver: true,
+    });
 
     const profileChanged = ledger.indexMeta.namespace !== namespace
       || ledger.indexMeta.dim !== dim
@@ -161,10 +158,12 @@ export class TriviumMemoryGraph {
   }
 
   async closeNamespace(namespace) {
-    const db = this.openHandles.get(namespace);
-    if (db) {
+    if (!namespace) return;
+    try {
+      const db = await this.dbApi.open(namespace);
       await db.close();
-      this.openHandles.delete(namespace);
+    } catch {
+      // Already closed or not created yet
     }
   }
 
@@ -257,6 +256,7 @@ export class TriviumMemoryGraph {
       ledger.indexMeta.nodeMap = {};
       ledger.indexMeta.fingerprints = {};
     }
+    let deletedAny = false;
     const fingerprints = ledger.indexMeta.fingerprints ||= {};
     // Payload, text and vector must all describe the same canonical version.
     for (const [key, record] of [
@@ -267,6 +267,7 @@ export class TriviumMemoryGraph {
       if (Number.isSafeInteger(id) && fingerprints[key] !== JSON.stringify(record)) {
         await db.delete(id);
         delete ledger.indexMeta.nodeMap[key];
+        deletedAny = true;
       }
     }
 
@@ -280,6 +281,7 @@ export class TriviumMemoryGraph {
       if ((key.startsWith('ep:') || key.startsWith('fact:')) && !desiredKeys.has(key)) {
         await db.delete(nodeId);
         delete ledger.indexMeta.nodeMap[key];
+        deletedAny = true;
       }
     }
 
@@ -431,7 +433,7 @@ export class TriviumMemoryGraph {
       }
     }
 
-    if (indexedAnyText) {
+    if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
       await db.buildTextIndex();
     } else {
       await db.flush();

@@ -1,17 +1,64 @@
 // Managed floor auto-hide: marks auto-hidden floors with `tt_memory_hidden: true`
-// and strictly avoids touching user-manually-hidden (`is_system: true` without our flag) floors.
+// and strictly avoids touching user-manually-hidden (`is_system: true` without our flag) floors,
+// unless explicitly adopted during a user-initiated legacy backfill.
 
 export const OWNED_HIDE_FLAG = 'tt_memory_hidden';
+export const ADOPTED_HIDE_FLAG = 'tt_memory_adopted';
 
-export function isUserManuallyHidden(message) {
-  return Boolean(message && message.is_system === true && message[OWNED_HIDE_FLAG] !== true);
+export function isSystemArtifactMessage(message) {
+  if (!message || typeof message !== 'object') return true;
+  if (message.role === 'tool' || Boolean(message.tool_call_id)) return true;
+  const extraType = message.extra?.type;
+  if (extraType === 'narrator' || extraType === 'system') return true;
+  return false;
 }
 
-export function isEligibleForMemory(message) {
+export function isUserManuallyHidden(message) {
+  if (!message || typeof message !== 'object') return false;
+  if (isSystemArtifactMessage(message)) return false;
+  return message.is_system === true && message[OWNED_HIDE_FLAG] !== true;
+}
+
+export function isEligibleForMemory(message, { includeHidden = false } = {}) {
   if (!message || typeof message.mes !== 'string') return false;
-  if (isUserManuallyHidden(message)) return false;
-  if (message.extra?.type === 'narrator' && message.is_system && !message[OWNED_HIDE_FLAG]) return false;
+  if (isSystemArtifactMessage(message)) return false;
+  if (!includeHidden && isUserManuallyHidden(message)) return false;
   return message.mes.trim().length > 0;
+}
+
+/**
+ * Adopts dialogue floors previously hidden by legacy plugins (e.g. LittleWhiteBox `xb_summary_hidden`)
+ * into `tt_memory_hidden: true` when the user explicitly backfills with `includeHidden: true`.
+ */
+export function adoptHiddenFloorsInRange(chat, startTurn, endTurn) {
+  if (!Array.isArray(chat) || chat.length === 0) return 0;
+  const lo = Math.max(0, startTurn);
+  const hi = Math.min(chat.length - 1, endTurn);
+  let adopted = 0;
+  for (let i = lo; i <= hi; i++) {
+    const msg = chat[i];
+    if (!msg || typeof msg !== 'object' || isSystemArtifactMessage(msg)) continue;
+    if (msg.is_system === true && msg[OWNED_HIDE_FLAG] !== true && String(msg.mes || '').trim()) {
+      msg[OWNED_HIDE_FLAG] = true;
+      msg[ADOPTED_HIDE_FLAG] = true;
+      adopted++;
+    }
+  }
+  return adopted;
+}
+
+/**
+ * Returns true if any non-artifact dialogue message in [ep.startTurn..ep.endTurn]
+ * is manually hidden by the user (ignoring intermediate tool/narrator system records).
+ */
+export function isEpisodeManuallyHidden(ep, chat) {
+  if (!ep || !Array.isArray(chat)) return false;
+  const lo = Math.max(0, ep.startTurn ?? 0);
+  const hi = Math.min(chat.length - 1, ep.endTurn ?? lo);
+  for (let i = lo; i <= hi; i++) {
+    if (isUserManuallyHidden(chat[i])) return true;
+  }
+  return false;
 }
 
 /**
@@ -40,8 +87,8 @@ export function reconcileAutoHide(chat, {
     const msg = chat[i];
     if (!msg || typeof msg !== 'object') continue;
 
-    // Sacred rule: never touch floors manually hidden by the user
-    if (isUserManuallyHidden(msg)) continue;
+    // Sacred rule: never touch system/tool artifacts or floors manually hidden by the user
+    if (isSystemArtifactMessage(msg) || isUserManuallyHidden(msg)) continue;
 
     const shouldHide = enabled && i <= hideThroughTurn;
     if (shouldHide) {
@@ -52,6 +99,10 @@ export function reconcileAutoHide(chat, {
       }
       autoHiddenCount++;
     } else if (msg[OWNED_HIDE_FLAG] === true) {
+      if (msg[ADOPTED_HIDE_FLAG] === true) {
+        // Adopted floors were already hidden before tt-memory; never force them visible!
+        continue;
+      }
       msg.is_system = false;
       delete msg[OWNED_HIDE_FLAG];
       changedCount++;

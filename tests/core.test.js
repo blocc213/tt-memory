@@ -14,11 +14,14 @@ import {
 } from '../src/core/state.js';
 import {
   OWNED_HIDE_FLAG,
+  adoptHiddenFloorsInRange,
+  isEpisodeManuallyHidden,
   reconcileAutoHide,
   restoreAllAutoHidden,
 } from '../src/core/hide-manager.js';
+import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
 import { assembleMemoryInjection } from '../src/core/prompt-assembler.js';
-import { buildTriviumNamespace } from '../src/host/tt-host.js';
+import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
 
 test('bi-temporal facts preserve evolution history instead of overwriting', () => {
   const ledger = createEmptyLedger('story');
@@ -196,4 +199,96 @@ test('rollback handles future manual memories and clears state when checkpoints 
   assert.equal(aged.lastExtractedTurn, -1);
   assert.equal(aged.scene.timeAndPlace, '');
   assert.equal(aged.indexMeta.rebuild, true);
+});
+
+test('legacy backfill includeHidden extracts and adopts floors hidden by old plugins while ignoring tool artifacts', () => {
+  const chat = [
+    { mes: '第一楼旧对话', is_user: true, is_system: true, xb_summary_hidden: true },
+    { mes: '工具返回结果', role: 'tool', tool_call_id: 'call_1', is_system: true },
+    { mes: '第三楼旧回复', is_user: false, is_system: true, xb_summary_hidden: true },
+  ];
+
+  // Without includeHidden, legacy hidden dialogue is skipped
+  assert.equal(collectEligibleTurnsInRange(chat, 0, 2, { includeHidden: false }).length, 0);
+
+  // With includeHidden, legacy hidden dialogue is extracted while role="tool" stays excluded
+  const eligible = collectEligibleTurnsInRange(chat, 0, 2, { includeHidden: true });
+  assert.equal(eligible.length, 2);
+  assert.deepEqual(eligible.map((x) => x.turn), [0, 2]);
+
+  const adopted = adoptHiddenFloorsInRange(chat, 0, 2);
+  assert.equal(adopted, 2);
+  assert.equal(chat[0][OWNED_HIDE_FLAG], true);
+  assert.equal(chat[1][OWNED_HIDE_FLAG], undefined);
+
+  // Episode spanning turns 0..2 (including intermediate tool floor 1) is NOT marked manually hidden
+  assert.equal(isEpisodeManuallyHidden({ startTurn: 0, endTurn: 2 }, chat), false);
+});
+
+test('mid-range historical repair recovers episodes without overwriting latest scene or RPG state', () => {
+  const ledger = createEmptyLedger('rpg');
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '终章·皇城之巅' },
+    episodes: [{ title: '终章决战', summary: '在皇城决战', startTurn: 18, endTurn: 19 }],
+    rpgPatch: { resources: { 灵石: 999 } },
+  }, { startTurn: 0, endTurn: 19 });
+
+  const undoLenBefore = ledger.undoLog.length;
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '序章·新手村' },
+    episodes: [{ title: '补回的序章契约', summary: '在新手村签下契约', startTurn: 2, endTurn: 4 }],
+    rpgPatch: { resources: { 灵石: 5 } },
+  }, { startTurn: 2, endTurn: 4, isMidRangeRepair: true });
+
+  assert.equal(ledger.lastExtractedTurn, 19);
+  assert.equal(ledger.scene.timeAndPlace, '终章·皇城之巅');
+  assert.equal(ledger.rpg.resources['灵石'], 999);
+  assert.equal(ledger.undoLog.length, undoLenBefore);
+  assert.equal(ledger.episodes.some((e) => e.title === '补回的序章契约'), true);
+});
+
+test('adopted legacy-hidden floors remain hidden on restoreAllAutoHidden & missingCheckpoint preserves historical episodes/facts', () => {
+  const chat = [
+    { mes: '旧插件隐藏楼层', is_system: true, xb_summary_hidden: true },
+    { mes: '普通可见老楼层', is_system: false },
+    { mes: '近期新楼层1', is_system: false },
+    { mes: '近期新楼层2', is_system: false },
+  ];
+  adoptHiddenFloorsInRange(chat, 0, 0);
+  reconcileAutoHide(chat, { enabled: true, lastExtractedTurn: 3, keepVisibleTurns: 2 });
+  assert.equal(chat[0].is_system, true);
+  assert.equal(chat[1].is_system, true); // auto-hidden by tt-memory
+
+  restoreAllAutoHidden(chat);
+  assert.equal(chat[0].is_system, true); // adopted legacy-hidden floor stays hidden!
+  assert.equal(chat[1].is_system, false); // tt-memory's own hidden floor is restored!
+
+  // Missing undo checkpoint (>60 batches old) preserves episodes & facts <= targetTurn
+  const deep = createEmptyLedger('story');
+  applyExtractionBatch(deep, {
+    dossiers: [{ name: '沈清秋', summary: '第100楼最新画像' }],
+    episodes: [
+      { title: '第10楼旧事', summary: '早期关键伏笔', startTurn: 9, endTurn: 10 },
+      { title: '第99楼近事', summary: '近期事件', startTurn: 98, endTurn: 99 },
+    ],
+    facts: [{ subject: '沈清秋', predicate: '身份', object: '峰主' }],
+  }, { startTurn: 0, endTurn: 99 });
+  deep.undoLog = [{ endTurn: 99, prevLastExtractedTurn: 95, snapshot: {} }];
+
+  // Mid-range repair at turn 12 must not overwrite turn 99 dossier summary
+  applyExtractionBatch(deep, {
+    dossiers: [{ name: '沈清秋', summary: '第12楼过时画像' }],
+    episodes: [{ title: '补回第12楼', summary: '补回细节', startTurn: 11, endTurn: 12 }],
+  }, { startTurn: 11, endTurn: 12, isMidRangeRepair: true });
+  assert.equal(deep.dossiers['沈清秋'].summary, '第100楼最新画像');
+
+  rollbackLedgerToTurn(deep, 20);
+  assert.equal(deep.episodes.some((e) => e.title === '第10楼旧事'), true);
+  assert.equal(deep.episodes.some((e) => e.title === '第99楼近事'), false);
+  assert.equal(deep.lastExtractedTurn, 20);
+
+  // Full 64-bit entropy on same-length ASCII IDs (both halves differ)
+  const hA = fnv1aHex('chat_alpha_0001');
+  const hB = fnv1aHex('chat_bravo_0001');
+  assert.notEqual(hA.slice(8), hB.slice(8));
 });
