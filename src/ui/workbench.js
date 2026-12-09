@@ -98,9 +98,57 @@ export class MemoryWorkbenchUI {
     const btnEl = document.getElementById('ttm-open-workbench-btn');
     if (menuEl) menuEl.classList.toggle('has-error', hasError);
     if (btnEl) btnEl.classList.toggle('has-error', hasError);
+    this.updateInputStatusBar();
+  }
+
+  ensureInputStatusBar() {
+    if (typeof document === 'undefined') return null;
+    let bar = document.getElementById('ttm-input-status-bar');
+    if (bar && bar.isConnected !== false) return bar;
+    const sendForm = document.getElementById('send_form');
+    const formSheld = document.getElementById('form_sheld');
+    const host = sendForm || formSheld;
+    if (!host) return null;
+
+    bar = document.createElement('button');
+    bar.id = 'ttm-input-status-bar';
+    bar.type = 'button';
+    bar.className = 'ttm-input-bar';
+    bar.style.display = 'none';
+    bar.innerHTML = '<span class="ttm-input-bar-dot" aria-hidden="true"></span><span class="ttm-input-bar-brand">岁时记</span><span class="ttm-input-bar-text"></span><span class="ttm-input-bar-meta"></span>';
+    bar.addEventListener('click', () => {
+      const state = this.ctrl?.getLiveStatusBarState?.();
+      if (state?.openPreview) this.openDisclosures.preview = true;
+      this.open(state?.actionTab || 'tools');
+    });
+    if (sendForm) {
+      sendForm.insertBefore(bar, sendForm.firstChild);
+    } else {
+      formSheld.insertBefore(bar, formSheld.firstChild);
+    }
+    return bar;
+  }
+
+  updateInputStatusBar() {
+    if (typeof document === 'undefined') return;
+    const state = this.ctrl?.getLiveStatusBarState?.();
+    const bar = this.ensureInputStatusBar();
+    if (!bar) return;
+    if (!state || !state.visible) {
+      bar.style.display = 'none';
+      return;
+    }
+    bar.style.display = 'flex';
+    bar.dataset.tone = state.tone || 'idle';
+    const textEl = bar.querySelector('.ttm-input-bar-text');
+    const metaEl = bar.querySelector('.ttm-input-bar-meta');
+    if (textEl) textEl.textContent = state.text || '';
+    if (metaEl) metaEl.textContent = state.meta || '';
+    bar.title = `${state.text || ''}${state.meta ? `（${state.meta}）` : ''}`;
   }
 
   updateVectorProgressDom() {
+    this.updateInputStatusBar();
     if (!this.overlay || this.overlay.style.display === 'none') return;
     const vs = this.ctrl?.vectorSyncState;
     if (!vs) return;

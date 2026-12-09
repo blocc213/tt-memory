@@ -68,6 +68,10 @@ class TtMemoryController {
     this.autoExtractPending = false;
     this.rescanning = false;
     this.syncHealth = this.createIdleHealth();
+    this.recallActivity = null; // { state: 'busy', text: string }
+    this.recallActivitySeq = 0;
+    this.activeRecallToken = 0;
+    this.generateInterceptSeq = 0;
     this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
     this.vectorSyncAbort = null;
     this.vectorSyncCancelGen = 0;
@@ -82,6 +86,137 @@ class TtMemoryController {
       this.vectorSyncAbort = null;
     }
     this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+    this.ui.updateInputStatusBar?.();
+  }
+
+  beginRecallActivity(epoch, text = '正在检索相关记忆...') {
+    if (epoch !== this.chatEpoch) return 0;
+    const token = ++this.recallActivitySeq;
+    this.activeRecallToken = token;
+    this.recallActivity = { state: 'busy', text };
+    this.ui.updateInputStatusBar?.();
+    return token;
+  }
+
+  endRecallActivity(epoch, token) {
+    if (epoch !== this.chatEpoch || !token || this.activeRecallToken !== token) return;
+    this.activeRecallToken = 0;
+    this.recallActivity = null;
+    this.ui.updateInputStatusBar?.();
+  }
+
+  makeRecallStageHandler(epoch, token, isAlive = null) {
+    return (info) => {
+      if (!info || epoch !== this.chatEpoch || !token || this.activeRecallToken !== token) return;
+      if (isAlive && !isAlive()) return;
+      if (info.stage === 'searching') {
+        this.recallActivity = {
+          state: 'busy',
+          text: info.useVec ? '正在生成向量并检索相关记忆...' : '正在检索相关记忆...',
+        };
+        this.ui.updateInputStatusBar?.();
+      } else if (info.stage === 'reranking') {
+        this.recallActivity = {
+          state: 'busy',
+          text: `正在精排 ${info.candidateCount || 0} 条候选记忆...`,
+        };
+        this.ui.updateInputStatusBar?.();
+      }
+    };
+  }
+
+  getLiveStatusBarState() {
+    if (!this.settings?.enabled || !this.ledger || !this.chatHandle) {
+      return { visible: false, tone: 'idle', text: '', meta: '', actionTab: 'tools', openPreview: false };
+    }
+    if (this.recallActivity?.state === 'busy') {
+      return {
+        visible: true,
+        tone: 'busy',
+        text: this.recallActivity.text || '正在检索相关记忆...',
+        meta: '召回中',
+        actionTab: 'tools',
+        openPreview: true,
+      };
+    }
+    if (this.syncHealth?.state === 'running' || this.syncHealth?.state === 'retrying') {
+      return {
+        visible: true,
+        tone: this.syncHealth.state === 'retrying' ? 'warn' : 'busy',
+        text: this.syncHealth.message || '正在后台归档对话...',
+        meta: this.syncHealth.state === 'retrying' ? '自动重试' : '后台记账',
+        actionTab: 'tools',
+        openPreview: false,
+      };
+    }
+    if (this.vectorSyncState?.running) {
+      return {
+        visible: true,
+        tone: 'busy',
+        text: this.vectorSyncState.text || '正在同步向量索引...',
+        meta: `${this.vectorSyncState.pct || 0}%`,
+        actionTab: 'tools',
+        openPreview: false,
+      };
+    }
+    if (this.syncHealth?.state === 'error') {
+      return {
+        visible: true,
+        tone: 'error',
+        text: this.syncHealth.message || '记忆同步异常',
+        meta: '点此查看/重试',
+        actionTab: 'tools',
+        openPreview: false,
+      };
+    }
+    const last = this.recallCoordinator?.lastCommit;
+    if (last) {
+      const eps = last.episodes || [];
+      const chunks = last.rawChunks || [];
+      const rr = last.rerankReport;
+      if (eps.length > 0 || chunks.length > 0) {
+        const titles = eps
+          .slice(0, 2)
+          .map((e) => (e?.title ? `《${String(e.title).slice(0, 10)}》` : ''))
+          .filter(Boolean)
+          .join('');
+        const suffix = eps.length > 2 && titles ? '等' : '';
+        const parts = [];
+        if (eps.length > 0) parts.push(`召回 ${eps.length} 条纪事${titles ? `（${titles}${suffix}）` : ''}`);
+        if (chunks.length > 0) parts.push(`${chunks.length} 段原文`);
+        if (rr?.status === 'applied') parts.push('已精排');
+        return {
+          visible: true,
+          tone: 'ok',
+          text: `本轮已${parts.join(' · ')}`,
+          meta: `${last.tokens || 0} tok · 预览`,
+          actionTab: 'tools',
+          openPreview: true,
+        };
+      }
+      if (last.tokens > 0) {
+        return {
+          visible: true,
+          tone: 'ok',
+          text: '本轮已注入现场状态与人物关系（未触发远古纪事）',
+          meta: `${last.tokens} tok · 预览`,
+          actionTab: 'tools',
+          openPreview: true,
+        };
+      }
+    }
+    const epCount = this.ledger.episodes?.length || 0;
+    const interval = getEffectiveInterval(this.ledger, this.settings);
+    return {
+      visible: true,
+      tone: 'idle',
+      text: epCount > 0
+        ? `待命 · 已存档 ${epCount} 条纪事，发消息时自动联想召回`
+        : `待命 · 尚无归档记忆（每 ${interval} 楼自动记账）`,
+      meta: '打开工作台',
+      actionTab: epCount > 0 ? 'episodes' : 'tools',
+      openPreview: false,
+    };
   }
 
   createIdleHealth() {
@@ -205,6 +340,10 @@ class TtMemoryController {
     if (eventTypes.GENERATION_AFTER_COMMANDS) {
       eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, (_type, _params, dryRun) => {
         if (dryRun || !this.settings.enabled || !this.ledger || !this.stableId) return;
+        const epoch = this.chatEpoch;
+        const prevInflight = this.recallCoordinator.inflightPrefetch;
+        const token = ++this.recallActivitySeq;
+        let active = true;
         this.recallCoordinator.startPrefetch({
           db: this.db,
           stableId: this.stableId,
@@ -212,7 +351,18 @@ class TtMemoryController {
           chat: this.getChatArray(),
           currentTurn: this.getCurrentTurnIndex(),
           settings: this.settings,
+          onStage: this.makeRecallStageHandler(epoch, token, () => active),
         });
+        const nextInflight = this.recallCoordinator.inflightPrefetch;
+        if (nextInflight && nextInflight !== prevInflight) {
+          this.activeRecallToken = token;
+          this.recallActivity = { state: 'busy', text: '正在检索相关记忆...' };
+          this.ui.updateInputStatusBar?.();
+          nextInflight.promise.finally(() => {
+            active = false;
+            this.endRecallActivity(epoch, token);
+          });
+        }
       });
     }
 
@@ -223,6 +373,7 @@ class TtMemoryController {
     eventSource.on(eventTypes.MESSAGE_DELETED, (mesId) => {
       this.recallCoordinator.invalidate();
       this.setHostExtensionPrompt('');
+      this.ui.updateInputStatusBar?.();
       const delTurn = Number.isInteger(Number(mesId)) ? Number(mesId) - 1 : null;
       this.reconcileTimelineBounds(delTurn).catch((err) => console.error('[TT-Memory] MESSAGE_DELETED rollback error:', err));
     });
@@ -256,6 +407,9 @@ class TtMemoryController {
     this.ui.clearResetConfirm?.();
     this.autoExtractPending = false;
     this.syncHealth = this.createIdleHealth();
+    this.recallActivity = null;
+    this.activeRecallToken = 0;
+    this.generateInterceptSeq++;
     this.ui.updateHealthIndicator?.();
     this.recallCoordinator.invalidate();
     this.ui.refreshIfOpen({ force: true });
@@ -291,7 +445,7 @@ class TtMemoryController {
     this.ui.refreshIfOpen({ force: true });
   }
 
-  async reconcileTimelineBounds(overrideMaxTurn = null) {
+  async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true } = {}) {
     if (!this.ledger || !this.chatHandle) return;
     const liveMax = this.getCurrentTurnIndex();
     const maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
@@ -299,7 +453,12 @@ class TtMemoryController {
       const rb = rollbackLedgerToTurn(this.ledger, maxTurn);
       if (rb.rolledBack) {
         this.recallCoordinator.invalidate();
-        await this.persistAndSyncGraph();
+        if (awaitGraphSync) {
+          await this.persistAndSyncGraph();
+        } else {
+          await this.persistLedger();
+          void this.syncGraphQuietly();
+        }
         await this.applyAutoHideNow();
         this.ui.refreshIfOpen();
       }
@@ -402,6 +561,7 @@ class TtMemoryController {
                 text: `正在生成向量 ${done} / ${total} (${pct}%)`,
               };
               if (!wasRunning) {
+                this.ui.updateInputStatusBar?.();
                 this.ui.refreshIfOpen();
               } else {
                 this.ui.updateVectorProgressDom?.();
@@ -467,6 +627,7 @@ class TtMemoryController {
         if (this.vectorSyncAbort === abortCtrl) this.vectorSyncAbort = null;
         if (this.chatEpoch === chatEpoch && this.vectorSyncCancelGen === queuedCancelGen && this.vectorSyncState.running) {
           this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+          this.ui.updateInputStatusBar?.();
           this.ui.refreshIfOpen();
         }
       }
@@ -982,6 +1143,9 @@ class TtMemoryController {
     this.stopLegacyBackfill();
     this.cancelVectorSync();
     this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+    this.recallActivity = null;
+    this.activeRecallToken = 0;
+    this.generateInterceptSeq++;
     const resetEpoch = ++this.chatEpoch;
     this.recallCoordinator.invalidate();
     this.setHostExtensionPrompt('');
@@ -1063,6 +1227,7 @@ class TtMemoryController {
     if (!this.settings.enabled) {
       this.setHostExtensionPrompt('');
     }
+    this.ui.updateInputStatusBar?.();
     if (this.ledger) {
       await this.applyAutoHideNow();
       if (awaitGraphSync) {
@@ -1380,23 +1545,73 @@ class TtMemoryController {
   async onGenerateIntercept(_promptChat, _contextSize, _abort, type) {
     if (!this.settings.enabled || !this.ledger || !this.stableId) {
       this.setHostExtensionPrompt('');
+      this.ui.updateInputStatusBar?.();
       return;
     }
     if (type === 'quiet') return;
-    await this.reconcileTimelineBounds();
-    await this.recallCoordinator.prepareForGeneration({
-      db: this.db,
-      stableId: this.stableId,
-      ledger: this.ledger,
-      chat: this.getChatArray(),
-      currentTurn: Math.max(0, this.getCurrentTurnIndex()),
-      settings: this.settings,
-      setPromptFn: ((ledger, epoch) => (text, pos, depth, role) => {
-        if (this.ledger === ledger && this.chatEpoch === epoch && this.settings.enabled) {
-          this.setHostExtensionPrompt(text, pos, depth, role);
+    const epoch = this.chatEpoch;
+    const ledger = this.ledger;
+    const myGenSeq = ++this.generateInterceptSeq;
+    const token = this.beginRecallActivity(epoch, '正在检索相关记忆...');
+    let interceptTimer = null;
+    let released = false;
+    const isOwner = () => (
+      !released
+      && this.chatEpoch === epoch
+      && this.ledger === ledger
+      && this.generateInterceptSeq === myGenSeq
+      && this.settings.enabled
+    );
+    const isClearOwner = () => (
+      this.chatEpoch === epoch
+      && this.ledger === ledger
+      && this.generateInterceptSeq === myGenSeq
+    );
+
+    try {
+      const work = (async () => {
+        // Never block main generation waiting behind a background full-archive vector sync
+        await this.reconcileTimelineBounds(null, { awaitGraphSync: false });
+        if (!isOwner()) return null;
+
+        return await this.recallCoordinator.prepareForGeneration({
+          db: this.db,
+          stableId: this.stableId,
+          ledger,
+          chat: this.getChatArray(),
+          currentTurn: Math.max(0, this.getCurrentTurnIndex()),
+          settings: this.settings,
+          onStage: this.makeRecallStageHandler(epoch, token, isOwner),
+          setPromptFn: (text, pos, depth, role) => {
+            if (isOwner()) {
+              this.setHostExtensionPrompt(text, pos, depth, role);
+            }
+          },
+        }, type);
+      })().catch((err) => {
+        console.warn('[TT-Memory] Recall interceptor failed, continuing generation:', err?.message || err);
+        return '__error__';
+      });
+
+      // Hard 12s safety ceiling covering BOTH rollback & recall so slow endpoints never stall main AI replies
+      const ceiling = new Promise((resolve) => {
+        interceptTimer = setTimeout(() => resolve('__timeout__'), 12000);
+      });
+      const outcome = await Promise.race([work, ceiling]);
+      if (outcome === '__timeout__' || outcome === '__error__') {
+        released = true;
+        if (isClearOwner()) {
+          this.setHostExtensionPrompt('');
         }
-      })(this.ledger, this.chatEpoch),
-    }, type);
+        if (outcome === '__timeout__') {
+          console.warn('[TT-Memory] Recall interceptor hit 12s safety ceiling, releasing main generation immediately');
+        }
+      }
+    } finally {
+      released = true;
+      if (interceptTimer) clearTimeout(interceptTimer);
+      this.endRecallActivity(epoch, token);
+    }
   }
 }
 

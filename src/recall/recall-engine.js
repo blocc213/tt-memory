@@ -10,6 +10,18 @@ import {
   resolveCanonicalName,
 } from '../core/state.js';
 
+const RECALL_EMBED_TIMEOUT_MS = 8000;
+const RECALL_DB_TIMEOUT_MS = 6000;
+const RECALL_RERANK_TIMEOUT_MS = 8000;
+
+function raceWithTimeout(promise, ms, label) {
+  let timer = null;
+  const guard = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} (${Math.round(ms / 1000)}s)`)), ms);
+  });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+
 export const EXTENSION_PROMPT_KEY = 'tt_memory_context';
 const IN_CHAT_POSITION = 1;
 
@@ -283,6 +295,7 @@ export async function recallRelevantEpisodes({
   topK = 6,
   maxRawChunks = 3,
   rerankFn = rerankDocuments,
+  onStage = null,
 }) {
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
   // Only skip echoing episodes from the immediate unhidden recent tail (last ~6 turns)
@@ -293,6 +306,11 @@ export async function recallRelevantEpisodes({
 
   const effectiveEmbApi = resolveEffectiveSubApi(settings.embeddingApi, settings.logisticsApi);
   const effectiveRerankApi = resolveEffectiveSubApi(settings.rerankApi, effectiveEmbApi, settings.logisticsApi);
+
+  onStage?.({
+    stage: 'searching',
+    useVec: Boolean(effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0),
+  });
 
   const rerankEnabled = Boolean(effectiveRerankApi?.enabled && effectiveRerankApi?.model);
   const candidateLimit = rerankEnabled
@@ -325,7 +343,9 @@ export async function recallRelevantEpisodes({
       let queryVec = null;
       if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
         try {
-          const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi);
+          const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi, {
+            timeoutMs: RECALL_EMBED_TIMEOUT_MS,
+          });
           if (vecs[0]?.length === db.dim) queryVec = vecs[0];
         } catch (err) {
           console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
@@ -336,19 +356,23 @@ export async function recallRelevantEpisodes({
         ? { recallable: true, startTurn: { $lte: currentTurn } }
         : { kind: 'episode', startTurn: { $lte: currentTurn } };
 
-      const adv = await db.searchAdvanced(queryVec, {
-        queryText: queryInfo.augmentedQueryText.slice(0, 600),
-        topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
-        recallK: Math.max(24, topK * 6),
-        rerankK: Math.max(16, topK * 4),
-        expandDepth: 2,
-        edgeDirection: 'both',
-        enableAdvancedPipeline: true,
-        enableTextHybridSearch: true,
-        enableDpp: true,
-        enableRefractoryFatigue: true,
-        payloadFilter,
-      });
+      const adv = await raceWithTimeout(
+        db.searchAdvanced(queryVec, {
+          queryText: queryInfo.augmentedQueryText.slice(0, 600),
+          topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
+          recallK: Math.max(24, topK * 6),
+          rerankK: Math.max(16, topK * 4),
+          expandDepth: 2,
+          edgeDirection: 'both',
+          enableAdvancedPipeline: true,
+          enableTextHybridSearch: true,
+          enableDpp: true,
+          enableRefractoryFatigue: true,
+          payloadFilter,
+        }),
+        RECALL_DB_TIMEOUT_MS,
+        'TriviumDB 检索超时',
+      );
 
       const hits = Array.isArray(adv?.hits) ? adv.hits : [];
       dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
@@ -439,6 +463,11 @@ export async function recallRelevantEpisodes({
   ));
 
   if (rerankEnabled && liveCombined.length >= 1 && typeof rerankFn === 'function') {
+    onStage?.({
+      stage: 'reranking',
+      candidateCount: liveCombined.length,
+      model: effectiveRerankApi.model,
+    });
     try {
       const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
       const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
@@ -450,7 +479,7 @@ export async function recallRelevantEpisodes({
       const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
         ...effectiveRerankApi,
         topN: requestTopN,
-      });
+      }, { timeoutMs: RECALL_RERANK_TIMEOUT_MS });
 
       const seen = new Set();
       const valid = ranked
@@ -585,6 +614,7 @@ export class RecallCoordinator {
     currentTurn,
     settings,
     isPreview = false,
+    onStage = null,
   }) {
     const revision = this.revision;
     const requestId = isPreview ? this.requestId : ++this.requestId;
@@ -596,6 +626,7 @@ export class RecallCoordinator {
       chat,
       currentTurn,
       settings,
+      onStage,
     });
 
     const assembled = assembleMemoryInjection({

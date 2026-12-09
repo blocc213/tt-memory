@@ -282,3 +282,68 @@ test('v1.6.0 UI hardening: reset confirmation is chat-scoped, sub-API test prese
     globalThis.toastr = origToastr;
   }
 });
+
+test('v1.7.0 live input status bar reflects idle, recall stages, recalled titles, background sync, and disabled state cleanly', async () => {
+  const { controller } = await import('../index.js');
+  controller.chatEpoch = 120;
+  controller.stableId = 'chat-live-bar';
+  controller.chatHandle = { store: { async setJson() {} } };
+  controller.settings = mergeGlobalSettings({ enabled: false });
+  controller.ledger = { mode: 'story', lastExtractedTurn: 5, episodes: [{ id: 'ep-1', title: '破庙借伞' }], facts: [] };
+  controller.syncHealth = controller.createIdleHealth();
+  controller.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+  controller.recallActivity = null;
+  controller.activeRecallToken = 0;
+  controller.recallCoordinator.invalidate();
+
+  // Disabled -> hidden
+  assert.equal(controller.getLiveStatusBarState().visible, false);
+
+  // Enabled idle -> shows archived episode count
+  controller.settings.enabled = true;
+  const idle = controller.getLiveStatusBarState();
+  assert.equal(idle.visible, true);
+  assert.equal(idle.tone, 'idle');
+  assert.match(idle.text, /已存档 1 条纪事/);
+
+  // Busy recall stages -> searching & reranking; stale request token cannot overwrite newer request
+  const staleTok = controller.beginRecallActivity(120);
+  const staleStage = controller.makeRecallStageHandler(120, staleTok);
+  const freshTok = controller.beginRecallActivity(120);
+  const onStage = controller.makeRecallStageHandler(120, freshTok);
+  onStage({ stage: 'searching', useVec: true });
+  assert.equal(controller.getLiveStatusBarState().tone, 'busy');
+  assert.match(controller.getLiveStatusBarState().text, /生成向量并检索/);
+
+  staleStage({ stage: 'reranking', candidateCount: 99 });
+  assert.match(controller.getLiveStatusBarState().text, /生成向量并检索/, 'Stale recall token must not overwrite newer stage');
+
+  onStage({ stage: 'reranking', candidateCount: 9 });
+  assert.match(controller.getLiveStatusBarState().text, /精排 9 条/);
+
+  // Recall finished with episodes + chunks + rerank applied
+  controller.recallCoordinator.lastCommit = {
+    episodes: [{ title: '破庙借伞' }, { title: '城南夜雨' }, { title: '密室藏卷' }],
+    rawChunks: [{ turn: 1, text: '铜钱剑' }],
+    rerankReport: { status: 'applied' },
+    tokens: 520,
+  };
+  controller.endRecallActivity(120, freshTok);
+  const done = controller.getLiveStatusBarState();
+  assert.equal(done.tone, 'ok');
+  assert.equal(done.openPreview, true);
+  assert.match(done.text, /召回 3 条纪事（《破庙借伞》《城南夜雨》等）.*1 段原文.*已精排/);
+  assert.match(done.meta, /520 tok/);
+
+  // Background extraction takes visual precedence over lastCommit
+  controller.syncHealth = { state: 'running', scope: 'extract', message: '正在归档 #5~#8 楼...' };
+  const ext = controller.getLiveStatusBarState();
+  assert.equal(ext.tone, 'busy');
+  assert.match(ext.text, /正在归档 #5~#8 楼/);
+
+  // Error shows error tone
+  controller.syncHealth = { state: 'error', scope: 'extract', message: '归档失败：429 限流' };
+  const errState = controller.getLiveStatusBarState();
+  assert.equal(errState.tone, 'error');
+  assert.match(errState.text, /429 限流/);
+});

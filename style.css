@@ -1124,6 +1124,91 @@
   font-size: 12px;
 }
 
+/* Live activity status strip docked cleanly above chat input (#send_form) */
+#ttm-input-status-bar.ttm-input-bar {
+  order: -1;
+  flex: 1 0 100%;
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  margin: 0;
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(20, 22, 26, 0.45);
+  color: #b7becb;
+  font: 400 12px/1.35 -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+#ttm-input-status-bar.ttm-input-bar:hover {
+  background: rgba(143, 179, 217, 0.1);
+  color: #e6e9ef;
+}
+
+.ttm-input-bar-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: #6c7382;
+}
+
+#ttm-input-status-bar[data-tone="busy"] .ttm-input-bar-dot {
+  background: #8fb3d9;
+  animation: ttm-bar-pulse 1.15s ease-in-out infinite;
+}
+
+#ttm-input-status-bar[data-tone="ok"] .ttm-input-bar-dot {
+  background: #9cc4b2;
+}
+
+#ttm-input-status-bar[data-tone="warn"] .ttm-input-bar-dot {
+  background: #d4a65a;
+  animation: ttm-bar-pulse 1.15s ease-in-out infinite;
+}
+
+#ttm-input-status-bar[data-tone="error"] {
+  color: #e2968b;
+  background: rgba(201, 122, 109, 0.12);
+}
+
+#ttm-input-status-bar[data-tone="error"] .ttm-input-bar-dot {
+  background: #d67668;
+}
+
+.ttm-input-bar-brand {
+  flex: 0 0 auto;
+  font-weight: 500;
+  color: #d6dbe4;
+  letter-spacing: 0.04em;
+}
+
+.ttm-input-bar-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ttm-input-bar-meta {
+  flex: 0 0 auto;
+  color: #848d9e;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes ttm-bar-pulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.88); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
 @media (max-width: 680px) {
   .ttm-overlay {
     padding: 6px;
