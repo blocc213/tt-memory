@@ -171,6 +171,7 @@ class TtMemoryController {
     this.setHostExtensionPrompt('');
     this.ui.selectedGraphItem = null;
     this.ui.editingEpisodeId = null;
+    this.ui.dbInspection = null;
     this.recallCoordinator.invalidate();
     const loaded = await loadCurrentChatLedger(this.settings.defaultMode);
     if (epoch !== this.chatEpoch) return;
@@ -265,8 +266,18 @@ class TtMemoryController {
         if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
         const original = JSON.stringify(ledger);
         const snapshot = JSON.parse(original);
-        const db = await graph.syncLedgerToDb(stableId, snapshot, settings.embeddingApi,
-          settings.embeddingApi?.enabled ? (texts) => embedTexts(texts, settings.embeddingApi) : null);
+        const db = await graph.syncLedgerToDb(
+          stableId,
+          snapshot,
+          settings.embeddingApi,
+          settings.embeddingApi?.enabled ? (texts) => embedTexts(texts, settings.embeddingApi) : null,
+          {
+            chat: this.getChatArray(),
+            userName: this.getUserName(),
+            charName: this.getCharName(),
+            enableRawChunks: settings.enableRawChunkFallback !== false,
+          },
+        );
         if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
         if (JSON.stringify(ledger) !== original) {
           ledger.indexMeta.rebuild = true;
@@ -708,6 +719,11 @@ class TtMemoryController {
       currentTurn: Math.max(0, this.getCurrentTurnIndex()),
       settings: this.settings,
     });
+  }
+
+  async inspectDatabaseNow(sampleLimit = 25) {
+    if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
+    return this.graph.inspectDatabase(this.stableId, this.ledger, this.settings.embeddingApi, { sampleLimit });
   }
 
   fetchModelsForDraft(apiCfg, preferKind = 'chat') {

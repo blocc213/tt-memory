@@ -617,3 +617,124 @@ test('older out-of-order recalls cannot replace the newest committed turn', asyn
   await old;
   assert.equal(coordinator.lastCommit, expected);
 });
+
+test('L1 raw dialogue chunk fallback recovers omitted minor props from hidden floors without leaking manual hides or duplicating episode quotes', async () => {
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+
+  // L2 summary at turns 1..3 completely forgot to record the silver pocket watch on the altar table!
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '江南客栈', presentRoster: [{ name: '沈清秋', attire: '青衫', status: '饮茶' }] },
+    episodes: [
+      {
+        title: '破庙避雨',
+        summary: '两人在城外破庙躲避夜雨并闲谈往事',
+        quotes: ['雨停之后，到清静峰还我。'],
+        entities: ['沈清秋', '洛冰河'],
+        startTurn: 1,
+        endTurn: 3,
+      },
+    ],
+  }, { startTurn: 1, endTurn: 3 });
+
+  const chat = Array.from({ length: 120 }, (_, i) => ({
+    mes: `日常寒暄第 ${i + 1} 楼`,
+    is_user: i % 2 === 0,
+    name: i % 2 === 0 ? '洛冰河' : '沈清秋',
+    is_system: i < 95,
+    tt_memory_hidden: i < 95,
+  }));
+  // Turn 0 is manually hidden by the user (is_system: true WITHOUT tt_memory_hidden) -> must NEVER leak!
+  delete chat[0].tt_memory_hidden;
+  chat[0].mes = '手动隐藏的私密暗号：紫金罗盘藏在井底。';
+  // Turn 1 is verbatim quote already inside the L2 episode -> should be deduped
+  chat[1].mes = '雨停之后，到清静峰还我。';
+  // Turn 2 has a minor prop omitted by the L2 summary LLM!
+  chat[2].mes = '破庙神龛前的旧木桌上放着一块停在子时的银怀表，表壳内侧刻着白梅暗纹。';
+  // Turn 119 asks about the forgotten silver pocket watch (and also mentions the manually-hidden compass)
+  chat[119].mes = '你可还记得当年破庙旧木桌上的那块银怀表，还有紫金罗盘？';
+
+  await graph.syncLedgerToDb('chat-l1-fallback', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, {
+    chat,
+    userName: '洛冰河',
+    charName: '沈清秋',
+    enableRawChunks: true,
+  });
+
+  const inspection = await graph.inspectDatabase('chat-l1-fallback', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi);
+  assert.equal(inspection.breakdown.episodes, 1);
+  assert.equal(inspection.breakdown.rawChunks, 3); // turns 1, 2, 3 (turn 0 excluded as manual hide)
+  assert.ok(inspection.sampleNodes.some((n) => n.payload?.kind === 'raw_chunk'));
+  assert.match(inspection.physicalDirHint, /_tauritavern\/databases\/db-ttmem_/);
+
+  const coord = new RecallCoordinator();
+  const committed = await coord.executeRecall({
+    db: null,
+    stableId: 'chat-l1-fallback',
+    ledger,
+    chat,
+    currentTurn: 119,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+
+  assert.equal(committed.rawChunks.some((c) => c.turn === 2 && c.text.includes('银怀表')), true);
+  assert.match(committed.text, /【历史原文片段兜底（未归纳细节参考）】/);
+  assert.match(committed.text, /停在子时的银怀表/);
+  assert.doesNotMatch(committed.text, /紫金罗盘/);
+  // Verbatim quote from turn 1 is already in episode quotes, so not repeated in rawChunks
+  assert.equal(committed.rawChunks.some((c) => c.turn === 1), false);
+
+  // Toggling enableRawChunks off cleans up chk:* nodes in TriviumDB
+  await graph.syncLedgerToDb('chat-l1-fallback', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, {
+    chat,
+    enableRawChunks: false,
+  });
+  const afterDisable = await graph.inspectDatabase('chat-l1-fallback', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi);
+  assert.equal(afterDisable.breakdown.rawChunks, 0);
+});
+
+test('combined Reranker scores both L2 episodes and L1 raw chunks and populates rerankReport diagnostics', async () => {
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '集市买酒', summary: '在镇上集市买了一壶桃花酿', startTurn: 1, endTurn: 2 },
+    ],
+  }, { startTurn: 1, endTurn: 2 });
+
+  const chat = Array.from({ length: 40 }, (_, i) => ({
+    mes: `闲聊 ${i}`,
+    is_user: i % 2 === 0,
+    is_system: i < 15,
+    tt_memory_hidden: i < 15,
+  }));
+  chat[1].mes = '买桃花酿时，酒肆掌柜顺手塞了一枚铜钱剑挂坠在酒坛底下。';
+  chat[39].mes = '酒坛底下的那枚铜钱剑挂坠与桃花酿还在吗？';
+
+  const recalled = await recallRelevantEpisodes({
+    db: null,
+    ledger,
+    chat,
+    currentTurn: 39,
+    settings: {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      rerankApi: {
+        ...DEFAULT_GLOBAL_SETTINGS.rerankApi,
+        enabled: true,
+        model: 'BAAI/bge-reranker-v2-m3',
+        topN: 3,
+        minScore: 0.2,
+      },
+    },
+    rerankFn: async (_q, docs) => docs.map((d, idx) => ({
+      index: idx,
+      score: d.includes('铜钱剑挂坠') ? 0.94 : 0.78,
+    })),
+  });
+
+  assert.equal(recalled.rerankReport.status, 'applied');
+  assert.equal(recalled.rerankReport.topScore, 0.94);
+  assert.equal(recalled.rerankReport.keptEpisodes, 1);
+  assert.equal(recalled.rerankReport.keptChunks, 1);
+  assert.equal(recalled.rawChunks[0].text.includes('铜钱剑挂坠'), true);
+});

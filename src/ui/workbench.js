@@ -36,6 +36,7 @@ export class MemoryWorkbenchUI {
     this.confirmResetArmed = false;
     this.confirmResetTimer = null;
     this.fetchedModels = { chat: [], embedding: [], rerank: [] };
+    this.dbInspection = null;
     this.statusMessage = '';
     this.overlay = null;
     this.settingsDraft = null;
@@ -981,7 +982,11 @@ export class MemoryWorkbenchUI {
             ${this.renderModelSelectHtml('ttm-rerank-model-select', this.fetchedModels.rerank, rerank.model)}
           </div>
         </div>
-        <div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end;">
+        <div style="display:flex;gap:12px;margin-top:10px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+          <label class="ttm-field-inline" title="把已隐藏/归档老楼层的对话原文按约 220 字切片存入 TriviumDB，万一小秘书摘要漏记了某个桌角小道具，提到时也能直接捞出原文兜底！">
+            <input type="checkbox" id="ttm-raw-chunk-enabled" ${settings.enableRawChunkFallback !== false ? 'checked' : ''}>
+            <span>📄 开启隐藏老楼层「原文切片入库兜底」（防小秘书漏记冷门细节，记得点上方保存 API 设置生效）</span>
+          </label>
           <button type="button" class="ttm-btn" id="ttm-rerank-test">⚡ 测试重排连接</button>
         </div>
       </section>
@@ -1025,7 +1030,73 @@ export class MemoryWorkbenchUI {
             <h3>🔍 本轮喂给主 AI 的真实记忆预览 ${lastPreview ? `(约 ${lastPreview.tokens} tokens · 注入深度 Depth ${lastPreview.depth})` : ''}</h3>
             <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-preview-now">🔄 立即试算本轮召回预览</button>
           </div>
+          ${lastPreview ? `
+            <div class="ttm-chip-list" style="margin-bottom:8px;">
+              ${(() => {
+                const rr = lastPreview.rerankReport;
+                if (!rr || rr.status === 'off') {
+                  return '<span class="ttm-badge">🎯 Reranker：未开启（当前为 TriviumDB + 本地联想 RRF 排序）</span>';
+                }
+                if (rr.status === 'applied') {
+                  return `<span class="ttm-tag ttm-tag-accent">🎯 Reranker 已生效 (${esc(rr.model)})：粗筛 ${rr.candidateEpisodes} 事件 + ${rr.candidateChunks} 原文片 → 精排保留 ${rr.keptEpisodes} 事件 + ${rr.keptChunks} 原文片 · 最高分 ${rr.topScore}</span>`;
+                }
+                if (rr.status === 'error') {
+                  return `<span class="ttm-tag ttm-tag-warn">⚠️ Reranker 调用异常已回退 RRF：${esc(rr.error)}</span>`;
+                }
+                return `<span class="ttm-badge">🎯 Reranker 待命 (${esc(rr.model)})：本轮无需要重排的历史候选</span>`;
+              })()}
+              <span class="ttm-badge">📜 召回事件卡：${(lastPreview.episodes || []).length} 条</span>
+              <span class="ttm-badge">📄 原文切片兜底：${settings.enableRawChunkFallback !== false ? `命中 ${(lastPreview.rawChunks || []).length} 段` : '已关闭'}</span>
+            </div>
+          ` : ''}
           <pre class="ttm-preview-box">${esc(lastPreview?.text || '点击右上角「立即试算本轮召回预览」或发送一条消息即可查看实际注入给大模型的记忆文本。')}</pre>
+        </section>
+
+        <section class="ttm-card">
+          <div class="ttm-card-header">
+            <h3>🗄️ TriviumDB 原生数据库实时透视（tt-server 纯后端引擎 · 前端直连检视）</h3>
+            <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-inspect-db">🔎 刷新查看底层数据库节点与统计</button>
+          </div>
+          ${this.dbInspection ? `
+            <div class="ttm-muted" style="margin-bottom:8px;font-size:12px;">
+              服务端物理目录：<code>${esc(this.dbInspection.physicalDirHint)}</code>（多设备连同一 tt-server 网址天然实时共享；跨独立端离线同步请在 TT-Sync 选 Full）
+            </div>
+            <div class="ttm-chip-list" style="margin-bottom:8px;">
+              <span class="ttm-tag ttm-tag-accent">总节点：${this.dbInspection.stats?.nodeCount ?? 0}</span>
+              <span class="ttm-tag">图谱连线 (Edges)：${this.dbInspection.stats?.graph?.edgeCount ?? 0}</span>
+              <span class="ttm-badge">向量维度 dim：${this.dbInspection.stats?.dim ?? 1}</span>
+              <span class="ttm-badge">📜 事件节点：${this.dbInspection.breakdown?.episodes ?? 0}</span>
+              <span class="ttm-badge">💞 事实节点：${this.dbInspection.breakdown?.facts ?? 0}</span>
+              <span class="ttm-badge">👤 人物实体：${this.dbInspection.breakdown?.entities ?? 0}</span>
+              <span class="ttm-badge">📄 原文切片：${this.dbInspection.breakdown?.rawChunks ?? 0}</span>
+              <span class="ttm-badge">内存估算：${((this.dbInspection.stats?.estimatedMemoryBytes || 0) / 1024).toFixed(1)} KB</span>
+            </div>
+            ${(this.dbInspection.sampleNodes || []).length > 0 ? `
+              <div class="ttm-fact-list" style="max-height:210px;overflow-y:auto;">
+                ${this.dbInspection.sampleNodes.map((n) => {
+                  const p = n.payload || {};
+                  const kind = p.kind || 'unknown';
+                  const desc = kind === 'episode'
+                    ? `(#${(p.startTurn ?? 0) + 1}) 《${p.title || ''}》${p.summary || ''}`
+                    : kind === 'fact'
+                      ? `(#${(p.validFromTurn ?? 0) + 1}起) ${p.subject || ''}${p.target ? ` → ${p.target}` : ''} [${p.predicate || ''}]：${p.object || ''}`
+                      : kind === 'raw_chunk'
+                        ? `(#${(p.turn ?? 0) + 1} ${p.speaker || ''}) 「${p.text || ''}」`
+                        : `${p.name || JSON.stringify(p)}`;
+                  return `
+                    <div class="ttm-fact-item">
+                      <div style="font-size:12px;">
+                        <span class="ttm-badge">#Node ${n.id}</span>
+                        <span class="ttm-tag">${esc(kind)}</span>
+                        <span class="ttm-muted">(连线 ${n.edgeCount} 条)</span>
+                        <span>${esc(String(desc).slice(0, 140))}</span>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            ` : '<div class="ttm-empty-hint">当前数据库暂无节点，归档过至少一批对话后即可在此检视底层图节点。</div>'}
+          ` : '<div class="ttm-empty-hint">TriviumDB 运行在 tt-server 后端本地磁盘中，平时无独立网页后台；点击右上角「🔎 刷新查看底层数据库节点与统计」即可直接透视当前存档的所有图节点与切片！</div>'}
         </section>
       ` : ''}
     `;
@@ -1042,6 +1113,9 @@ export class MemoryWorkbenchUI {
       return {
         ...settings,
         enabled: container.querySelector('#ttm-global-enabled').checked,
+        enableRawChunkFallback: container.querySelector('#ttm-raw-chunk-enabled')
+          ? container.querySelector('#ttm-raw-chunk-enabled').checked
+          : settings.enableRawChunkFallback !== false,
         logisticsApi: {
           ...settings.logisticsApi,
           source: container.querySelector('#ttm-logi-source').value,
@@ -1332,6 +1406,17 @@ export class MemoryWorkbenchUI {
         this.setStatus('本轮召回试算完成');
       } catch (err) {
         this.setStatus(`试算失败：${err.message}`);
+      }
+      this.render();
+    });
+
+    container.querySelector('#ttm-inspect-db')?.addEventListener('click', async () => {
+      this.setStatus('正在读取 TriviumDB 原生图谱节点与统计信息...');
+      try {
+        this.dbInspection = await this.ctrl.inspectDatabaseNow(25);
+        this.setStatus(`已加载 TriviumDB 底层快照（共 ${this.dbInspection.stats?.nodeCount ?? 0} 个节点）`);
+      } catch (err) {
+        this.setStatus(`读取数据库状态失败：${err.message}`);
       }
       this.render();
     });

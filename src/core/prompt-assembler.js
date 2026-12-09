@@ -171,12 +171,24 @@ export function formatEpisodesBlock(episodes, currentTurn, maxTokens = 1300) {
   return `【相关往事与原话记忆】\n${fitted.lines.join('\n')}`;
 }
 
+export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460) {
+  const valid = (rawChunks || []).filter((c) => c && Number.isInteger(c.turn) && c.turn <= currentTurn && c.text);
+  if (valid.length === 0) return '';
+
+  const chronological = [...valid].sort((a, b) => (a.turn - b.turn) || ((a.partIdx || 0) - (b.partIdx || 0)));
+  const lines = chronological.map((c) => `- (#${c.turn + 1} ${c.speaker || '对话原文'})：「${c.text}」`);
+  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  if (fitted.lines.length === 0) return '';
+  return `【历史原文片段兜底（未归纳细节参考）】\n${fitted.lines.join('\n')}`;
+}
+
 /**
  * Assembles the final memory prompt block to inject into generation.
  */
 export function assembleMemoryInjection({
   ledger,
   recalledEpisodes = [],
+  recalledRawChunks = [],
   focusEntities = [],
   currentTurn,
   settings,
@@ -212,7 +224,11 @@ export function assembleMemoryInjection({
     budget.episodes || 1300,
   );
 
-  const blocks = [sceneBlock, rpgBlock, relationsBlock, episodesBlock].filter(Boolean);
+  const rawChunksBlock = settings.enableRawChunkFallback !== false
+    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks || 460)
+    : '';
+
+  const blocks = [sceneBlock, rpgBlock, relationsBlock, episodesBlock, rawChunksBlock].filter(Boolean);
   if (blocks.length === 0) return { text: '', tokens: 0, sections: {} };
 
   const text = `<memory_context>\n以下为截至目前的真实剧情记忆与现场状态，请自然融入叙事与言行，切勿生硬复述清单：\n\n${blocks.join('\n\n')}\n</memory_context>`;
@@ -224,6 +240,7 @@ export function assembleMemoryInjection({
       rpg: rpgBlock,
       relations: relationsBlock,
       episodes: episodesBlock,
+      rawChunks: rawChunksBlock,
     },
   };
 }

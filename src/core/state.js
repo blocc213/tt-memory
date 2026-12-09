@@ -18,11 +18,13 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
   injectionPlacement: 'boundary', // 'boundary' | 'tail'
   tailDepth: 2,
   injectionRole: 0, // 0 = SYSTEM, 1 = USER, 2 = ASSISTANT
+  enableRawChunkFallback: true,
   tokenBudget: {
     scene: 360,
     rpg: 460,
     relations: 560,
     episodes: 1300,
+    rawChunks: 460,
   },
   logisticsApi: {
     source: 'custom', // 'custom' | 'st_current'

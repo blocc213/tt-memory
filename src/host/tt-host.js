@@ -1,6 +1,7 @@
 // TauriTavern / tt-server native host adapter:
 // Wraps window.__TAURITAVERN__.api.{extension.store, chat, db} + SillyTavern.getContext().
 
+import { buildArchivedRawChunks } from '../core/chunker.js';
 import {
   mergeGlobalSettings,
   normalizeLedger,
@@ -216,13 +217,13 @@ export class TriviumMemoryGraph {
   }
 
   /**
-   * Incrementally indexes newly added/modified episodes & facts, or performs a full
-   * clean rebuild if embedding dimension/model changed or rollback occurred.
+   * Incrementally indexes newly added/modified episodes, facts, and L1 archived raw chunks,
+   * or performs a full clean rebuild if embedding dimension/model changed or rollback occurred.
    */
-  syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null) {
+  syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null, options = {}) {
     const work = this.syncQueue.then(async () => {
       try {
-        return await this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn);
+        return await this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options);
       } catch (err) {
         ledger.indexMeta.rebuild = true;
         throw err;
@@ -232,12 +233,20 @@ export class TriviumMemoryGraph {
     return work;
   }
 
-  async syncLedger(stableId, ledger, embeddingConfig, embedTextsFn) {
+  async syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options = {}) {
     const { db, dim, useVec, needsFullRebuild } = await this.openForLedger(
       stableId,
       ledger,
       embeddingConfig,
     );
+    const rawChunks = !Array.isArray(options.chat)
+      ? null
+      : (options.enableRawChunks !== false && ledger.lastExtractedTurn >= 0
+        ? buildArchivedRawChunks(options.chat, ledger.lastExtractedTurn, {
+          userName: options.userName || '玩家',
+          charName: options.charName || '角色',
+        })
+        : []);
     const aliasesFingerprint = JSON.stringify(ledger.aliases);
     if (ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint
       || Object.keys(ledger.indexMeta.nodeMap).some((key) => key.startsWith('fact:')
@@ -259,12 +268,14 @@ export class TriviumMemoryGraph {
     let deletedAny = false;
     const fingerprints = ledger.indexMeta.fingerprints ||= {};
     // Payload, text and vector must all describe the same canonical version.
-    for (const [key, record] of [
-      ...ledger.episodes.map((ep) => [`ep:${ep.id}`, ep]),
-      ...ledger.facts.map((f) => [`fact:${f.id}`, f]),
-    ]) {
+    const versionedEntries = [
+      ...ledger.episodes.map((ep) => [`ep:${ep.id}`, JSON.stringify(ep)]),
+      ...ledger.facts.map((f) => [`fact:${f.id}`, JSON.stringify(f)]),
+      ...(rawChunks ? rawChunks.map((c) => [c.key, c.hash]) : []),
+    ];
+    for (const [key, fp] of versionedEntries) {
       const id = ledger.indexMeta.nodeMap[key];
-      if (Number.isSafeInteger(id) && fingerprints[key] !== JSON.stringify(record)) {
+      if (Number.isSafeInteger(id) && fingerprints[key] !== fp) {
         await db.delete(id);
         delete ledger.indexMeta.nodeMap[key];
         deletedAny = true;
@@ -275,10 +286,16 @@ export class TriviumMemoryGraph {
     const desiredKeys = new Set();
     for (const ep of ledger.episodes) desiredKeys.add(`ep:${ep.id}`);
     for (const f of ledger.facts) desiredKeys.add(`fact:${f.id}`);
+    if (rawChunks) {
+      for (const c of rawChunks) desiredKeys.add(c.key);
+    }
 
     // Delete nodes removed by rollback or manual deletion
     for (const [key, nodeId] of Object.entries(ledger.indexMeta.nodeMap)) {
-      if ((key.startsWith('ep:') || key.startsWith('fact:')) && !desiredKeys.has(key)) {
+      const isManagedRecord = key.startsWith('ep:')
+        || key.startsWith('fact:')
+        || (rawChunks !== null && key.startsWith('chk:'));
+      if (isManagedRecord && !desiredKeys.has(key)) {
         await db.delete(nodeId);
         delete ledger.indexMeta.nodeMap[key];
         deletedAny = true;
@@ -304,6 +321,15 @@ export class TriviumMemoryGraph {
       }
     }
 
+    const missingChunks = [];
+    if (rawChunks) {
+      for (const c of rawChunks) {
+        const existingId = ledger.indexMeta.nodeMap[c.key];
+        const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+        if (!present) missingChunks.push(c);
+      }
+    }
+
     let epVectors = null;
     if (useVec && embedTextsFn && missingEpisodes.length > 0) {
       epVectors = await embedTextsFn(missingEpisodes.map((ep) => this.episodeIndexText(ep)));
@@ -312,8 +338,16 @@ export class TriviumMemoryGraph {
     if (useVec && embedTextsFn && missingFacts.length > 0) {
       factVectors = await embedTextsFn(missingFacts.map((f) => this.factIndexText(f)));
     }
+    let chunkVectors = null;
+    if (useVec && embedTextsFn && missingChunks.length > 0) {
+      chunkVectors = await embedTextsFn(missingChunks.map((c) => `${c.speaker}: ${c.text}`));
+    }
     if (useVec) {
-      for (const [records, vectors] of [[missingEpisodes, epVectors], [missingFacts, factVectors]]) {
+      for (const [records, vectors] of [
+        [missingEpisodes, epVectors],
+        [missingFacts, factVectors],
+        [missingChunks, chunkVectors],
+      ]) {
         if (records.length && (!Array.isArray(vectors) || vectors.length !== records.length
           || vectors.some((v) => !Array.isArray(v) || v.length !== dim || !v.every(Number.isFinite)))) {
           throw new Error('Embedding response does not match database dimensions');
@@ -433,13 +467,53 @@ export class TriviumMemoryGraph {
       }
     }
 
+    for (let i = 0; i < missingChunks.length; i++) {
+      const c = missingChunks[i];
+      const vec = (chunkVectors && Array.isArray(chunkVectors[i]) && chunkVectors[i].length === dim)
+        ? chunkVectors[i]
+        : this.zeroOrUnitVector(dim);
+      const id = await db.insert(vec, {
+        kind: 'raw_chunk',
+        chunkKey: c.key,
+        startTurn: c.turn,
+        turn: c.turn,
+        partIdx: c.partIdx,
+        speaker: c.speaker,
+        text: c.text,
+      });
+      ledger.indexMeta.nodeMap[c.key] = id;
+      await db.indexText(id, `${c.speaker} ${c.text}`);
+      await db.indexKeyword(id, c.speaker);
+
+      const speakerNodeId = await this.ensureEntityNode(db, ledger, c.speaker, dim);
+      if (speakerNodeId !== null) {
+        await db.link(speakerNodeId, id, 'spoke_in', 0.65);
+        await db.link(id, speakerNodeId, 'speaker', 0.65);
+      }
+      for (const ep of ledger.episodes) {
+        if (c.turn >= ep.startTurn && c.turn <= ep.endTurn) {
+          const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+          if (Number.isSafeInteger(epNodeId)) {
+            await db.link(epNodeId, id, 'evidenced_by', 0.8);
+            await db.link(id, epNodeId, 'in_episode', 0.8);
+          }
+        }
+      }
+      indexedAnyText = true;
+    }
+
     if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
       await db.buildTextIndex();
     } else {
       await db.flush();
     }
 
+    const preservedChunkFps = rawChunks === null
+      ? Object.entries(fingerprints).filter(([k]) => k.startsWith('chk:'))
+      : rawChunks.map((c) => [c.key, c.hash]);
+
     ledger.indexMeta.fingerprints = Object.fromEntries([
+      ...preservedChunkFps,
       ...ledger.episodes.map((ep) => [`ep:${ep.id}`, JSON.stringify(ep)]),
       ...ledger.facts.map((f) => [`fact:${f.id}`, JSON.stringify(f)]),
     ]);
@@ -447,5 +521,49 @@ export class TriviumMemoryGraph {
     ledger.indexMeta.dirty = false;
     ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     return db;
+  }
+
+  async inspectDatabase(stableId, ledger, embeddingConfig, { sampleLimit = 25 } = {}) {
+    const { db, namespace, dim } = await this.openForLedger(stableId, ledger, embeddingConfig);
+    const stats = typeof db.stats === 'function'
+      ? await db.stats()
+      : { namespace, dim, nodeCount: Object.keys(ledger.indexMeta.nodeMap || {}).length, estimatedMemoryBytes: 0, graph: { nodeCount: 0, edgeCount: 0 } };
+
+    const keys = Object.keys(ledger.indexMeta.nodeMap || {});
+    const breakdown = {
+      episodes: keys.filter((k) => k.startsWith('ep:')).length,
+      facts: keys.filter((k) => k.startsWith('fact:')).length,
+      entities: keys.filter((k) => k.startsWith('entity:')).length,
+      rawChunks: keys.filter((k) => k.startsWith('chk:')).length,
+    };
+
+    const sampleNodes = [];
+    if (typeof db.query === 'function' && sampleLimit > 0) {
+      try {
+        const res = await db.query('MATCH (n) RETURN n');
+        if (res?.type === 'query' && Array.isArray(res.rows)) {
+          for (const row of res.rows.slice(-sampleLimit).reverse()) {
+            for (const val of Object.values(row)) {
+              if (val?.type === 'node' && val.value) {
+                sampleNodes.push({
+                  id: val.value.id,
+                  payload: val.value.payload,
+                  edgeCount: Array.isArray(val.value.edges) ? val.value.edges.length : 0,
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // Optional inspection sample
+      }
+    }
+
+    return {
+      stats,
+      breakdown,
+      physicalDirHint: `_tauritavern/databases/db-${stats.namespace || namespace}/`,
+      sampleNodes,
+    };
   }
 }

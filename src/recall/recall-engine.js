@@ -2,6 +2,7 @@
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
 import { embedTexts, rerankDocuments } from '../ai/llm-client.js';
+import { buildArchivedRawChunks } from '../core/chunker.js';
 import { isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection } from '../core/prompt-assembler.js';
 import {
@@ -182,9 +183,93 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
     .map((x) => x.ep);
 }
 
+function canRecallRawChunk(chunk, currentTurn, fullVisibleStartTurn, chat) {
+  if (!chunk || chunk.turn > currentTurn) return false;
+  if (chat && isUserManuallyHidden(chat[chunk.turn])) return false;
+  const isHiddenFloor = Boolean(chat?.[chunk.turn]?.is_system);
+  return isHiddenFloor || chunk.turn < fullVisibleStartTurn;
+}
+
+/**
+ * Scores archived L1 verbatim dialogue chunks for specific detail overlap with recent dialogue.
+ * Requires specific content token overlap (beyond omnipresent scene character names) and boosts
+ * details that were omitted by the turn's L2 episode summary.
+ */
+export function scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, { topK = 8 } = {}) {
+  if (!Array.isArray(eligibleChunks) || eligibleChunks.length === 0) return [];
+  const rawTokens = new Set(tokenizeForRecall(queryInfo.rawQueryText));
+  if (rawTokens.size === 0) return [];
+
+  const rosterNameTokens = new Set();
+  for (const p of ledger.scene?.presentRoster || []) {
+    for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
+  }
+  const specificQueryTokens = new Set([...rawTokens].filter((t) => !rosterNameTokens.has(t)));
+
+  // Pre-tokenize L2 episodes by covered turn so missed details get a novelty boost
+  const episodeTokensByTurn = new Map();
+  for (const ep of ledger.episodes || []) {
+    const epToks = tokenizeForRecall(`${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')}`);
+    for (let t = ep.startTurn; t <= ep.endTurn; t++) {
+      let set = episodeTokensByTurn.get(t);
+      if (!set) episodeTokensByTurn.set(t, set = new Set());
+      for (const tok of epToks) set.add(tok);
+    }
+  }
+
+  const scored = [];
+  for (const chunk of eligibleChunks) {
+    const cTokens = tokenizeForRecall(chunk.text);
+    if (cTokens.length === 0) continue;
+    let rawHits = 0;
+    let specificHits = 0;
+    let novelHits = 0;
+    let hasLongTokenHit = false;
+    const coveredEpToks = episodeTokensByTurn.get(chunk.turn);
+
+    for (const tok of cTokens) {
+      if (rawTokens.has(tok)) {
+        rawHits++;
+        if (specificQueryTokens.has(tok)) {
+          specificHits++;
+          if (tok.length >= 3) hasLongTokenHit = true;
+          if (!coveredEpToks || !coveredEpToks.has(tok)) novelHits++;
+        }
+      }
+    }
+
+    if (specificHits < 2 && !hasLongTokenHit && rawHits < 3) continue;
+    const score = ((rawHits + specificHits * 0.6) / Math.sqrt(cTokens.length + 8)) * 4.0
+      + (novelHits > 0 ? 0.45 : 0);
+    if (score >= 0.85) {
+      scored.push({ chunk, score });
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK)
+    .map((x) => x.chunk);
+}
+
+function dedupeChunksAgainstEpisodes(chunks, selectedEpisodes) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return [];
+  const norm = (s) => String(s ?? '').replace(/[\s「」『』“”"'，。！？、；：,.!?;:]/g, '');
+  const coveredBlobs = (selectedEpisodes || []).map((ep) => norm(
+    `${ep.summary || ''} ${(ep.quotes || []).join(' ')}`,
+  )).filter(Boolean);
+
+  return chunks.filter((c) => {
+    const nc = norm(c.text);
+    if (!nc) return false;
+    return !coveredBlobs.some((blob) => blob.includes(nc));
+  });
+}
+
 /**
  * Combines TriviumDB's native cognitive searchAdvanced (Vector + BM25 + 2-hop Graph PPR +
- * DPP diversity + Refractory Fatigue) with local alias/hook associative scoring via RRF.
+ * DPP diversity + Refractory Fatigue) with local alias/hook associative scoring via RRF,
+ * plus L1 verbatim chunk fallback and optional cross-encoder Reranker diagnostics.
  */
 export async function recallRelevantEpisodes({
   db,
@@ -193,6 +278,7 @@ export async function recallRelevantEpisodes({
   currentTurn,
   settings,
   topK = 6,
+  maxRawChunks = 3,
   rerankFn = rerankDocuments,
 }) {
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
@@ -200,9 +286,14 @@ export async function recallRelevantEpisodes({
   // unless the floor was already auto-hidden (`is_system === true`).
   const immediateTailWindow = Math.min(keepVisible, 6);
   const visibleStartTurn = Math.max(0, currentTurn - immediateTailWindow + 1);
-  const candidateLimit = settings.rerankApi?.enabled && settings.rerankApi?.model
+  const fullVisibleStartTurn = Math.max(0, currentTurn - keepVisible + 1);
+
+  const rerankEnabled = Boolean(settings.rerankApi?.enabled && settings.rerankApi?.model);
+  const candidateLimit = rerankEnabled
     ? Math.max(18, topK * 3)
     : Math.max(topK * 2, 10);
+  const enableRawChunks = settings.enableRawChunkFallback !== false && maxRawChunks > 0;
+  const rawCandidateLimit = rerankEnabled ? Math.max(8, maxRawChunks * 3) : Math.max(6, maxRawChunks * 2);
 
   const queryInfo = buildRecallQuery(chat, ledger, currentTurn);
   const localHits = scoreEpisodesLocally(ledger, queryInfo, {
@@ -212,8 +303,18 @@ export async function recallRelevantEpisodes({
     topK: candidateLimit,
   });
 
+  const allArchivedChunks = (enableRawChunks && Array.isArray(chat) && ledger.lastExtractedTurn >= 0)
+    ? buildArchivedRawChunks(chat, Math.min(currentTurn, ledger.lastExtractedTurn))
+    : [];
+  const eligibleChunks = allArchivedChunks.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
+  const chunkByKey = new Map(eligibleChunks.map((c) => [c.key, c]));
+  const localChunkHits = enableRawChunks
+    ? scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, { topK: rawCandidateLimit })
+    : [];
+
   let dbEpisodeIds = [];
-  if (db && (ledger.episodes?.length || 0) > 0) {
+  let dbChunkKeys = [];
+  if (db && ((ledger.episodes?.length || 0) > 0 || eligibleChunks.length > 0)) {
     try {
       let queryVec = null;
       if (settings.embeddingApi?.enabled && settings.embeddingApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
@@ -225,9 +326,13 @@ export async function recallRelevantEpisodes({
         }
       }
 
+      const payloadFilter = eligibleChunks.length > 0
+        ? { startTurn: { $lte: currentTurn } }
+        : { kind: 'episode', startTurn: { $lte: currentTurn } };
+
       const adv = await db.searchAdvanced(queryVec, {
         queryText: queryInfo.augmentedQueryText.slice(0, 600),
-        topK: candidateLimit,
+        topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
         recallK: Math.max(24, topK * 6),
         rerankK: Math.max(16, topK * 4),
         expandDepth: 2,
@@ -236,15 +341,14 @@ export async function recallRelevantEpisodes({
         enableTextHybridSearch: true,
         enableDpp: true,
         enableRefractoryFatigue: true,
-        payloadFilter: {
-          kind: 'episode',
-          startTurn: { $lte: currentTurn },
-        },
+        payloadFilter,
       });
 
-      dbEpisodeIds = [...new Set((Array.isArray(adv?.hits) ? adv.hits : [])
-        .map((h) => h?.payload?.epId)
-        .filter(Boolean))];
+      const hits = Array.isArray(adv?.hits) ? adv.hits : [];
+      dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
+      if (eligibleChunks.length > 0) {
+        dbChunkKeys = [...new Set(hits.map((h) => h?.payload?.chunkKey).filter(Boolean))];
+      }
     } catch (err) {
       console.warn('[TT-Memory] TriviumDB searchAdvanced fallback to local recall:', err?.message || err);
     }
@@ -271,35 +375,73 @@ export async function recallRelevantEpisodes({
     .map(([id]) => epById.get(id))
     .filter(Boolean);
 
-  let finalEpisodes = rrfCandidates.slice(0, topK);
+  const chunkRrfScores = new Map();
+  dbChunkKeys.forEach((key, rank) => {
+    if (!chunkByKey.has(key)) return;
+    chunkRrfScores.set(key, (chunkRrfScores.get(key) || 0) + 1.15 / (K + rank + 1));
+  });
+  localChunkHits.forEach((c, rank) => {
+    chunkRrfScores.set(c.key, (chunkRrfScores.get(c.key) || 0) + 1.0 / (K + rank + 1));
+  });
+  const rrfChunkCandidates = Array.from(chunkRrfScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, rawCandidateLimit)
+    .map(([key]) => chunkByKey.get(key))
+    .filter(Boolean);
 
-  if (
-    settings.rerankApi?.enabled
-    && settings.rerankApi?.model
-    && rrfCandidates.length > 1
-    && typeof rerankFn === 'function'
-  ) {
-    try {
-      const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
-      const docs = rrfCandidates.map((ep) => [
+  let finalEpisodes = rrfCandidates.slice(0, topK);
+  let finalRawChunks = dedupeChunksAgainstEpisodes(rrfChunkCandidates, finalEpisodes).slice(0, maxRawChunks);
+
+  const minScore = Number.isFinite(Number(settings.rerankApi?.minScore))
+    ? Number(settings.rerankApi.minScore)
+    : 0.05;
+  const rerankReport = {
+    enabled: rerankEnabled,
+    model: rerankEnabled ? String(settings.rerankApi.model) : '',
+    status: rerankEnabled ? 'idle' : 'off',
+    candidateEpisodes: rrfCandidates.length,
+    candidateChunks: rrfChunkCandidates.length,
+    keptEpisodes: finalEpisodes.length,
+    keptChunks: finalRawChunks.length,
+    topScore: null,
+    minScore,
+    error: '',
+  };
+
+  const combined = [
+    ...rrfCandidates.map((ep) => ({
+      type: 'episode',
+      item: ep,
+      doc: [
         ep.title ? `《${ep.title}》` : '',
         ep.summary,
         ...(ep.quotes || []).map((q) => `「${q}」`),
         ep.hook && !ep.hookResolved ? `伏笔：${ep.hook}` : '',
-      ].filter(Boolean).join(' '));
+      ].filter(Boolean).join(' '),
+    })),
+    ...rrfChunkCandidates.map((c) => ({
+      type: 'chunk',
+      item: c,
+      doc: `(#${c.turn + 1} ${c.speaker}) ${c.text}`,
+    })),
+  ];
 
-      const minScore = Number.isFinite(Number(settings.rerankApi.minScore))
-        ? Number(settings.rerankApi.minScore)
-        : 0.05;
+  if (rerankEnabled && combined.length >= 1 && typeof rerankFn === 'function') {
+    try {
+      const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
       const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(settings.rerankApi.topN)) || topK));
-      const ranked = await rerankFn(rerankQuery, docs, {
+      const requestTopN = rrfChunkCandidates.length > 0
+        ? combined.length
+        : Math.min(combined.length, desiredTop);
+
+      const ranked = await rerankFn(rerankQuery, combined.map((x) => x.doc), {
         ...settings.rerankApi,
-        topN: desiredTop,
+        topN: requestTopN,
       });
 
       const seen = new Set();
       const valid = ranked
-        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < rrfCandidates.length && Number.isFinite(r.score))
+        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < combined.length && Number.isFinite(r.score))
         .sort((a, b) => b.score - a.score)
         .filter((r) => {
           if (seen.has(r.index)) return false;
@@ -307,17 +449,32 @@ export async function recallRelevantEpisodes({
           return true;
         });
       if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
+
       finalEpisodes = valid
-        .filter((r) => r.score >= minScore)
+        .filter((r) => combined[r.index].type === 'episode' && r.score >= minScore)
         .slice(0, desiredTop)
-        .map((r) => rrfCandidates[r.index]);
+        .map((r) => combined[r.index].item);
+
+      const rankedChunks = valid
+        .filter((r) => combined[r.index].type === 'chunk' && r.score >= minScore)
+        .map((r) => combined[r.index].item);
+      finalRawChunks = dedupeChunksAgainstEpisodes(rankedChunks, finalEpisodes).slice(0, maxRawChunks);
+
+      rerankReport.status = 'applied';
+      rerankReport.topScore = Number(valid[0].score.toFixed(4));
+      rerankReport.keptEpisodes = finalEpisodes.length;
+      rerankReport.keptChunks = finalRawChunks.length;
     } catch (err) {
+      rerankReport.status = 'error';
+      rerankReport.error = String(err?.message || err);
       console.warn('[TT-Memory] Rerank failed, falling back to RRF ranking:', err?.message || err);
     }
   }
 
   return {
     episodes: finalEpisodes,
+    rawChunks: finalRawChunks,
+    rerankReport,
     focusEntities: queryInfo.focusEntities,
     visibleStartTurn,
     queryPreview: queryInfo.augmentedQueryText.slice(0, 200),
@@ -358,8 +515,12 @@ export class RecallCoordinator {
     this.requestId = 0;
   }
 
-  buildTurnSignature(stableId, currentTurn, ledger) {
-    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}`;
+  buildTurnSignature(stableId, currentTurn, ledger, settings = null) {
+    const rawFlag = settings?.enableRawChunkFallback !== false ? 'raw1' : 'raw0';
+    const rrFlag = settings?.rerankApi?.enabled && settings?.rerankApi?.model
+      ? `rr:${settings.rerankApi.model}`
+      : 'rr:off';
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}`;
   }
 
   invalidate() {
@@ -370,7 +531,7 @@ export class RecallCoordinator {
   }
 
   startPrefetch(params) {
-    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger);
+    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings);
     if (this.lastCommit?.signature === sig || this.inflightPrefetch?.signature === sig) return;
     const pending = { signature: sig, promise: null };
     pending.promise = this.executeRecall(params, sig)
@@ -392,7 +553,7 @@ export class RecallCoordinator {
     currentTurn,
     settings,
   }, signature = null) {
-    const sig = signature || this.buildTurnSignature(stableId, currentTurn, ledger);
+    const sig = signature || this.buildTurnSignature(stableId, currentTurn, ledger, settings);
     const revision = this.revision;
     const requestId = ++this.requestId;
 
@@ -407,6 +568,7 @@ export class RecallCoordinator {
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodes,
+      recalledRawChunks: recalled.rawChunks,
       focusEntities: recalled.focusEntities,
       currentTurn,
       settings,
@@ -421,6 +583,8 @@ export class RecallCoordinator {
       sections: assembled.sections,
       depth,
       episodes: recalled.episodes,
+      rawChunks: recalled.rawChunks,
+      rerankReport: recalled.rerankReport,
       focusEntities: recalled.focusEntities,
       timestamp: Date.now(),
     };
@@ -436,7 +600,7 @@ export class RecallCoordinator {
       return null;
     }
 
-    const sig = this.buildTurnSignature(stableId, currentTurn, ledger);
+    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings);
     const revision = this.revision;
 
     let result = null;
