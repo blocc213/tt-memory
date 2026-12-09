@@ -4,18 +4,18 @@
 import { getActiveFactsAtTurn, resolveCanonicalName } from '../core/state.js';
 
 const TREND_COLORS = {
-  生死相托: '#f43f5e',
-  亲密: '#fb7185',
-  信赖: '#10b981',
-  缓和: '#38bdf8',
-  陌生: '#94a3b8',
-  戒备: '#f59e0b',
-  敌视: '#ef4444',
-  破裂: '#dc2626',
+  生死相托: '#e3b77a',
+  亲密: '#d99a8f',
+  信赖: '#8fb3d9',
+  缓和: '#9cc4b2',
+  陌生: '#7d838f',
+  戒备: '#c9a25c',
+  敌视: '#c97a6d',
+  破裂: '#8a5a5a',
 };
 
 function colorForTrend(trend) {
-  return TREND_COLORS[trend] || '#60a5fa';
+  return TREND_COLORS[trend] || '#68707d';
 }
 
 export function buildGraphData(ledger, protagonistName = '', currentTurn = Infinity) {
@@ -179,8 +179,8 @@ export function renderRelationGraphSvg(container, ledger, {
 
     const line = document.createElementNS(NS, 'line');
     line.setAttribute('stroke', stroke);
-    line.setAttribute('stroke-width', isSelected ? '3.4' : '2');
-    line.setAttribute('stroke-opacity', isSelected ? '1' : '0.78');
+    line.setAttribute('stroke-width', isSelected ? '2.4' : '1.35');
+    line.setAttribute('stroke-opacity', isSelected ? '0.98' : '0.68');
 
     const hitLine = document.createElementNS(NS, 'line');
     hitLine.setAttribute('stroke', 'transparent');
@@ -209,15 +209,28 @@ export function renderRelationGraphSvg(container, ledger, {
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('class', `ttm-graph-node${isSelected ? ' is-selected' : ''}`);
 
+    const r = node.isProtagonist ? 21 : (node.isPresent ? 18 : 15);
+    if (isSelected) {
+      const halo = document.createElementNS(NS, 'circle');
+      halo.setAttribute('r', String(r + 5));
+      halo.setAttribute('fill', 'none');
+      halo.setAttribute('stroke', '#8fb3d9');
+      halo.setAttribute('stroke-opacity', '0.35');
+      halo.setAttribute('stroke-width', '4');
+      g.appendChild(halo);
+    }
+
     const circle = document.createElementNS(NS, 'circle');
-    const r = node.isProtagonist ? 22 : (node.isPresent ? 19 : 16);
     circle.setAttribute('r', String(r));
     circle.setAttribute(
       'fill',
-      node.isProtagonist ? '#6366f1' : (node.isPresent ? '#0ea5e9' : '#334155'),
+      node.isProtagonist ? '#26313f' : (node.isPresent ? '#212927' : '#1e2026'),
     );
-    circle.setAttribute('stroke', isSelected ? '#fde047' : (node.isPresent ? '#7dd3fc' : '#64748b'));
-    circle.setAttribute('stroke-width', isSelected ? '3' : '1.8');
+    circle.setAttribute(
+      'stroke',
+      isSelected ? '#8fb3d9' : (node.isProtagonist ? '#8fb3d9' : (node.isPresent ? '#9cc4b2' : '#434854')),
+    );
+    circle.setAttribute('stroke-width', isSelected ? '1.8' : (node.isProtagonist ? '1.5' : '1.2'));
 
     const text = document.createElementNS(NS, 'text');
     text.setAttribute('class', 'ttm-graph-node-label');

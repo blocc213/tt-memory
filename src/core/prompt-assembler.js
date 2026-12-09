@@ -25,6 +25,19 @@ export function estimateTokens(text) {
   return Math.ceil(cjk * 0.85 + other * 0.32);
 }
 
+function truncateLineToBudget(line, maxTokens) {
+  if (maxTokens <= 1) return '';
+  if (estimateTokens(line) <= maxTokens) return line;
+  let lo = 0;
+  let hi = line.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (estimateTokens(`${line.slice(0, mid)}…`) <= maxTokens) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo > 0 ? `${line.slice(0, lo)}…` : '';
+}
+
 function fitLinesWithinBudget(lines, maxTokens) {
   const out = [];
   let used = 0;
@@ -33,10 +46,11 @@ function fitLinesWithinBudget(lines, maxTokens) {
     const cost = estimateTokens(line) + 1;
     if (used + cost > maxTokens && out.length > 0) break;
     if (cost > maxTokens && out.length === 0) {
-      // Truncate single oversized line rather than emitting nothing
-      const ratio = Math.max(0.2, maxTokens / cost);
-      out.push(`${line.slice(0, Math.max(40, Math.floor(line.length * ratio)))}…`);
-      used = maxTokens;
+      const clipped = truncateLineToBudget(line, Math.max(0, maxTokens - 1));
+      if (clipped) {
+        out.push(clipped);
+        used = estimateTokens(clipped) + 1;
+      }
       break;
     }
     out.push(line);
@@ -147,28 +161,84 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   return `【人物印象与既定事实】\n${fitted.lines.join('\n')}`;
 }
 
+function formatSingleEpisodeLine(ep) {
+  const turnLabel = ep.startTurn === ep.endTurn
+    ? `#${ep.startTurn + 1}`
+    : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
+  const pinMark = ep.pinned ? '📌 ' : (ep.importance === 'milestone' ? '⭐ ' : '');
+  const quotePart = Array.isArray(ep.quotes) && ep.quotes.length > 0
+    ? ` 原话：「${ep.quotes.join('」 / 「')}」`
+    : '';
+  const hookPart = ep.hook && !ep.hookResolved ? ` [未完伏笔：${ep.hook}]` : '';
+  return `- (${turnLabel}) ${pinMark}${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quotePart}${hookPart}`;
+}
+
+/**
+ * Selects episodes within `maxTokens` according to their input priority order
+ * (pinned -> mid-term hidden seam bridge -> recalled associative hits),
+ * then outputs the budget-approved lines sorted chronologically so narrative causality stays intact!
+ */
 export function formatEpisodesBlock(episodes, currentTurn, maxTokens = 1300) {
   const valid = (episodes || [])
-    .filter((ep) => ep && ep.startTurn <= currentTurn);
+    .filter((ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn);
   if (valid.length === 0) return '';
 
-  const lines = [];
-  // Sort selected episodes chronologically so narrative causality is never scrambled!
-  const chronological = [...valid].sort((a, b) => a.startTurn - b.startTurn);
-  for (const ep of chronological) {
-    const turnLabel = ep.startTurn === ep.endTurn
-      ? `#${ep.startTurn + 1}`
-      : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
-    const pinMark = ep.pinned ? '📌 ' : (ep.importance === 'milestone' ? '⭐ ' : '');
-    const quotePart = Array.isArray(ep.quotes) && ep.quotes.length > 0
-      ? ` 原话：「${ep.quotes.join('」 / 「')}」`
-      : '';
-    const hookPart = ep.hook && !ep.hookResolved ? ` [未完伏笔：${ep.hook}]` : '';
-    lines.push(`- (${turnLabel}) ${pinMark}${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quotePart}${hookPart}`);
+  const selected = [];
+  let used = 0;
+  for (const ep of valid) {
+    const line = formatSingleEpisodeLine(ep);
+    const cost = estimateTokens(line) + 1;
+    if (used + cost > maxTokens && selected.length > 0) continue;
+    if (cost > maxTokens && selected.length === 0) {
+      const clipped = truncateLineToBudget(line, Math.max(0, maxTokens - 1));
+      if (clipped) selected.push({ ep, line: clipped });
+      break;
+    }
+    selected.push({ ep, line });
+    used += cost;
   }
 
-  const fitted = fitLinesWithinBudget(lines, maxTokens);
-  return `【相关往事与原话记忆】\n${fitted.lines.join('\n')}`;
+  if (selected.length === 0) return '';
+  selected.sort((a, b) => (a.ep.startTurn - b.ep.startTurn) || ((a.ep.endTurn ?? a.ep.startTurn) - (b.ep.endTurn ?? b.ep.startTurn)));
+  return `【相关往事与原话记忆】\n${selected.map((x) => x.line).join('\n')}`;
+}
+
+/**
+ * Finds up to `limit` most recent archived episodes that genuinely bridge hidden floors
+ * right outside the currently visible chat window (`autoHide` seam), preventing mid-term
+ * amnesia on pure banter turns without echoing visible unhidden floors.
+ */
+export function selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, limit = 2) {
+  if (!Array.isArray(chat) || chat.length === 0 || limit <= 0) return [];
+  const episodes = ledger?.episodes || [];
+  if (episodes.length === 0) return [];
+
+  // Determine the start of the contiguous unhidden visible tail at `currentTurn`
+  const hi = Math.min(chat.length - 1, currentTurn);
+  let visibleTailStart = hi + 1;
+  for (let t = hi; t >= 0; t--) {
+    if (chat[t]?.is_system) break;
+    visibleTailStart = t;
+  }
+  // If no hidden floor exists before visibleTailStart, there is no hidden seam to bridge
+  if (visibleTailStart <= 0) return [];
+
+  const seamCandidates = episodes.filter((ep) => {
+    if (!ep) return false;
+    const endT = ep.endTurn ?? ep.startTurn;
+    if (endT > currentTurn || endT >= visibleTailStart) return false;
+    if (isEpisodeManuallyHidden(ep, chat)) return false;
+    for (let t = ep.startTurn; t <= endT; t++) {
+      if (chat[t]?.is_system && !isUserManuallyHidden(chat[t])) return true;
+    }
+    return false;
+  });
+
+  if (seamCandidates.length === 0) return [];
+  // Pick the latest `limit` distinct turn-span episodes right below `visibleTailStart`
+  return [...seamCandidates]
+    .sort((a, b) => ((b.endTurn ?? b.startTurn) - (a.endTurn ?? a.startTurn)) || (b.startTurn - a.startTurn))
+    .slice(0, limit);
 }
 
 export function dedupeChunksAgainstText(chunks, emittedText) {
@@ -233,11 +303,15 @@ export function assembleMemoryInjection({
     budget.relations || 560,
   );
 
+  // Priority order for budget fitting: 1) Pinned -> 2) Mid-term hidden seam bridge -> 3) Recalled associative hits
   const episodeMap = new Map();
   const available = (ep) => (ep.endTurn ?? ep.startTurn) <= currentTurn
     && !(chat && isEpisodeManuallyHidden(ep, chat));
   for (const ep of ledger.episodes || []) {
     if (available(ep) && ep.pinned) episodeMap.set(ep.id, ep);
+  }
+  for (const ep of selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2)) {
+    if (ep && available(ep) && !episodeMap.has(ep.id)) episodeMap.set(ep.id, ep);
   }
   for (const ep of recalledEpisodes || []) {
     if (ep && available(ep) && !episodeMap.has(ep.id)) episodeMap.set(ep.id, ep);

@@ -9,7 +9,9 @@ import {
 import {
   callLogisticsLlm,
   embedTexts,
+  explainApiError,
   fetchModelList,
+  isTransientApiError,
   l2Normalize,
   rerankDocuments,
   sortModelsByKind,
@@ -783,8 +785,9 @@ test('Astra audit fixes: manual-hide invalidates same-turn cache & mid-flight re
   assert.equal(nodes.has(oldChunk0Id), false);
   assert.match(nodes.get(replacedChunk0Id).payload.text, /玄铁虎符/);
 
-  // 2. Post-budget episode truncation: shrink episodes budget so episode #2 ("青玉古卷切莫外传。") is cut;
+  // 2. Post-budget episode truncation: pin episode #1 and shrink episodes budget so episode #2 ("青玉古卷切莫外传。") is cut;
   // its verbatim raw chunk at turn 1 must NOT be falsely deduped away!
+  ledger.episodes[0].pinned = true;
   chat[29].mes = '竹林石桌下的玄铁虎符与青玉古卷切莫外传还记得吗？';
   let observedFilter = null;
   const mockDb = {
@@ -827,4 +830,131 @@ test('Astra audit fixes: manual-hide invalidates same-turn cache & mid-flight re
     setPromptFn: (txt) => { promptOut = txt; },
   });
   assert.doesNotMatch(promptOut, /玄铁虎符/);
+});
+
+test('JSON state-machine sanitizer repairs illegal escapes (\\|, \\\') and unescaped newlines inside strings without corrupting valid escapes', () => {
+  const dirtyRaw = `<think>reasoning with | and \\</think>
+\`\`\`json
+{
+  "episodes": [
+    {
+      "title": "牌匾题字",
+      "summary": "门楣刻着 \\| 天下第一 \\' 客栈，掌柜递来纸条：\\n第一行\n第二行，路径 C:\\\\temp\\\\note，Unicode \\u4e2d\\u6587，引号 \\"完好\\""
+    }
+  ]
+}
+\`\`\``;
+  const parsed = parseExtractionResponse(dirtyRaw, { startTurn: 0, endTurn: 1 });
+  assert.equal(parsed.episodes.length, 1);
+  assert.match(parsed.episodes[0].summary, /\\\| 天下第一 \\' 客栈/);
+  assert.match(parsed.episodes[0].summary, /第一行\n第二行/);
+  assert.match(parsed.episodes[0].summary, /C:\\temp\\note/);
+  assert.match(parsed.episodes[0].summary, /Unicode 中文，引号 "完好"/);
+});
+
+test('extractRangeIntoLedger auto-retries once on transient 502/429 errors, fails fast on 401 auth errors, and explainApiError translates causes', async (t) => {
+  const cfgSettings = {
+    ...DEFAULT_GLOBAL_SETTINGS,
+    logisticsApi: { ...DEFAULT_GLOBAL_SETTINGS.logisticsApi, model: 'test-sec', apiKey: 'sk-test12345678', useTtProxy: false },
+  };
+  const chat = [
+    { is_user: true, mes: '我们登上前往蓬莱的客船。' },
+    { is_user: false, name: '船夫', mes: '客官坐稳，今晚涨潮出港。' },
+  ];
+
+  // Case 1: Transient HTTP 502 on attempt 1 -> auto-retries and succeeds on attempt 2!
+  let calls = 0;
+  const retryEvents = [];
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    if (calls === 1) {
+      return { ok: false, status: 502, text: async () => 'Bad Gateway' };
+    }
+    return {
+      ok: true,
+      text: async () => JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ episodes: [{ title: '涨潮登船', summary: '乘船前往蓬莱' }] }) } }],
+      }),
+    };
+  });
+
+  const ledger = createEmptyLedger('story');
+  const res = await extractRangeIntoLedger({
+    ledger,
+    chat,
+    startTurn: 0,
+    endTurn: 1,
+    settings: cfgSettings,
+    retryDelayMs: 5,
+    onRetry: (info) => retryEvents.push(info),
+  });
+  assert.equal(calls, 2);
+  assert.equal(retryEvents.length, 1);
+  assert.equal(retryEvents[0].nextAttempt, 2);
+  assert.equal(res.episodesCount, 1);
+  assert.equal(ledger.episodes[0].title, '涨潮登船');
+
+  // Case 2: Permanent HTTP 401 invalid API key -> fails immediately after 1 call (zero wasted retries!)
+  let authCalls = 0;
+  globalThis.fetch = async () => {
+    authCalls++;
+    return { ok: false, status: 401, text: async () => JSON.stringify({ error: { message: 'Invalid API key' } }) };
+  };
+  const ledger2 = createEmptyLedger('story');
+  let caught401 = null;
+  await assert.rejects(async () => {
+    try {
+      await extractRangeIntoLedger({ ledger: ledger2, chat, startTurn: 0, endTurn: 1, settings: cfgSettings, retryDelayMs: 5 });
+    } catch (err) {
+      caught401 = err;
+      throw err;
+    }
+  }, /HTTP 401/);
+  assert.equal(authCalls, 1);
+  assert.equal(isTransientApiError(caught401), false);
+  assert.match(explainApiError(caught401, '后台自动记账'), /密钥 \(API Key\)/);
+  assert.match(explainApiError(new Error('HTTP 404: not found'), '拉取模型'), /\/v1/);
+  assert.match(explainApiError(new Error('Failed to fetch'), '测试连接'), /走 tt-server 后端代理/);
+});
+
+test('mid-term continuity seam bridge keeps latest 2 just-hidden episodes on zero-keyword banter turns without echoing visible turns', async () => {
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '远古初遇', summary: '在青石镇茶寮初识', startTurn: 2, endTurn: 3 }],
+  }, { startTurn: 2, endTurn: 3 });
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '码头验牒', summary: '在津门码头出示通关文牒获准登船', startTurn: 74, endTurn: 76 },
+      { title: '登船入舱', summary: '登上远洋海船并分配到二层甲板东侧船舱', startTurn: 77, endTurn: 79 },
+    ],
+  }, { startTurn: 74, endTurn: 79 });
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '舱内闲坐', summary: '在船舱内擦拭佩剑', startTurn: 85, endTurn: 86 }],
+  }, { startTurn: 85, endTurn: 86 });
+
+  // Floors 0..79 are auto-hidden; floors 80..99 (20 floors) are visible; floors 97..99 are pure banter!
+  const chat = Array.from({ length: 100 }, (_, i) => ({
+    mes: i >= 97 ? '哈哈哈，来喝口热水歇一歇。' : `普通推进 ${i}`,
+    is_user: i % 2 === 0,
+    is_system: i < 80,
+    tt_memory_hidden: i < 80,
+  }));
+
+  const coord = new RecallCoordinator();
+  const res = await coord.executeRecall({
+    db: null,
+    stableId: 'chat-seam',
+    ledger,
+    chat,
+    currentTurn: 99,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+
+  // Just-hidden episodes #75-77 and #78-80 are bridged automatically despite zero keyword overlap!
+  assert.match(res.sections.episodes, /码头验牒/);
+  assert.match(res.sections.episodes, /登船入舱/);
+  // Already-visible turn 85-86 ("舱内闲坐") is NOT redundantly echoed!
+  assert.doesNotMatch(res.sections.episodes, /舱内闲坐/);
+  // Output remains strictly chronological (#75-77 before #78-80)
+  assert.ok(res.sections.episodes.indexOf('码头验牒') < res.sections.episodes.indexOf('登船入舱'));
 });

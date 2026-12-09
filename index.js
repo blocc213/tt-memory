@@ -6,6 +6,7 @@ import {
 } from './src/ai/extractor.js';
 import {
   embedTexts,
+  explainApiError,
   fetchModelList,
   testEmbeddingConnection,
   testLogisticsConnection,
@@ -20,10 +21,12 @@ import {
   DEFAULT_GLOBAL_SETTINGS,
   createEmptyLedger,
   detectRecommendedModeFromCard,
+  getActiveFactsAtTurn,
   getEffectiveAutoHide,
   getEffectiveInterval,
   getEffectiveKeepVisible,
   mergeGlobalSettings,
+  normalizeLedger,
   rollbackLedgerToTurn,
 } from './src/core/state.js';
 import {
@@ -57,6 +60,58 @@ class TtMemoryController {
     this.initialized = false;
     this.chatEpoch = 0;
     this.graphQueue = Promise.resolve();
+    this.autoExtractRunning = false;
+    this.autoExtractPending = false;
+    this.syncHealth = this.createIdleHealth();
+    this.lastToastKey = '';
+    this.lastToastAt = 0;
+  }
+
+  createIdleHealth() {
+    return {
+      state: 'idle', // 'idle' | 'running' | 'retrying' | 'ok' | 'error'
+      scope: '', // 'extract' | 'embedding' | ''
+      message: '',
+      rawError: '',
+      failedRange: null,
+      updatedAt: Date.now(),
+    };
+  }
+
+  setSyncHealth(patch, { epoch, stableId, toastLevel = '' } = {}) {
+    if (epoch !== undefined && epoch !== this.chatEpoch) return;
+    if (stableId && stableId !== this.stableId) return;
+    const prev = this.syncHealth;
+    this.syncHealth = {
+      ...prev,
+      ...patch,
+      updatedAt: Date.now(),
+    };
+    this.ui.updateHealthIndicator?.();
+
+    const wasBanner = prev.state === 'error' || prev.state === 'retrying';
+    const isBanner = this.syncHealth.state === 'error' || this.syncHealth.state === 'retrying';
+    if (wasBanner !== isBanner || (isBanner && prev.message !== this.syncHealth.message)) {
+      if (this.ui.isUserEditingInput?.()) {
+        if (isBanner && this.syncHealth.message) this.ui.setStatus?.(this.syncHealth.message);
+      } else {
+        this.ui.refreshIfOpen();
+      }
+    }
+
+    if (toastLevel && this.syncHealth.message) {
+      const now = Date.now();
+      const dedupeKey = `${toastLevel}::${this.syncHealth.message}`;
+      if (dedupeKey !== this.lastToastKey || now - this.lastToastAt > 8000) {
+        this.lastToastKey = dedupeKey;
+        this.lastToastAt = now;
+        try {
+          globalThis.toastr?.[toastLevel]?.(this.syncHealth.message, '岁时记 · 记忆同步提醒', { timeOut: 6500 });
+        } catch {
+          // Host without toastr
+        }
+      }
+    }
   }
 
   getChatArray() {
@@ -172,6 +227,9 @@ class TtMemoryController {
     this.ui.selectedGraphItem = null;
     this.ui.editingEpisodeId = null;
     this.ui.dbInspection = null;
+    this.autoExtractPending = false;
+    this.syncHealth = this.createIdleHealth();
+    this.ui.updateHealthIndicator?.();
     this.recallCoordinator.invalidate();
     const loaded = await loadCurrentChatLedger(this.settings.defaultMode);
     if (epoch !== this.chatEpoch) return;
@@ -182,7 +240,7 @@ class TtMemoryController {
 
     if (!this.chatHandle || !this.ledger) {
       this.setHostExtensionPrompt('');
-      this.ui.refreshIfOpen();
+      this.ui.refreshIfOpen({ force: true });
       return;
     }
 
@@ -202,7 +260,7 @@ class TtMemoryController {
     await this.syncGraphQuietly();
     if (epoch !== this.chatEpoch) return;
     await this.applyAutoHideNow();
-    this.ui.refreshIfOpen();
+    this.ui.refreshIfOpen({ force: true });
   }
 
   async reconcileTimelineBounds() {
@@ -293,11 +351,24 @@ class TtMemoryController {
         ledger.indexMeta = snapshot.indexMeta;
         await saveChatLedger(chatHandle, ledger);
         if (this.ledger === ledger && this.settings === settings) this.db = db;
+        if (this.syncHealth.scope === 'embedding') {
+          this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch: chatEpoch, stableId });
+        }
         return db;
       } catch (err) {
         ledger.indexMeta.rebuild = true;
         if (this.ledger === ledger) this.db = null;
         console.warn('[TT-Memory] Graph sync warning:', err?.message || err);
+        if (this.ledger === ledger && this.chatEpoch === chatEpoch) {
+          const label = settings.embeddingApi?.enabled ? '语义向量索引同步' : '本地检索库同步';
+          this.setSyncHealth({
+            state: 'error',
+            scope: 'embedding',
+            message: explainApiError(err, label),
+            rawError: String(err?.message || err),
+            failedRange: null,
+          }, { epoch: chatEpoch, stableId, toastLevel: 'warning' });
+        }
         return null;
       }
     });
@@ -335,7 +406,12 @@ class TtMemoryController {
   }
 
   scheduleAutoExtractIfNeeded() {
-    if (!this.settings.enabled || !this.ledger || this.ledger.autoExtract === false) return;
+    if (!this.settings.enabled || !this.ledger || !this.stableId || this.ledger.autoExtract === false) return;
+    if (this.autoExtractRunning) {
+      this.autoExtractPending = true;
+      return;
+    }
+
     const chat = this.getChatArray();
     const maxTurn = chat.length - 1;
     const startTurn = Math.max(0, this.ledger.lastExtractedTurn + 1);
@@ -345,18 +421,45 @@ class TtMemoryController {
     const interval = getEffectiveInterval(this.ledger, this.settings);
     if (eligible.length < interval) return;
 
-    // Cap single auto-extract batch size so huge unarchived backlogs don't overflow a single LLM prompt
-    const maxStep = Math.max(interval * 2, 10);
+    this.autoExtractRunning = true;
+    this.autoExtractPending = false;
     const expectedId = this.stableId;
+    const expectedEpoch = this.chatEpoch;
+
     (async () => {
-      let cur = Math.max(0, this.ledger?.lastExtractedTurn + 1);
-      while (this.ledger && this.stableId === expectedId && cur <= this.getCurrentTurnIndex()) {
-        const hi = Math.min(this.getCurrentTurnIndex(), cur + maxStep - 1);
-        const res = await this.runExtractionStep(expectedId, cur, hi);
-        if (res?.abortedStale) break;
-        cur = Math.max(cur + 1, (this.ledger?.lastExtractedTurn ?? hi) + 1);
+      try {
+        let cur = Math.max(0, this.ledger?.lastExtractedTurn + 1);
+        while (
+          this.settings.enabled
+          && this.ledger
+          && this.ledger.autoExtract !== false
+          && this.stableId === expectedId
+          && this.chatEpoch === expectedEpoch
+          && cur <= this.getCurrentTurnIndex()
+        ) {
+          const stepInterval = getEffectiveInterval(this.ledger, this.settings);
+          const maxStep = Math.max(stepInterval * 2, 10);
+          const hi = Math.min(this.getCurrentTurnIndex(), cur + maxStep - 1);
+          const res = await this.runExtractionStep(expectedId, cur, hi);
+          if (res?.abortedStale) break;
+          cur = Math.max(cur + 1, (this.ledger?.lastExtractedTurn ?? hi) + 1);
+
+          // Stop once remaining unarchived turns are fewer than the configured interval
+          const remaining = collectEligibleTurnsInRange(this.getChatArray(), cur, this.getCurrentTurnIndex());
+          if (remaining.length < stepInterval) break;
+        }
+      } catch (err) {
+        console.warn('[TT-Memory] Background auto-extract failed:', err?.message || err);
+      } finally {
+        this.autoExtractRunning = false;
+        if (this.autoExtractPending) {
+          this.autoExtractPending = false;
+          if (this.settings.enabled && this.ledger && this.ledger.autoExtract !== false) {
+            this.scheduleAutoExtractIfNeeded();
+          }
+        }
       }
-    })().catch((err) => console.warn('[TT-Memory] Background auto-extract failed:', err?.message || err));
+    })();
   }
 
   runExtractionStep(expectedStableId, startTurn, endTurn, options = {}) {
@@ -408,23 +511,61 @@ class TtMemoryController {
     );
 
     const isMidRangeRepair = Boolean(allowReextract);
+    this.setSyncHealth({
+      state: 'running',
+      scope: 'extract',
+      message: `正在归档 #${startTurn + 1}~#${endTurn + 1} 楼...`,
+      failedRange: { startTurn, endTurn },
+    }, { epoch, stableId: expectedStableId });
 
-    const res = await extractRangeIntoLedger({
-      ledger: this.ledger,
-      chat,
-      startTurn,
-      endTurn,
-      settings: this.settings,
-      userName: this.getUserName(),
-      charName: this.getCharName(),
-      cardBrief: this.getCardBrief(),
-      verifyStillCurrent,
-      includeHidden,
-      isMidRangeRepair,
-      signal,
-    });
+    let res;
+    try {
+      res = await extractRangeIntoLedger({
+        ledger: this.ledger,
+        chat,
+        startTurn,
+        endTurn,
+        settings: this.settings,
+        userName: this.getUserName(),
+        charName: this.getCharName(),
+        cardBrief: this.getCardBrief(),
+        verifyStillCurrent,
+        includeHidden,
+        isMidRangeRepair,
+        onRetry: ({ nextAttempt, maxAttempts, error, startTurn: s, endTurn: e }) => {
+          this.setSyncHealth({
+            state: 'retrying',
+            scope: 'extract',
+            message: `归档 #${s + 1}~#${e + 1} 楼遇到波动，正在自动重试 (${nextAttempt}/${maxAttempts})：${String(error?.message || error).slice(0, 60)}`,
+            failedRange: { startTurn: s, endTurn: e },
+          }, { epoch, stableId: expectedStableId });
+        },
+        signal,
+      });
+    } catch (err) {
+      const isCancelled = Boolean(signal?.aborted || err?.isUserAbort || /已取消|用户已停止/.test(String(err?.message || err)));
+      if (!isCancelled) {
+        const humanMsg = explainApiError(err, `归档 #${startTurn + 1}~#${endTurn + 1} 楼`);
+        this.setSyncHealth({
+          state: 'error',
+          scope: 'extract',
+          message: humanMsg,
+          rawError: String(err?.message || err),
+          failedRange: { startTurn, endTurn },
+        }, { epoch, stableId: expectedStableId, toastLevel: 'error' });
+        const wrapped = new Error(humanMsg, { cause: err });
+        throw wrapped;
+      }
+      this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedStableId });
+      throw err;
+    }
 
-    if (res.abortedStale) return res;
+    if (res.abortedStale) {
+      if (this.syncHealth.state === 'running' || this.syncHealth.state === 'retrying') {
+        this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedStableId });
+      }
+      return res;
+    }
 
     if (retireEpisodeIdsOnSuccess && retireEpisodeIdsOnSuccess.size > 0 && !res.skipped) {
       const before = ledger.episodes.length;
@@ -448,6 +589,9 @@ class TtMemoryController {
 
     await this.persistAndSyncGraph();
     if (this.ledger !== ledger || this.chatEpoch !== epoch) return { abortedStale: true };
+    if (this.syncHealth.scope === 'extract') {
+      this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch, stableId: expectedStableId });
+    }
     if (!skipAutoHide) {
       const hiddenChanged = await this.applyAutoHideNow();
       if (adoptedCount > 0 && hiddenChanged === 0) {
@@ -686,9 +830,12 @@ class TtMemoryController {
     };
 
     this.ledger = fresh;
+    this.autoExtractPending = false;
+    this.syncHealth = this.createIdleHealth();
+    this.ui.updateHealthIndicator?.();
     const restoredFloors = await this.restoreHiddenFloorsNow();
     await this.persistAndSyncGraph();
-    this.ui.refreshIfOpen();
+    this.ui.refreshIfOpen({ force: true });
     return { restoredFloors };
   }
 
@@ -712,7 +859,212 @@ class TtMemoryController {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     this.ledger.indexMeta.rebuild = true;
     const db = await this.syncGraphQuietly();
-    if (!db) throw new Error('索引重建失败，请检查 API 与宿主日志');
+    if (!db) throw new Error(this.syncHealth.message || '索引重建失败，请检查向量 API 配置');
+  }
+
+  async retryFailedExtraction() {
+    if (!this.ledger || !this.stableId) throw new Error('当前未打开聊天存档');
+    if (this.syncHealth.scope === 'embedding') {
+      await this.rebuildVectorIndexNow();
+      return { message: '向量与检索库索引已重新同步成功' };
+    }
+    return this.manualExtractNow();
+  }
+
+  exportLedgerBackup() {
+    if (!this.ledger || !this.stableId) throw new Error('当前未打开聊天存档');
+    const safeChar = String(this.getCharName() || 'chat').replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 32);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const payload = {
+      schema: 'tt-memory-backup-v1',
+      exportedAt: new Date().toISOString(),
+      stableId: this.stableId,
+      charName: this.getCharName(),
+      chatTurns: Math.max(0, this.getCurrentTurnIndex() + 1),
+      ledger: this.ledger,
+    };
+    return {
+      filename: `tt-memory-${safeChar}-${stamp}.json`,
+      jsonText: JSON.stringify(payload, null, 2),
+    };
+  }
+
+  async importLedgerBackup(jsonText, {
+    expectedEpoch = this.chatEpoch,
+    expectedStableId = this.stableId,
+  } = {}) {
+    if (!this.chatHandle || !this.stableId) throw new Error('请先打开目标聊天存档后再导入记忆备份');
+    if (this.chatEpoch !== expectedEpoch || this.stableId !== expectedStableId) {
+      throw new Error('导入失败：选择备份文件后聊天存档已发生切换');
+    }
+
+    const initialHandle = this.chatHandle;
+    const initialSid = this.stableId;
+    const initialEpoch = this.chatEpoch;
+    const initialMaxTurn = this.getCurrentTurnIndex();
+    if (initialMaxTurn < 0) throw new Error('当前聊天没有任何对话楼层，无法导入记忆备份');
+
+    let parsed;
+    try {
+      parsed = JSON.parse(String(jsonText || ''));
+    } catch {
+      throw new Error('导入失败：文件不是合法的 JSON 格式');
+    }
+    const isPlainObj = (v) => Boolean(v && typeof v === 'object' && !Array.isArray(v));
+    const rawLedger = (isPlainObj(parsed) && parsed.schema === 'tt-memory-backup-v1')
+      ? (isPlainObj(parsed.ledger) ? parsed.ledger : null)
+      : (isPlainObj(parsed) ? parsed : null);
+    if (!rawLedger || !Array.isArray(rawLedger.episodes) || !Array.isArray(rawLedger.facts)) {
+      throw new Error('导入失败：未识别为有效的岁时记记忆备份文件（缺少纪事或事实列表）');
+    }
+
+    this.stopLegacyBackfill();
+    this.autoExtractPending = false;
+
+    const work = this.extractQueue.then(async () => {
+      if (
+        this.chatEpoch !== initialEpoch
+        || this.chatHandle !== initialHandle
+        || this.stableId !== initialSid
+      ) {
+        throw new Error('导入期间聊天已切换，已放弃写入以保护新存档');
+      }
+      const liveMaxTurn = this.getCurrentTurnIndex();
+      if (liveMaxTurn < 0) throw new Error('当前聊天没有任何对话楼层，无法导入记忆备份');
+
+      const candidate = normalizeLedger(rawLedger, this.settings.defaultMode);
+      if (
+        candidate.lastExtractedTurn > liveMaxTurn
+        || candidate.episodes.some((ep) => (ep.endTurn ?? ep.startTurn) > liveMaxTurn)
+        || candidate.facts.some((f) => f.validFromTurn > liveMaxTurn)
+      ) {
+        rollbackLedgerToTurn(candidate, liveMaxTurn);
+      }
+      candidate.indexMeta = {
+        ...candidate.indexMeta,
+        dirty: true,
+        rebuild: true,
+        nodeMap: {},
+        fingerprints: {},
+      };
+
+      // Commit canonical store FIRST so a persistence failure never leaves memory/index ahead of disk
+      await saveChatLedger(initialHandle, candidate);
+      if (
+        this.chatEpoch !== initialEpoch
+        || this.chatHandle !== initialHandle
+        || this.stableId !== initialSid
+      ) {
+        throw new Error('导入期间聊天已切换，已放弃应用至新存档');
+      }
+
+      this.ledger = candidate;
+      this.db = null;
+      this.recallCoordinator.invalidate();
+      this.syncHealth = this.createIdleHealth();
+      this.ui.updateHealthIndicator?.();
+
+      // Rebuild TriviumDB serialized through graphQueue (never bypassing graphQueue)
+      await this.syncGraphQuietly();
+      if (this.chatEpoch === initialEpoch && this.ledger === candidate) {
+        await this.applyAutoHideNow();
+        this.ui.refreshIfOpen({ force: true });
+      }
+      return {
+        episodesCount: candidate.episodes.length,
+        factsCount: candidate.facts.length,
+        lastExtractedTurn: candidate.lastExtractedTurn,
+        message: `已导入记忆备份（共 ${candidate.episodes.length} 条纪事、${candidate.facts.length} 条关系/事实）`,
+      };
+    });
+    this.extractQueue = work.catch(() => {});
+    return work;
+  }
+
+  exportAsWorldInfo() {
+    if (!this.ledger || !this.stableId) throw new Error('当前未打开聊天存档');
+    const ledger = this.ledger;
+    const currentTurn = Math.max(0, this.getCurrentTurnIndex());
+    const entries = {};
+    let uid = 0;
+
+    const addEntry = ({ comment, content, keys = [], constant = false, order = 100 }) => {
+      const cleanKeys = [...new Set(keys.map((k) => String(k || '').trim()).filter(Boolean))].slice(0, 16);
+      if (!constant && cleanKeys.length === 0) return;
+      if (!String(content || '').trim()) return;
+      entries[String(uid)] = {
+        uid,
+        key: cleanKeys,
+        keysecondary: [],
+        comment: String(comment || `岁时记条目 #${uid + 1}`),
+        content: String(content).trim(),
+        constant: Boolean(constant),
+        selective: !constant,
+        order,
+        position: 0,
+        disable: false,
+        excludeRecursion: true,
+        preventRecursion: true,
+        probability: 100,
+        useProbability: true,
+      };
+      uid++;
+    };
+
+    // 1. Active character dossiers & bi-temporal relations grouped by canonical subject
+    const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
+    const subjects = new Set([
+      ...Object.keys(ledger.dossiers || {}),
+      ...activeFacts.map((f) => f.subject).filter(Boolean),
+    ]);
+    for (const name of subjects) {
+      const dos = ledger.dossiers?.[name];
+      const rels = activeFacts.filter((f) => f.subject === name);
+      const lines = [];
+      if (dos?.summary) lines.push(`${name}${dos.tags?.length ? ` [${dos.tags.join('/')}]` : ''}：${dos.summary}`);
+      for (const f of rels) {
+        if (f.isRelation && f.target) {
+          lines.push(`- ${f.subject} → ${f.target}（${f.predicate}）：${f.trend ? `[${f.trend}] ` : ''}${f.object}`);
+        } else {
+          lines.push(`- ${f.subject}·${f.predicate}：${f.object}`);
+        }
+      }
+      if (lines.length > 0) {
+        const aliases = Object.entries(ledger.aliases || {})
+          .filter(([, canon]) => canon === name)
+          .map(([a]) => a);
+        addEntry({
+          comment: `人物档案与关系：${name}`,
+          content: lines.join('\n'),
+          keys: [name, ...aliases],
+          constant: false,
+          order: 120,
+        });
+      }
+    }
+
+    // 2. Episodes (pinned -> constant capped at 12; others -> keyword-triggered)
+    let constantCount = 0;
+    for (const ep of ledger.episodes || []) {
+      const floorLabel = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
+      const quoteStr = ep.quotes?.length ? `\n原话：「${ep.quotes.join('」 / 「')}」` : '';
+      const hookStr = ep.hook && !ep.hookResolved ? `\n未完伏笔：${ep.hook}` : '';
+      const isConst = Boolean(ep.pinned && constantCount < 12);
+      if (isConst) constantCount++;
+      addEntry({
+        comment: `${floorLabel} ${ep.title || '往事纪要'}`,
+        content: `(${floorLabel}) ${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quoteStr}${hookStr}`,
+        keys: [...(ep.entities || []), ...(ep.concepts || [])],
+        constant: isConst,
+        order: ep.importance === 'milestone' ? 110 : 95,
+      });
+    }
+
+    const safeChar = String(this.getCharName() || 'worldinfo').replace(/[^\w\u4e00-\u9fff-]+/g, '_').slice(0, 32);
+    return {
+      filename: `tt-memory-worldinfo-${safeChar}.json`,
+      jsonText: JSON.stringify({ entries }, null, 2),
+    };
   }
 
   async previewRecallNow() {
@@ -732,20 +1084,36 @@ class TtMemoryController {
     return this.graph.inspectDatabase(this.stableId, this.ledger, this.settings.embeddingApi, { sampleLimit });
   }
 
-  fetchModelsForDraft(apiCfg, preferKind = 'chat') {
-    return fetchModelList(apiCfg, { preferKind });
+  async fetchModelsForDraft(apiCfg, preferKind = 'chat') {
+    try {
+      return await fetchModelList(apiCfg, { preferKind });
+    } catch (err) {
+      throw new Error(explainApiError(err, '拉取模型列表'), { cause: err });
+    }
   }
 
-  testLogisticsDraft(apiCfg) {
-    return testLogisticsConnection(apiCfg);
+  async testLogisticsDraft(apiCfg) {
+    try {
+      return await testLogisticsConnection(apiCfg);
+    } catch (err) {
+      throw new Error(explainApiError(err, '小秘书连接测试'), { cause: err });
+    }
   }
 
-  testEmbeddingDraft(embCfg) {
-    return testEmbeddingConnection(embCfg);
+  async testEmbeddingDraft(embCfg) {
+    try {
+      return await testEmbeddingConnection(embCfg);
+    } catch (err) {
+      throw new Error(explainApiError(err, '向量接口测试'), { cause: err });
+    }
   }
 
-  testRerankDraft(rerankCfg) {
-    return testRerankConnection(rerankCfg);
+  async testRerankDraft(rerankCfg) {
+    try {
+      return await testRerankConnection(rerankCfg);
+    } catch (err) {
+      throw new Error(explainApiError(err, '重排接口测试'), { cause: err });
+    }
   }
 
   async onGenerateIntercept(_promptChat, _contextSize, _abort, type) {

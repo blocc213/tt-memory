@@ -20,7 +20,7 @@ import {
   restoreAllAutoHidden,
 } from '../src/core/hide-manager.js';
 import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
-import { assembleMemoryInjection } from '../src/core/prompt-assembler.js';
+import { assembleMemoryInjection, estimateTokens, formatEpisodesBlock } from '../src/core/prompt-assembler.js';
 import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
 
 test('bi-temporal facts preserve evolution history instead of overwriting', () => {
@@ -291,4 +291,14 @@ test('adopted legacy-hidden floors remain hidden on restoreAllAutoHidden & missi
   const hA = fnv1aHex('chat_alpha_0001');
   const hB = fnv1aHex('chat_bravo_0001');
   assert.notEqual(hA.slice(8), hB.slice(8));
+});
+
+test('formatEpisodesBlock strictly respects small token budgets even on a single 10x-oversized episode', () => {
+  const hugeSummary = '在漫长暴雨夜里记录了大量机密线索与前朝遗物清单。'.repeat(25);
+  const block = formatEpisodesBlock([
+    { id: 'ep-1', title: '长卷密档', summary: hugeSummary, startTurn: 0, endTurn: 0 },
+  ], 10, 30);
+  const bodyLine = block.split('\n')[1] || '';
+  assert.ok(bodyLine.length > 0);
+  assert.ok(estimateTokens(bodyLine) <= 30, `expected <= 30 tokens, got ${estimateTokens(bodyLine)}`);
 });

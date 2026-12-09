@@ -76,14 +76,19 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
 
     if (!res.ok) {
       const detail = data?.error?.message || data?.message || rawText.slice(0, 220) || `HTTP ${res.status}`;
-      throw new Error(`HTTP ${res.status}: ${redactSecrets(detail, apiKey)}`);
+      const httpErr = new Error(`HTTP ${res.status}: ${redactSecrets(detail, apiKey)}`);
+      httpErr.httpStatus = res.status;
+      throw httpErr;
     }
     if (!data || typeof data !== 'object') throw new Error('接口未返回有效 JSON');
     if (data.error) throw new Error(redactSecrets(data.error.message || data.error, apiKey));
     return data;
   } catch (err) {
     const reason = controller.signal.aborted ? controller.signal.reason : err;
-    throw new Error(redactSecrets(reason?.message || String(reason), apiKey));
+    const wrapped = new Error(redactSecrets(reason?.message || String(reason), apiKey), { cause: reason });
+    if (Number.isInteger(err?.httpStatus)) wrapped.httpStatus = err.httpStatus;
+    if (signal?.aborted) wrapped.isUserAbort = true;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onExternalAbort);
@@ -433,4 +438,55 @@ export async function testRerankConnection(rerankConfig) {
   const top = ranked[0];
   if (!top) throw new Error('重排返回结果为空');
   return { ok: true, topIndex: top.index, topScore: Number(top.score.toFixed(4)) };
+}
+
+/**
+ * Classifies whether an extraction / API failure is transient and safe to auto-retry once
+ * (e.g. rate limit 429, gateway 502/503/504, timeout, network hiccup, empty/malformed LLM JSON).
+ * Permanent config/auth errors (400/401/403/404) and user cancellations NEVER retry.
+ */
+export function isTransientApiError(err, { isParseError = false } = {}) {
+  if (!err) return false;
+  if (err.isUserAbort || err.name === 'AbortError') return false;
+  const msg = String(err.message || err);
+  if (/已取消|用户已停止|未填写.*模型名称/.test(msg)) return false;
+  if (isParseError) return true;
+
+  const status = Number(err.httpStatus) || Number(msg.match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
+  if (status > 0) {
+    return [408, 409, 425, 429, 500, 502, 503, 504, 520, 522, 524].includes(status);
+  }
+  return /请求超时|timeout|timed out|Failed to fetch|NetworkError|ECONNRESET|socket hang up|返回了空内容|未返回有效 JSON|未返回有效内容块/i.test(msg);
+}
+
+/**
+ * Translates cryptic HTTP / CORS / JSON / dimension errors into plain Chinese cause + actionable fix.
+ * Preserves the original error snippet so technical context and test assertions are never lost.
+ */
+export function explainApiError(err, scopeLabel = '接口请求') {
+  const raw = String(err?.message || err || '未知错误').trim();
+  const status = Number(err?.httpStatus) || Number(raw.match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
+
+  let hint = '';
+  if (status === 401 || status === 403 || /invalid.*api.*key|unauthorized|authentication|insufficient_quota|余额不足/i.test(raw)) {
+    hint = '密钥 (API Key) 填写有误、已过期或账户额度不足，请检查密钥与余额';
+  } else if (status === 404 || /model_not_found|does not exist/i.test(raw)) {
+    hint = '接口地址或模型名不存在（OpenAI 兼容地址末尾通常需带 /v1，或点击「拉取模型」重新选择）';
+  } else if (status === 429 || /rate.?limit|too many requests/i.test(raw)) {
+    hint = '请求过于频繁触发上游限流 (429)，可调大记账间隔/每批扫描楼层数，或稍后点重试';
+  } else if (status >= 500 && status < 600) {
+    hint = '上游中转站或模型服务器暂时繁忙/抽风 (5xx)，稍后点击重试或更换稳定节点即可';
+  } else if (status === 400) {
+    hint = '请求参数被上游拒绝 (400)，请确认「接口协议格式」(OpenAI/Gemini/Claude) 与所填地址匹配';
+  } else if (/Failed to fetch|NetworkError|CORS|Load failed/i.test(raw)) {
+    hint = '网络连接失败或被浏览器跨域拦截，请勾选「走 tt-server 后端代理」并检查网络与地址拼写';
+  } else if (/请求超时|timeout/i.test(raw)) {
+    hint = '上游模型响应超时，建议后台小秘书改用响应更快的轻量模型（如 flash / deepseek-chat），或调小单批楼层数';
+  } else if (/未找到 JSON|JSON 未闭合|JSON 不是有效对象|Unexpected token|JSON/i.test(raw)) {
+    hint = '模型返回的格式残缺或被截断，点击重试即可；若频繁出现建议换指令遵循更好的模型';
+  } else if (/维度|dimension/i.test(raw)) {
+    hint = '向量维度与当前索引不一致，请在接口页点击「测试向量」后再点「重建向量索引」';
+  }
+
+  return hint ? `${scopeLabel}失败：${hint}（原始信息：${raw}）` : `${scopeLabel}失败：${raw}`;
 }

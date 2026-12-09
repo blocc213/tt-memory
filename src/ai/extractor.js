@@ -6,7 +6,7 @@ import {
   getActiveFactsAtTurn,
   resolveCanonicalName,
 } from '../core/state.js';
-import { callLogisticsLlm } from './llm-client.js';
+import { callLogisticsLlm, isTransientApiError } from './llm-client.js';
 
 /**
  * Strips reasoning tags (<think>...</think>) and extracts the JSON object from LLM output.
@@ -46,8 +46,68 @@ export function extractJsonObjectString(rawText) {
   throw new Error('后勤模型输出的 JSON 未闭合（可能被 maxTokens 截断）');
 }
 
+/**
+ * State-machine JSON string sanitizer:
+ * Repairs invalid backslash escapes (e.g. `\|`, `\'`, `\ `) and raw unescaped control
+ * characters (LF/CR/TAB) INSIDE double-quoted JSON strings without touching valid escapes
+ * (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`) or text outside strings.
+ */
+export function sanitizeJsonStringLiterals(jsonText) {
+  const src = String(jsonText ?? '');
+  let out = '';
+  let inStr = false;
+
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (!inStr) {
+      if (ch === '"') inStr = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      inStr = false;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '\\') {
+      const next = src[i + 1];
+      if (next === undefined) {
+        out += '\\\\';
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += ch + next;
+        i++;
+        continue;
+      }
+      if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
+        out += src.slice(i, i + 6);
+        i += 5;
+        continue;
+      }
+      // Illegal JSON escape (e.g. `\|` or `\'`): escape the backslash itself, keep `next` for normal scan
+      out += '\\\\';
+      continue;
+    }
+
+    const code = ch.charCodeAt(0);
+    if (code <= 0x1f) {
+      if (ch === '\n') out += '\\n';
+      else if (ch === '\r') out += '\\r';
+      else if (ch === '\t') out += '\\t';
+      else out += `\\u${code.toString(16).padStart(4, '0')}`;
+      continue;
+    }
+
+    out += ch;
+  }
+  return out;
+}
+
 export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
-  const jsonStr = extractJsonObjectString(rawText)
+  const jsonStr = sanitizeJsonStringLiterals(extractJsonObjectString(rawText))
     // Repair trailing commas without changing quoted dialogue.
     .replace(/("(?:\\.|[^"\\])*")|,\s*(?=[}\]])/g, '$1');
 
@@ -240,8 +300,29 @@ export function collectEligibleTurnsInRange(chat, startTurn, endTurn, { includeH
   return out;
 }
 
+function abortableSleep(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error('请求已取消'));
+      return;
+    }
+    let timer = null;
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason || new Error('请求已取消'));
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
- * Runs one extraction batch against `[startTurn..endTurn]` with up to 2 retries on malformed JSON.
+ * Runs one extraction batch against `[startTurn..endTurn]` with 1 automatic retry
+ * (up to 2 total attempts) on transient API/network errors or malformed LLM JSON.
  */
 export async function extractRangeIntoLedger({
   ledger,
@@ -255,6 +336,8 @@ export async function extractRangeIntoLedger({
   verifyStillCurrent = () => true,
   includeHidden = false,
   isMidRangeRepair = false,
+  retryDelayMs = 2000,
+  onRetry = null,
   signal,
 }) {
   signal?.throwIfAborted();
@@ -281,20 +364,47 @@ export async function extractRangeIntoLedger({
     cardBrief,
   });
 
+  const maxAttempts = 2;
+  let firstErr = null;
   let lastErr = null;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     signal?.throwIfAborted();
     if (!verifyStillCurrent()) return { abortedStale: true };
-    const rawReply = await callLogisticsLlm(messages, settings.logisticsApi, { signal });
+
+    let rawReply;
+    try {
+      rawReply = await callLogisticsLlm(messages, settings.logisticsApi, { signal });
+    } catch (apiErr) {
+      signal?.throwIfAborted();
+      if (!verifyStillCurrent()) return { abortedStale: true };
+      firstErr ||= apiErr;
+      lastErr = apiErr;
+      if (attempt < maxAttempts && isTransientApiError(apiErr, { isParseError: false })) {
+        onRetry?.({ nextAttempt: attempt + 1, maxAttempts, error: apiErr, startTurn, endTurn });
+        await abortableSleep(retryDelayMs, signal);
+        continue;
+      }
+      throw apiErr;
+    }
+
     signal?.throwIfAborted();
     if (!verifyStillCurrent()) return { abortedStale: true };
+
     let parsed;
     try {
       parsed = parseExtractionResponse(rawReply, { startTurn, endTurn });
-    } catch (err) {
-      lastErr = err;
-      continue;
+    } catch (parseErr) {
+      firstErr ||= parseErr;
+      lastErr = parseErr;
+      if (attempt < maxAttempts && isTransientApiError(parseErr, { isParseError: true })) {
+        onRetry?.({ nextAttempt: attempt + 1, maxAttempts, error: parseErr, startTurn, endTurn });
+        await abortableSleep(Math.min(retryDelayMs, 800), signal);
+        continue;
+      }
+      throw parseErr;
     }
+
     const applied = applyExtractionBatch(ledger, parsed, { startTurn, endTurn, isMidRangeRepair });
     return {
       skipped: false,
@@ -305,5 +415,5 @@ export async function extractRangeIntoLedger({
       applied,
     };
   }
-  throw lastErr || new Error('后勤抽取失败');
+  throw lastErr || firstErr || new Error('后勤抽取失败');
 }

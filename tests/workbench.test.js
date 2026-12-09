@@ -73,3 +73,84 @@ test('late database inspection responses from a previous chat epoch do not overw
   await pending;
   assert.equal(ui.dbInspection, null);
 });
+
+test('refreshIfOpen defers full DOM re-render while user is editing an input unless forced on chat switch', () => {
+  let renderCalls = 0;
+  const ctrl = { settings: mergeGlobalSettings({}), syncHealth: { state: 'error', message: '密钥错误' }, recallCoordinator: {} };
+  const ui = new MemoryWorkbenchUI(ctrl);
+  ui.overlay = { style: { display: 'flex' }, querySelector: () => null };
+  ui.render = () => { renderCalls++; };
+  ui.isUserEditingInput = () => true;
+
+  ui.refreshIfOpen();
+  assert.equal(renderCalls, 0);
+  assert.equal(ui.pendingBackgroundRefresh, true);
+  assert.equal(ui.statusMessage, '密钥错误');
+
+  ui.refreshIfOpen({ force: true });
+  assert.equal(renderCalls, 1);
+  assert.equal(ui.pendingBackgroundRefresh, false);
+});
+
+test('importLedgerBackup rejects malformed wrapper objects, stale epochs, and leaves memory intact on save failure', async () => {
+  const { controller } = await import('../index.js');
+  let persistShouldFail = false;
+  const originalLedger = { mode: 'story', lastExtractedTurn: 1, nextSeq: 2, episodes: [{ id: 'ep-1', summary: '原记忆', startTurn: 0, endTurn: 1 }], facts: [], aliases: {}, dossiers: {}, scene: {}, rpg: {}, undoLog: [], indexMeta: {} };
+  controller.chatEpoch = 10;
+  controller.stableId = 'chat-import-test';
+  controller.ledger = originalLedger;
+  controller.getChatArray = () => [{ mes: '1' }, { mes: '2' }];
+  controller.getCurrentTurnIndex = () => 1;
+  controller.chatHandle = {
+    store: {
+      async setJson() {
+        if (persistShouldFail) throw new Error('disk full');
+      },
+    },
+  };
+  controller.graph = {
+    async syncLedgerToDb(_sid, snap) { return { namespace: snap.indexMeta?.namespace || 'mock' }; },
+  };
+
+  // 1. Wrapper with empty object `ledger: {}` or array `ledger: []` must be rejected
+  await assert.rejects(
+    controller.importLedgerBackup(JSON.stringify({ schema: 'tt-memory-backup-v1', ledger: {} })),
+    /未识别为有效/,
+  );
+  await assert.rejects(
+    controller.importLedgerBackup(JSON.stringify({ schema: 'tt-memory-backup-v1', ledger: [] })),
+    /未识别为有效/,
+  );
+  assert.equal(controller.ledger, originalLedger);
+
+  // 2. Stale epoch from file picker opened on previous chat must be rejected
+  await assert.rejects(
+    controller.importLedgerBackup(JSON.stringify({ schema: 'tt-memory-backup-v1', ledger: { episodes: [], facts: [] } }), { expectedEpoch: 9, expectedStableId: 'chat-import-test' }),
+    /已发生切换/,
+  );
+
+  // 3. Persistence failure must NOT replace in-memory `controller.ledger`
+  persistShouldFail = true;
+  await assert.rejects(
+    controller.importLedgerBackup(JSON.stringify({ schema: 'tt-memory-backup-v1', ledger: { episodes: [{ id: 'ep-9', summary: '新记忆', startTurn: 0, endTurn: 0 }], facts: [] } })),
+    /disk full/,
+  );
+  assert.equal(controller.ledger, originalLedger);
+
+  // 4. Valid backup with out-of-range future episode rolls back to current chat maxTurn (1) and commits cleanly
+  persistShouldFail = false;
+  const imported = await controller.importLedgerBackup(JSON.stringify({
+    schema: 'tt-memory-backup-v1',
+    ledger: {
+      lastExtractedTurn: 50,
+      episodes: [
+        { id: 'ep-a', title: '保留事件', summary: '第一楼剧情', startTurn: 0, endTurn: 1 },
+        { id: 'ep-b', title: '超界未来事件', summary: '第五十楼剧情', startTurn: 49, endTurn: 50 },
+      ],
+      facts: [],
+    },
+  }));
+  assert.equal(imported.episodesCount, 1);
+  assert.equal(controller.ledger.episodes[0].title, '保留事件');
+  assert.equal(controller.ledger.lastExtractedTurn, 1);
+});
