@@ -321,19 +321,20 @@ test('v1.7.0 live input status bar reflects idle, recall stages, recalled titles
   onStage({ stage: 'reranking', candidateCount: 9 });
   assert.match(controller.getLiveStatusBarState().text, /精排 9 条/);
 
-  // Recall finished with episodes + chunks + rerank applied
+  // Recall finished with episodes + chunks + rerank applied + elapsedMs speed badge
   controller.recallCoordinator.lastCommit = {
     episodes: [{ title: '破庙借伞' }, { title: '城南夜雨' }, { title: '密室藏卷' }],
     rawChunks: [{ turn: 1, text: '铜钱剑' }],
     rerankReport: { status: 'applied' },
     tokens: 520,
+    elapsedMs: 12,
   };
   controller.endRecallActivity(120, freshTok);
   const done = controller.getLiveStatusBarState();
   assert.equal(done.tone, 'ok');
   assert.equal(done.openPreview, true);
   assert.match(done.text, /召回 3 条纪事（《破庙借伞》《城南夜雨》等）.*1 段原文.*已精排/);
-  assert.match(done.meta, /520 tok/);
+  assert.match(done.meta, /12ms · 520 tok/);
 
   // Background extraction takes visual precedence over lastCommit
   controller.syncHealth = { state: 'running', scope: 'extract', message: '正在归档 #5~#8 楼...' };

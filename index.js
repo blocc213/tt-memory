@@ -174,6 +174,10 @@ class TtMemoryController {
       const eps = last.episodes || [];
       const chunks = last.rawChunks || [];
       const rr = last.rerankReport;
+      const elapsed = Number(last.elapsedMs);
+      const speedTag = Number.isFinite(elapsed) && elapsed > 0
+        ? (elapsed >= 1000 ? `${(elapsed / 1000).toFixed(1)}s · ` : `${Math.round(elapsed)}ms · `)
+        : '';
       if (eps.length > 0 || chunks.length > 0) {
         const titles = eps
           .slice(0, 2)
@@ -189,7 +193,7 @@ class TtMemoryController {
           visible: true,
           tone: 'ok',
           text: `本轮已${parts.join(' · ')}`,
-          meta: `${last.tokens || 0} tok · 预览`,
+          meta: `${speedTag}${last.tokens || 0} tok · 预览`,
           actionTab: 'tools',
           openPreview: true,
         };
@@ -199,7 +203,7 @@ class TtMemoryController {
           visible: true,
           tone: 'ok',
           text: '本轮已注入现场状态与人物关系（未触发远古纪事）',
-          meta: `${last.tokens} tok · 预览`,
+          meta: `${speedTag}${last.tokens} tok · 预览`,
           actionTab: 'tools',
           openPreview: true,
         };
@@ -337,34 +341,8 @@ class TtMemoryController {
       this.hydrateCurrentChat().catch((err) => console.error('[TT-Memory] CHAT_CHANGED error:', err));
     });
 
-    if (eventTypes.GENERATION_AFTER_COMMANDS) {
-      eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, (_type, _params, dryRun) => {
-        if (dryRun || !this.settings.enabled || !this.ledger || !this.stableId) return;
-        const epoch = this.chatEpoch;
-        const prevInflight = this.recallCoordinator.inflightPrefetch;
-        const token = ++this.recallActivitySeq;
-        let active = true;
-        this.recallCoordinator.startPrefetch({
-          db: this.db,
-          stableId: this.stableId,
-          ledger: this.ledger,
-          chat: this.getChatArray(),
-          currentTurn: this.getCurrentTurnIndex(),
-          settings: this.settings,
-          onStage: this.makeRecallStageHandler(epoch, token, () => active),
-        });
-        const nextInflight = this.recallCoordinator.inflightPrefetch;
-        if (nextInflight && nextInflight !== prevInflight) {
-          this.activeRecallToken = token;
-          this.recallActivity = { state: 'busy', text: '正在检索相关记忆...' };
-          this.ui.updateInputStatusBar?.();
-          nextInflight.promise.finally(() => {
-            active = false;
-            this.endRecallActivity(epoch, token);
-          });
-        }
-      });
-    }
+    // Note: Recall runs once inside `onGenerateIntercept` AFTER ST appends the user's message
+    // (prefetching on GENERATION_AFTER_COMMANDS ran before append, causing duplicate API calls & RPM waste).
 
     eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
       this.scheduleAutoExtractIfNeeded();
@@ -1569,6 +1547,7 @@ class TtMemoryController {
     );
 
     try {
+      const recallDeadlineMs = Date.now() + 4800;
       const work = (async () => {
         // Never block main generation waiting behind a background full-archive vector sync
         await this.reconcileTimelineBounds(null, { awaitGraphSync: false });
@@ -1582,6 +1561,7 @@ class TtMemoryController {
           currentTurn: Math.max(0, this.getCurrentTurnIndex()),
           settings: this.settings,
           onStage: this.makeRecallStageHandler(epoch, token, isOwner),
+          deadlineMs: recallDeadlineMs,
           setPromptFn: (text, pos, depth, role) => {
             if (isOwner()) {
               this.setHostExtensionPrompt(text, pos, depth, role);
@@ -1593,9 +1573,9 @@ class TtMemoryController {
         return '__error__';
       });
 
-      // Hard 12s safety ceiling covering BOTH rollback & recall so slow endpoints never stall main AI replies
+      // Hard 5.5s outer safety ceiling covering BOTH rollback & recall so slow endpoints never stall main AI replies
       const ceiling = new Promise((resolve) => {
-        interceptTimer = setTimeout(() => resolve('__timeout__'), 12000);
+        interceptTimer = setTimeout(() => resolve('__timeout__'), 5500);
       });
       const outcome = await Promise.race([work, ceiling]);
       if (outcome === '__timeout__' || outcome === '__error__') {
@@ -1604,7 +1584,7 @@ class TtMemoryController {
           this.setHostExtensionPrompt('');
         }
         if (outcome === '__timeout__') {
-          console.warn('[TT-Memory] Recall interceptor hit 12s safety ceiling, releasing main generation immediately');
+          console.warn('[TT-Memory] Recall interceptor hit 5.5s safety ceiling, releasing main generation immediately');
         }
       }
     } finally {

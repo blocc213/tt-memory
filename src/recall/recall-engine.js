@@ -10,9 +10,10 @@ import {
   resolveCanonicalName,
 } from '../core/state.js';
 
-const RECALL_EMBED_TIMEOUT_MS = 8000;
-const RECALL_DB_TIMEOUT_MS = 6000;
-const RECALL_RERANK_TIMEOUT_MS = 8000;
+const RECALL_EMBED_TIMEOUT_MS = 3500;
+const RECALL_DB_TIMEOUT_MS = 2000;
+const RECALL_RERANK_TIMEOUT_MS = 3500;
+const RECALL_TOTAL_BUDGET_MS = 5000;
 
 function raceWithTimeout(promise, ms, label) {
   let timer = null;
@@ -296,7 +297,9 @@ export async function recallRelevantEpisodes({
   maxRawChunks = 3,
   rerankFn = rerankDocuments,
   onStage = null,
+  deadlineMs = null,
 }) {
+  const deadline = Number.isFinite(deadlineMs) ? deadlineMs : (Date.now() + RECALL_TOTAL_BUDGET_MS);
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
   // Only skip echoing episodes from the immediate unhidden recent tail (last ~6 turns)
   // unless the floor was already auto-hidden (`is_system === true`).
@@ -341,10 +344,11 @@ export async function recallRelevantEpisodes({
   if (db && ((ledger.episodes?.length || 0) > 0 || eligibleChunks.length > 0)) {
     try {
       let queryVec = null;
-      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
+      const embTimeout = Math.min(RECALL_EMBED_TIMEOUT_MS, deadline - Date.now());
+      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && queryInfo.augmentedQueryText.trim() && embTimeout >= 400) {
         try {
           const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi, {
-            timeoutMs: RECALL_EMBED_TIMEOUT_MS,
+            timeoutMs: embTimeout,
           });
           if (vecs[0]?.length === db.dim) queryVec = vecs[0];
         } catch (err) {
@@ -356,23 +360,26 @@ export async function recallRelevantEpisodes({
         ? { recallable: true, startTurn: { $lte: currentTurn } }
         : { kind: 'episode', startTurn: { $lte: currentTurn } };
 
-      const adv = await raceWithTimeout(
-        db.searchAdvanced(queryVec, {
-          queryText: queryInfo.augmentedQueryText.slice(0, 600),
-          topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
-          recallK: Math.max(24, topK * 6),
-          rerankK: Math.max(16, topK * 4),
-          expandDepth: 2,
-          edgeDirection: 'both',
-          enableAdvancedPipeline: true,
-          enableTextHybridSearch: true,
-          enableDpp: true,
-          enableRefractoryFatigue: true,
-          payloadFilter,
-        }),
-        RECALL_DB_TIMEOUT_MS,
-        'TriviumDB 检索超时',
-      );
+      const dbTimeout = Math.min(RECALL_DB_TIMEOUT_MS, deadline - Date.now());
+      const adv = dbTimeout >= 250
+        ? await raceWithTimeout(
+          db.searchAdvanced(queryVec, {
+            queryText: queryInfo.augmentedQueryText.slice(0, 600),
+            topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
+            recallK: Math.max(24, topK * 6),
+            rerankK: Math.max(16, topK * 4),
+            expandDepth: 2,
+            edgeDirection: 'both',
+            enableAdvancedPipeline: true,
+            enableTextHybridSearch: true,
+            enableDpp: true,
+            enableRefractoryFatigue: true,
+            payloadFilter,
+          }),
+          dbTimeout,
+          'TriviumDB 检索超时',
+        )
+        : null;
 
       const hits = Array.isArray(adv?.hits) ? adv.hits : [];
       dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
@@ -463,51 +470,57 @@ export async function recallRelevantEpisodes({
   ));
 
   if (rerankEnabled && liveCombined.length >= 1 && typeof rerankFn === 'function') {
-    onStage?.({
-      stage: 'reranking',
-      candidateCount: liveCombined.length,
-      model: effectiveRerankApi.model,
-    });
-    try {
-      const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
-      const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
-      const hasLiveChunks = liveCombined.some((x) => x.type === 'chunk');
-      const requestTopN = hasLiveChunks
-        ? liveCombined.length
-        : Math.min(liveCombined.length, desiredTop);
-
-      const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
-        ...effectiveRerankApi,
-        topN: requestTopN,
-      }, { timeoutMs: RECALL_RERANK_TIMEOUT_MS });
-
-      const seen = new Set();
-      const valid = ranked
-        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < liveCombined.length && Number.isFinite(r.score))
-        .sort((a, b) => b.score - a.score)
-        .filter((r) => {
-          if (seen.has(r.index)) return false;
-          seen.add(r.index);
-          return true;
-        });
-      if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
-
-      finalEpisodes = valid
-        .filter((r) => liveCombined[r.index].type === 'episode' && r.score >= minScore)
-        .slice(0, desiredTop)
-        .map((r) => liveCombined[r.index].item);
-
-      rankedChunkPool = valid
-        .filter((r) => liveCombined[r.index].type === 'chunk' && r.score >= minScore)
-        .slice(0, maxRawChunks + 3)
-        .map((r) => liveCombined[r.index].item);
-
-      rerankReport.status = 'applied';
-      rerankReport.topScore = Number(valid[0].score.toFixed(4));
-    } catch (err) {
+    const rerankTimeout = Math.min(RECALL_RERANK_TIMEOUT_MS, deadline - Date.now());
+    if (rerankTimeout < 500) {
       rerankReport.status = 'error';
-      rerankReport.error = String(err?.message || err);
-      console.warn('[TT-Memory] Rerank failed, falling back to RRF ranking:', err?.message || err);
+      rerankReport.error = '总召回耗时接近上限，本次跳过精排直接采用 RRF 排序';
+    } else {
+      onStage?.({
+        stage: 'reranking',
+        candidateCount: liveCombined.length,
+        model: effectiveRerankApi.model,
+      });
+      try {
+        const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
+        const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
+        const hasLiveChunks = liveCombined.some((x) => x.type === 'chunk');
+        const requestTopN = hasLiveChunks
+          ? liveCombined.length
+          : Math.min(liveCombined.length, desiredTop);
+
+        const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
+          ...effectiveRerankApi,
+          topN: requestTopN,
+        }, { timeoutMs: rerankTimeout });
+
+        const seen = new Set();
+        const valid = ranked
+          .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < liveCombined.length && Number.isFinite(r.score))
+          .sort((a, b) => b.score - a.score)
+          .filter((r) => {
+            if (seen.has(r.index)) return false;
+            seen.add(r.index);
+            return true;
+          });
+        if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
+
+        finalEpisodes = valid
+          .filter((r) => liveCombined[r.index].type === 'episode' && r.score >= minScore)
+          .slice(0, desiredTop)
+          .map((r) => liveCombined[r.index].item);
+
+        rankedChunkPool = valid
+          .filter((r) => liveCombined[r.index].type === 'chunk' && r.score >= minScore)
+          .slice(0, maxRawChunks + 3)
+          .map((r) => liveCombined[r.index].item);
+
+        rerankReport.status = 'applied';
+        rerankReport.topScore = Number(valid[0].score.toFixed(4));
+      } catch (err) {
+        rerankReport.status = 'error';
+        rerankReport.error = String(err?.message || err);
+        console.warn('[TT-Memory] Rerank failed, falling back to RRF ranking:', err?.message || err);
+      }
     }
   }
 
@@ -615,9 +628,11 @@ export class RecallCoordinator {
     settings,
     isPreview = false,
     onStage = null,
+    deadlineMs = null,
   }) {
     const revision = this.revision;
     const requestId = isPreview ? this.requestId : ++this.requestId;
+    const startedAt = Date.now();
     const startSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat);
 
     const recalled = await recallRelevantEpisodes({
@@ -627,6 +642,7 @@ export class RecallCoordinator {
       currentTurn,
       settings,
       onStage,
+      deadlineMs,
     });
 
     const assembled = assembleMemoryInjection({
@@ -653,6 +669,7 @@ export class RecallCoordinator {
         ? { ...recalled.rerankReport, keptChunks: emittedRawChunks.length }
         : null,
       focusEntities: recalled.focusEntities,
+      elapsedMs: Math.max(1, Date.now() - startedAt),
       timestamp: Date.now(),
     };
     if (!isPreview && this.revision === revision && this.requestId === requestId) {
