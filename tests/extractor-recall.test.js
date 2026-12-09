@@ -738,3 +738,93 @@ test('combined Reranker scores both L2 episodes and L1 raw chunks and populates 
   assert.equal(recalled.rerankReport.keptChunks, 1);
   assert.equal(recalled.rawChunks[0].text.includes('铜钱剑挂坠'), true);
 });
+
+test('Astra audit fixes: manual-hide invalidates same-turn cache & mid-flight recall, post-budget truncation preserves raw chunks, and graph re-links edited episodes/chunks', async () => {
+  // 1. Editing an episode reconnects evidenced_by / in_episode edges to existing raw_chunk nodes,
+  // and editing an archived floor replaces its raw_chunk node cleanly.
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '旧竹林夜谈', summary: '在竹林石桌旁夜谈', entities: ['沈清秋'], startTurn: 0, endTurn: 0 },
+      { title: '藏书阁借卷', summary: '在藏书阁借阅青玉古卷并立下约定', quotes: ['青玉古卷切莫外传。'], startTurn: 1, endTurn: 1 },
+    ],
+  }, { startTurn: 0, endTurn: 1 });
+
+  const chat = Array.from({ length: 30 }, (_, i) => ({
+    mes: `日常第 ${i} 楼`,
+    is_user: i % 2 === 0,
+    name: '沈清秋',
+    is_system: i < 10,
+    tt_memory_hidden: i < 10,
+  }));
+  chat[0].mes = '竹林石桌下压着一枚赤铜虎符。';
+  chat[1].mes = '青玉古卷切莫外传。';
+  chat[29].mes = '竹林石桌下的赤铜虎符与青玉古卷如今在何处？';
+
+  await graph.syncLedgerToDb('chat-audit', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, { chat });
+  const oldChunk0Id = ledger.indexMeta.nodeMap['chk:0:0'];
+  ledger.episodes[0].summary = '修订后的竹林石桌夜谈';
+  // Re-sync without even passing chat -> existing chk:0:0 must still reconnect to recreated ep node!
+  await graph.syncLedgerToDb('chat-audit', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi);
+  const nodes = fixture.databases.get(ledger.indexMeta.namespace);
+  const newEp0Id = ledger.indexMeta.nodeMap[`ep:${ledger.episodes[0].id}`];
+  assert.equal(nodes.get(newEp0Id).payload.recallable, true);
+  assert.equal(nodes.get(oldChunk0Id).payload.recallable, true);
+  assert.ok(nodes.get(newEp0Id).edges.some((e) => e.label === 'evidenced_by' && e.targetId === oldChunk0Id));
+  assert.ok(nodes.get(oldChunk0Id).edges.some((e) => e.label === 'in_episode' && e.targetId === newEp0Id));
+
+  // Edit archived floor 0 prose -> old chunk node replaced with updated text
+  chat[0].mes = '竹林石桌下压着一枚玄铁虎符。';
+  await graph.syncLedgerToDb('chat-audit', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, { chat });
+  const replacedChunk0Id = ledger.indexMeta.nodeMap['chk:0:0'];
+  assert.notEqual(replacedChunk0Id, oldChunk0Id);
+  assert.equal(nodes.has(oldChunk0Id), false);
+  assert.match(nodes.get(replacedChunk0Id).payload.text, /玄铁虎符/);
+
+  // 2. Post-budget episode truncation: shrink episodes budget so episode #2 ("青玉古卷切莫外传。") is cut;
+  // its verbatim raw chunk at turn 1 must NOT be falsely deduped away!
+  chat[29].mes = '竹林石桌下的玄铁虎符与青玉古卷切莫外传还记得吗？';
+  let observedFilter = null;
+  const mockDb = {
+    dim: 1,
+    async searchAdvanced(_vec, cfg) {
+      observedFilter = cfg.payloadFilter;
+      return { hits: [] };
+    },
+  };
+  const tightBudgetSettings = {
+    ...DEFAULT_GLOBAL_SETTINGS,
+    tokenBudget: { ...DEFAULT_GLOBAL_SETTINGS.tokenBudget, episodes: 28 },
+  };
+  const coord = new RecallCoordinator();
+  let promptOut = '';
+  await coord.prepareForGeneration({
+    db: mockDb,
+    stableId: 'chat-audit',
+    ledger,
+    chat,
+    currentTurn: 29,
+    settings: tightBudgetSettings,
+    setPromptFn: (txt) => { promptOut = txt; },
+  });
+  assert.deepEqual(observedFilter, { recallable: true, startTurn: { $lte: 29 } });
+  // Episode 2 was truncated out of episodesBlock, so rawChunksBlock preserves "青玉古卷切莫外传"
+  assert.doesNotMatch(coord.lastCommit.sections.episodes, /青玉古卷/);
+  assert.match(coord.lastCommit.sections.rawChunks, /青玉古卷切莫外传/);
+  assert.match(promptOut, /玄铁虎符/);
+
+  // 3. Same-turn manual /hide invalidates cached signature immediately without needing a turn change
+  delete chat[0].tt_memory_hidden; // chat[0].is_system is still true -> now user-manually-hidden!
+  await coord.prepareForGeneration({
+    db: mockDb,
+    stableId: 'chat-audit',
+    ledger,
+    chat,
+    currentTurn: 29,
+    settings: tightBudgetSettings,
+    setPromptFn: (txt) => { promptOut = txt; },
+  });
+  assert.doesNotMatch(promptOut, /玄铁虎符/);
+});

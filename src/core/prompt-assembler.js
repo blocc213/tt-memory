@@ -2,7 +2,7 @@
 // Story mode emits pure narrative memory cues (zero RPG/table jargon).
 // RPG mode additionally emits the world-adapted RPG status/inventory/quest panel.
 
-import { isEpisodeManuallyHidden } from './hide-manager.js';
+import { isEpisodeManuallyHidden, isUserManuallyHidden } from './hide-manager.js';
 import {
   getActiveFactsAtTurn,
   getRelationTimeline,
@@ -171,15 +171,40 @@ export function formatEpisodesBlock(episodes, currentTurn, maxTokens = 1300) {
   return `【相关往事与原话记忆】\n${fitted.lines.join('\n')}`;
 }
 
-export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460) {
-  const valid = (rawChunks || []).filter((c) => c && Number.isInteger(c.turn) && c.turn <= currentTurn && c.text);
-  if (valid.length === 0) return '';
+export function dedupeChunksAgainstText(chunks, emittedText) {
+  if (!Array.isArray(chunks) || chunks.length === 0) return [];
+  const norm = (s) => String(s ?? '').replace(/[\s「」『』“”"'，。！？、；：,.!?;:]/g, '');
+  const blob = norm(emittedText);
+  if (!blob) return [...chunks];
+  return chunks.filter((c) => {
+    const nc = norm(c?.text);
+    return Boolean(nc) && !blob.includes(nc);
+  });
+}
 
-  const chronological = [...valid].sort((a, b) => (a.turn - b.turn) || ((a.partIdx || 0) - (b.partIdx || 0)));
+export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460, {
+  chat = null,
+  emittedEpisodesText = '',
+  maxChunks = 3,
+} = {}) {
+  const valid = (rawChunks || []).filter((c) => (
+    c
+    && Number.isInteger(c.turn)
+    && c.turn <= currentTurn
+    && c.text
+    && !(chat && isUserManuallyHidden(chat[c.turn]))
+  ));
+  const deduped = dedupeChunksAgainstText(valid, emittedEpisodesText).slice(0, maxChunks);
+  if (deduped.length === 0) return { block: '', emittedChunks: [] };
+
+  const chronological = [...deduped].sort((a, b) => (a.turn - b.turn) || ((a.partIdx || 0) - (b.partIdx || 0)));
   const lines = chronological.map((c) => `- (#${c.turn + 1} ${c.speaker || '对话原文'})：「${c.text}」`);
   const fitted = fitLinesWithinBudget(lines, maxTokens);
-  if (fitted.lines.length === 0) return '';
-  return `【历史原文片段兜底（未归纳细节参考）】\n${fitted.lines.join('\n')}`;
+  if (fitted.lines.length === 0) return { block: '', emittedChunks: [] };
+  return {
+    block: `【历史原文片段兜底（未归纳细节参考）】\n${fitted.lines.join('\n')}`,
+    emittedChunks: chronological.slice(0, fitted.lines.length),
+  };
 }
 
 /**
@@ -224,17 +249,23 @@ export function assembleMemoryInjection({
     budget.episodes || 1300,
   );
 
-  const rawChunksBlock = settings.enableRawChunkFallback !== false
-    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks || 460)
-    : '';
+  const rawChunkFormatted = settings.enableRawChunkFallback !== false
+    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks || 460, {
+      chat,
+      emittedEpisodesText: episodesBlock,
+      maxChunks: 3,
+    })
+    : { block: '', emittedChunks: [] };
+  const rawChunksBlock = rawChunkFormatted.block;
 
   const blocks = [sceneBlock, rpgBlock, relationsBlock, episodesBlock, rawChunksBlock].filter(Boolean);
-  if (blocks.length === 0) return { text: '', tokens: 0, sections: {} };
+  if (blocks.length === 0) return { text: '', tokens: 0, sections: {}, emittedRawChunks: [] };
 
   const text = `<memory_context>\n以下为截至目前的真实剧情记忆与现场状态，请自然融入叙事与言行，切勿生硬复述清单：\n\n${blocks.join('\n\n')}\n</memory_context>`;
   return {
     text,
     tokens: estimateTokens(text),
+    emittedRawChunks: rawChunkFormatted.emittedChunks,
     sections: {
       scene: sceneBlock,
       rpg: rpgBlock,

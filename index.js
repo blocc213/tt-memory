@@ -240,7 +240,8 @@ class TtMemoryController {
     this.recallCoordinator.invalidate();
     this.setHostExtensionPrompt('');
     const turn = Number.isInteger(Number(mesId)) ? Number(mesId) : -1;
-    // Only auto-rollback if the edit falls inside the latest undo batch; never wipe deep history on an old typo fix.
+    // Only auto-rollback L2 summary batch if the edit falls inside the latest undo batch;
+    // for older archived floors, preserve L2 history while re-syncing TriviumDB so L1 raw_chunk nodes update immediately.
     const latestFrame = this.ledger.undoLog?.at(-1);
     if (latestFrame && turn >= latestFrame.startTurn && turn <= this.ledger.lastExtractedTurn) {
       const rb = rollbackLedgerToTurn(this.ledger, latestFrame.prevLastExtractedTurn);
@@ -248,7 +249,12 @@ class TtMemoryController {
         await this.persistAndSyncGraph();
         await this.applyAutoHideNow();
         this.ui.refreshIfOpen();
+        return;
       }
+    }
+    if (turn >= 0 && turn <= this.ledger.lastExtractedTurn) {
+      await this.syncGraphQuietly();
+      this.ui.refreshIfOpen();
     }
   }
 

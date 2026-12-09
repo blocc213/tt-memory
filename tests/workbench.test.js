@@ -54,3 +54,22 @@ test('changing embedding profile probes dimensions and does not save invalid con
   assert.equal(saved.embeddingApi.dims, 3);
   assert.equal(saved.embeddingApi.model, 'new-embedding');
 });
+
+test('late database inspection responses from a previous chat epoch do not overwrite the new chat panel', async () => {
+  let resolveInspect;
+  const { ctrl, ui, click } = toolsFixture({
+    chatEpoch: 1,
+    stableId: 'chat-a',
+    ledger: { lastExtractedTurn: 2, episodes: [] },
+    getCurrentTurnIndex: () => 2,
+    inspectDatabaseNow: () => new Promise((r) => { resolveInspect = r; }),
+  });
+  const pending = click('#ttm-inspect-db');
+  // Simulate user switching to Chat B while Chat A's inspection is still awaiting
+  ctrl.chatEpoch = 2;
+  ctrl.stableId = 'chat-b';
+  ui.dbInspection = null;
+  resolveInspect({ stats: { nodeCount: 99 }, breakdown: {}, sampleNodes: [] });
+  await pending;
+  assert.equal(ui.dbInspection, null);
+});

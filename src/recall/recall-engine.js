@@ -327,7 +327,7 @@ export async function recallRelevantEpisodes({
       }
 
       const payloadFilter = eligibleChunks.length > 0
-        ? { startTurn: { $lte: currentTurn } }
+        ? { recallable: true, startTurn: { $lte: currentTurn } }
         : { kind: 'episode', startTurn: { $lte: currentTurn } };
 
       const adv = await db.searchAdvanced(queryVec, {
@@ -390,7 +390,7 @@ export async function recallRelevantEpisodes({
     .filter(Boolean);
 
   let finalEpisodes = rrfCandidates.slice(0, topK);
-  let finalRawChunks = dedupeChunksAgainstEpisodes(rrfChunkCandidates, finalEpisodes).slice(0, maxRawChunks);
+  let rankedChunkPool = rrfChunkCandidates.slice(0, maxRawChunks + 3);
 
   const minScore = Number.isFinite(Number(settings.rerankApi?.minScore))
     ? Number(settings.rerankApi.minScore)
@@ -402,7 +402,7 @@ export async function recallRelevantEpisodes({
     candidateEpisodes: rrfCandidates.length,
     candidateChunks: rrfChunkCandidates.length,
     keptEpisodes: finalEpisodes.length,
-    keptChunks: finalRawChunks.length,
+    keptChunks: Math.min(maxRawChunks, rankedChunkPool.length),
     topScore: null,
     minScore,
     error: '',
@@ -455,15 +455,13 @@ export async function recallRelevantEpisodes({
         .slice(0, desiredTop)
         .map((r) => combined[r.index].item);
 
-      const rankedChunks = valid
+      rankedChunkPool = valid
         .filter((r) => combined[r.index].type === 'chunk' && r.score >= minScore)
+        .slice(0, maxRawChunks + 3)
         .map((r) => combined[r.index].item);
-      finalRawChunks = dedupeChunksAgainstEpisodes(rankedChunks, finalEpisodes).slice(0, maxRawChunks);
 
       rerankReport.status = 'applied';
       rerankReport.topScore = Number(valid[0].score.toFixed(4));
-      rerankReport.keptEpisodes = finalEpisodes.length;
-      rerankReport.keptChunks = finalRawChunks.length;
     } catch (err) {
       rerankReport.status = 'error';
       rerankReport.error = String(err?.message || err);
@@ -471,9 +469,17 @@ export async function recallRelevantEpisodes({
     }
   }
 
+  // Re-validate against live chat in case manual-hide flags changed while awaiting async DB/Reranker
+  finalEpisodes = finalEpisodes.filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
+  rankedChunkPool = rankedChunkPool.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
+  const finalRawChunks = rankedChunkPool.slice(0, maxRawChunks);
+  rerankReport.keptEpisodes = finalEpisodes.length;
+  rerankReport.keptChunks = finalRawChunks.length;
+
   return {
     episodes: finalEpisodes,
     rawChunks: finalRawChunks,
+    rawChunkPool: rankedChunkPool,
     rerankReport,
     focusEntities: queryInfo.focusEntities,
     visibleStartTurn,
@@ -503,6 +509,16 @@ export function computeInjectionDepth(chat, ledger, settings) {
   return Math.max(2, Math.min(keepVisible, visibleCount));
 }
 
+function buildManualHideFingerprint(chat, currentTurn) {
+  if (!Array.isArray(chat) || chat.length === 0) return '';
+  const hi = Math.min(chat.length - 1, Math.max(0, currentTurn));
+  const hidden = [];
+  for (let i = 0; i <= hi; i++) {
+    if (isUserManuallyHidden(chat[i])) hidden.push(i);
+  }
+  return hidden.join(',');
+}
+
 /**
  * Stateful recall coordinator managing speculative prefetch, same-turn swipe reuse,
  * and last-injection diagnostics for the Workbench UI preview tab.
@@ -515,12 +531,13 @@ export class RecallCoordinator {
     this.requestId = 0;
   }
 
-  buildTurnSignature(stableId, currentTurn, ledger, settings = null) {
+  buildTurnSignature(stableId, currentTurn, ledger, settings = null, chat = null) {
     const rawFlag = settings?.enableRawChunkFallback !== false ? 'raw1' : 'raw0';
     const rrFlag = settings?.rerankApi?.enabled && settings?.rerankApi?.model
       ? `rr:${settings.rerankApi.model}`
       : 'rr:off';
-    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}`;
+    const mhFlag = `mh:${buildManualHideFingerprint(chat, currentTurn)}`;
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}::${mhFlag}`;
   }
 
   invalidate() {
@@ -531,10 +548,10 @@ export class RecallCoordinator {
   }
 
   startPrefetch(params) {
-    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings);
+    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings, params.chat);
     if (this.lastCommit?.signature === sig || this.inflightPrefetch?.signature === sig) return;
     const pending = { signature: sig, promise: null };
-    pending.promise = this.executeRecall(params, sig)
+    pending.promise = this.executeRecall(params)
       .catch((err) => {
         console.warn('[TT-Memory] Recall prefetch failed:', err?.message || err);
         return null;
@@ -552,8 +569,7 @@ export class RecallCoordinator {
     chat,
     currentTurn,
     settings,
-  }, signature = null) {
-    const sig = signature || this.buildTurnSignature(stableId, currentTurn, ledger, settings);
+  }) {
     const revision = this.revision;
     const requestId = ++this.requestId;
 
@@ -568,23 +584,27 @@ export class RecallCoordinator {
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodes,
-      recalledRawChunks: recalled.rawChunks,
+      recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,
       focusEntities: recalled.focusEntities,
       currentTurn,
       settings,
       chat,
     });
 
+    const emittedRawChunks = assembled.emittedRawChunks || [];
+    const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat);
     const depth = computeInjectionDepth(chat, ledger, settings);
     const result = {
-      signature: sig,
+      signature: finalSig,
       text: assembled.text,
       tokens: assembled.tokens,
       sections: assembled.sections,
       depth,
       episodes: recalled.episodes,
-      rawChunks: recalled.rawChunks,
-      rerankReport: recalled.rerankReport,
+      rawChunks: emittedRawChunks,
+      rerankReport: recalled.rerankReport
+        ? { ...recalled.rerankReport, keptChunks: emittedRawChunks.length }
+        : null,
       focusEntities: recalled.focusEntities,
       timestamp: Date.now(),
     };
@@ -600,7 +620,7 @@ export class RecallCoordinator {
       return null;
     }
 
-    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings);
+    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
     const revision = this.revision;
 
     let result = null;
@@ -613,6 +633,12 @@ export class RecallCoordinator {
       result = await this.inflightPrefetch.promise;
     }
     if (this.revision !== revision) return null;
+    const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
+    if (result && result.signature !== postSig) {
+      this.startPrefetch(params);
+      result = await this.inflightPrefetch?.promise;
+      if (this.revision !== revision) return null;
+    }
     if (result && result !== this.lastCommit) {
       setPromptFn?.('');
       return null;

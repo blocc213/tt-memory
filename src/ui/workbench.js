@@ -37,6 +37,7 @@ export class MemoryWorkbenchUI {
     this.confirmResetTimer = null;
     this.fetchedModels = { chat: [], embedding: [], rerank: [] };
     this.dbInspection = null;
+    this.inspectReqId = 0;
     this.statusMessage = '';
     this.overlay = null;
     this.settingsDraft = null;
@@ -1411,11 +1412,17 @@ export class MemoryWorkbenchUI {
     });
 
     container.querySelector('#ttm-inspect-db')?.addEventListener('click', async () => {
+      const reqId = ++this.inspectReqId;
+      const epoch = this.ctrl.chatEpoch;
+      const sid = this.ctrl.stableId;
       this.setStatus('正在读取 TriviumDB 原生图谱节点与统计信息...');
       try {
-        this.dbInspection = await this.ctrl.inspectDatabaseNow(25);
-        this.setStatus(`已加载 TriviumDB 底层快照（共 ${this.dbInspection.stats?.nodeCount ?? 0} 个节点）`);
+        const snap = await this.ctrl.inspectDatabaseNow(25);
+        if (this.inspectReqId !== reqId || this.ctrl.chatEpoch !== epoch || this.ctrl.stableId !== sid) return;
+        this.dbInspection = snap;
+        this.setStatus(`已加载 TriviumDB 底层快照（共 ${snap.stats?.nodeCount ?? 0} 个节点）`);
       } catch (err) {
+        if (this.inspectReqId !== reqId || this.ctrl.chatEpoch !== epoch || this.ctrl.stableId !== sid) return;
         this.setStatus(`读取数据库状态失败：${err.message}`);
       }
       this.render();

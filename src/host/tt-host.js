@@ -248,7 +248,8 @@ export class TriviumMemoryGraph {
         })
         : []);
     const aliasesFingerprint = JSON.stringify(ledger.aliases);
-    if (ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint
+    if (ledger.indexMeta.schemaVer !== 2
+      || ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint
       || Object.keys(ledger.indexMeta.nodeMap).some((key) => key.startsWith('fact:')
         && !ledger.facts.some((f) => key === `fact:${f.id}`))) {
       ledger.indexMeta.rebuild = true;
@@ -364,6 +365,7 @@ export class TriviumMemoryGraph {
         : this.zeroOrUnitVector(dim);
       const id = await db.insert(vec, {
         kind: 'episode',
+        recallable: true,
         epId: ep.id,
         title: ep.title,
         summary: ep.summary,
@@ -474,6 +476,7 @@ export class TriviumMemoryGraph {
         : this.zeroOrUnitVector(dim);
       const id = await db.insert(vec, {
         kind: 'raw_chunk',
+        recallable: true,
         chunkKey: c.key,
         startTurn: c.turn,
         turn: c.turn,
@@ -490,16 +493,29 @@ export class TriviumMemoryGraph {
         await db.link(speakerNodeId, id, 'spoke_in', 0.65);
         await db.link(id, speakerNodeId, 'speaker', 0.65);
       }
+      indexedAnyText = true;
+    }
+
+    // Reconnect episode <-> raw_chunk evidence edges whenever either side was inserted/recreated
+    const newEpisodeIds = new Set(missingEpisodes.map((ep) => ep.id));
+    const newChunkKeys = new Set(missingChunks.map((c) => c.key));
+    if (newEpisodeIds.size > 0 || newChunkKeys.size > 0) {
+      const chunkEntries = Object.entries(ledger.indexMeta.nodeMap)
+        .filter(([k, id]) => k.startsWith('chk:') && Number.isSafeInteger(id))
+        .map(([key, id]) => ({ key, id, turn: Number(key.split(':')[1]) }))
+        .filter((c) => Number.isInteger(c.turn));
+
       for (const ep of ledger.episodes) {
-        if (c.turn >= ep.startTurn && c.turn <= ep.endTurn) {
-          const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
-          if (Number.isSafeInteger(epNodeId)) {
-            await db.link(epNodeId, id, 'evidenced_by', 0.8);
-            await db.link(id, epNodeId, 'in_episode', 0.8);
-          }
+        const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+        if (!Number.isSafeInteger(epNodeId)) continue;
+        const epIsNew = newEpisodeIds.has(ep.id);
+        for (const c of chunkEntries) {
+          if (c.turn < ep.startTurn || c.turn > ep.endTurn) continue;
+          if (!epIsNew && !newChunkKeys.has(c.key)) continue;
+          await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
+          await db.link(c.id, epNodeId, 'in_episode', 0.8);
         }
       }
-      indexedAnyText = true;
     }
 
     if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
@@ -519,6 +535,7 @@ export class TriviumMemoryGraph {
     ]);
     ledger.indexMeta.rebuild = false;
     ledger.indexMeta.dirty = false;
+    ledger.indexMeta.schemaVer = 2;
     ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     return db;
   }
