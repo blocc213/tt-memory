@@ -219,3 +219,66 @@ test('cancelVectorSync halts queued follow-up syncs immediately and mid-sync dir
   await Promise.all([first, second]);
   assert.equal(syncInvocations, 1);
 });
+
+test('v1.6.0 UI hardening: reset confirmation is chat-scoped, sub-API test preserves unsaved logistics drafts & blank inheritance, and toastr enables escapeHtml', async () => {
+  // 1. Reset confirmation armed on Chat A must NOT trigger reset on 1st click after switching to Chat B
+  let resetCalls = 0;
+  const { ui, ctrl, click } = toolsFixture({
+    chatEpoch: 1,
+    stableId: 'chat-A',
+    ledger: { lastExtractedTurn: 1, episodes: [] },
+    getCurrentTurnIndex: () => 1,
+    resetCurrentChatMemory: async () => { resetCalls++; return { restoredFloors: 0 }; },
+  });
+  await click('#ttm-reset-ledger');
+  assert.equal(resetCalls, 0);
+  // Switch to Chat B without clearing manually
+  ctrl.chatEpoch = 2;
+  ctrl.stableId = 'chat-B';
+  await click('#ttm-reset-ledger');
+  assert.equal(resetCalls, 0, 'First click in Chat B must re-arm rather than wipe Chat B');
+  await click('#ttm-reset-ledger');
+  assert.equal(resetCalls, 1);
+  ui.clearResetConfirm();
+
+  // 2. Embedding test resolves inherited logistics URL/key at test time:
+  //    - If inheriting unsaved logistics URL/key, keeps test result in settingsDraft instead of indexing against stale saved host
+  //    - If effective host/key matches saved parent, saves ONLY embeddingApi (keeping blank fields) without committing unsaved logistics model
+  let savedPayload = null;
+  let testedEmbCfg = null;
+  const fx = toolsFixture({
+    testEmbeddingDraft: async (cfg) => { testedEmbCfg = cfg; return { ok: true, dims: 512 }; },
+    updateSettings: async (next) => { savedPayload = next; },
+  });
+  fx.container.querySelector('#ttm-logi-key').value = 'sk-draft-logi';
+  fx.container.querySelector('#ttm-emb-url').value = '';
+  fx.container.querySelector('#ttm-emb-key').value = '';
+  await fx.click('#ttm-emb-test');
+  assert.equal(testedEmbCfg.baseUrl, 'https://example.test/v1');
+  assert.equal(testedEmbCfg.apiKey, 'sk-draft-logi');
+  assert.equal(savedPayload, null, 'Must not auto-enable when tested draft parent differs from saved parent');
+  assert.equal(fx.ui.settingsDraft.embeddingApi.dims, 512);
+
+  // Now align saved parent credentials with the form; only logistics model remains unsaved draft
+  fx.ctrl.settings.logisticsApi.baseUrl = 'https://example.test/v1';
+  fx.ctrl.settings.logisticsApi.apiKey = 'sk-draft-logi';
+  await fx.click('#ttm-emb-test');
+  assert.equal(savedPayload.embeddingApi.baseUrl, '');
+  assert.equal(savedPayload.embeddingApi.apiKey, '');
+  assert.equal(savedPayload.embeddingApi.dims, 512);
+  assert.equal(savedPayload.logisticsApi.model, 'saved-model', 'Unsaved logistics draft must not be committed by embedding test');
+
+  // 3. Toastr health notifications pass escapeHtml: true
+  const { controller } = await import('../index.js');
+  const origToastr = globalThis.toastr;
+  let toastOpts = null;
+  globalThis.toastr = { error(_msg, _title, opts) { toastOpts = opts; } };
+  try {
+    controller.chatEpoch = 99;
+    controller.stableId = 'chat-toast';
+    controller.setSyncHealth({ state: 'error', scope: 'extract', message: '<img src=x onerror=alert(1)>' }, { epoch: 99, stableId: 'chat-toast', toastLevel: 'error' });
+    assert.equal(toastOpts?.escapeHtml, true);
+  } finally {
+    globalThis.toastr = origToastr;
+  }
+});

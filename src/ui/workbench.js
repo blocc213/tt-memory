@@ -4,6 +4,7 @@
 // Tab 3: 记忆纪事 (Literary Vertical Timeline + Search/Filter + Verbatim Quotes + Hooks + Inline Edit)
 // Tab 4: 接口与维护 (Logistics LLM + Collapsible Embedding/Reranker + Backfill & Backup/WorldInfo + Collapsible Preview & TriviumDB)
 
+import { resolveEffectiveSubApi } from '../ai/llm-client.js';
 import {
   applyFactUpdate,
   getActiveFactsAtTurn,
@@ -50,8 +51,9 @@ export class MemoryWorkbenchUI {
     this.episodeQuery = '';
     this.episodeFilter = 'all'; // 'all' | 'pinned' | 'hooks'
     this.editingEpisodeId = null;
+    this.newEpisodeDraft = null;
     this.backfillState = { running: false, text: '', batchSize: 8, includeHidden: true, rangeStart: 1, rangeEnd: '' };
-    this.confirmResetArmed = false;
+    this.confirmResetTarget = null;
     this.confirmResetTimer = null;
     this.fetchedModels = { chat: [], embedding: [], rerank: [] };
     this.dbInspection = null;
@@ -61,7 +63,32 @@ export class MemoryWorkbenchUI {
     this.settingsDraft = null;
     this.pendingBackgroundRefresh = false;
     this.apiActionBusy = false;
-    this.openDisclosures = { emb: false, rerank: false, preview: false, db: false };
+    this.openDisclosures = { emb: null, rerank: null, preview: null, db: null };
+  }
+
+  clearResetConfirm() {
+    clearTimeout(this.confirmResetTimer);
+    this.confirmResetTimer = null;
+    this.confirmResetTarget = null;
+  }
+
+  isCurrentChatContext(epoch, ledger) {
+    return this.ctrl?.chatEpoch === epoch && this.ctrl?.ledger === ledger;
+  }
+
+  syncHeaderCounts() {
+    if (!this.overlay) return;
+    const ledger = this.ctrl?.ledger;
+    const hasChat = Boolean(ledger && this.ctrl?.chatHandle);
+    const epCount = ledger?.episodes?.length || 0;
+    const currentTurn = this.ctrl?.getCurrentTurnIndex?.() ?? -1;
+    const lastFloor = ledger && ledger.lastExtractedTurn >= 0 ? `#${ledger.lastExtractedTurn + 1}` : '未归档';
+    const sub = this.overlay.querySelector('.ttm-subtitle');
+    if (sub) {
+      sub.textContent = hasChat ? `已归档 ${lastFloor} / 共 ${Math.max(0, currentTurn + 1)} 楼 · ${epCount} 条事件` : '当前未打开聊天存档';
+    }
+    const badge = this.overlay.querySelector('.ttm-tab[data-tab="episodes"] .ttm-tab-count');
+    if (badge) badge.textContent = String(epCount);
   }
 
   updateHealthIndicator() {
@@ -166,6 +193,7 @@ export class MemoryWorkbenchUI {
   }
 
   close() {
+    this.clearResetConfirm();
     if (this.overlay) this.overlay.style.display = 'none';
   }
 
@@ -271,14 +299,19 @@ export class MemoryWorkbenchUI {
       this.render();
     });
 
+    const renderedEpoch = this.ctrl.chatEpoch;
     this.overlay.querySelectorAll?.('.ttm-mode-btn')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (!ledger) return;
-        ledger.mode = btn.dataset.mode === 'rpg' ? 'rpg' : 'story';
-        ledger.modeManuallySet = true;
-        await this.ctrl.persistLedger();
-        this.setStatus(ledger.mode === 'rpg' ? '已切换至 RPG 养成模式（属性与行囊面板已激活）' : '已切换至沉浸剧情模式（RPG 面板暂停注入，数据完整保留）');
-        this.render();
+        if (!ledger || !this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        try {
+          ledger.mode = btn.dataset.mode === 'rpg' ? 'rpg' : 'story';
+          ledger.modeManuallySet = true;
+          await this.ctrl.persistLedger();
+          this.setStatus(ledger.mode === 'rpg' ? '已切换至 RPG 养成模式（属性与行囊面板已激活）' : '已切换至沉浸剧情模式（RPG 面板暂停注入，数据完整保留）');
+          this.render();
+        } catch (err) {
+          this.setStatus(`切换模式失败：${err.message}`);
+        }
       });
     });
 
@@ -420,23 +453,39 @@ export class MemoryWorkbenchUI {
       </section>
     `;
 
+    const renderedEpoch = this.ctrl.chatEpoch;
+
     container.querySelector('#ttm-save-cadence')?.addEventListener('click', async () => {
-      ledger.autoExtract = container.querySelector('#ttm-chat-auto-extract').checked;
-      ledger.extractInterval = Math.min(30, Math.max(1, Number(container.querySelector('#ttm-chat-interval').value) || 4));
-      ledger.autoHide = container.querySelector('#ttm-chat-autohide').checked;
-      ledger.keepVisibleTurns = Math.min(200, Math.max(4, Number(container.querySelector('#ttm-chat-keep-visible').value) || 20));
-      await this.ctrl.persistLedger();
-      await this.ctrl.applyAutoHideNow();
-      this.setStatus('已保存归档节奏并同步楼层隐藏范围');
-      this.render();
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      try {
+        ledger.autoExtract = container.querySelector('#ttm-chat-auto-extract').checked;
+        ledger.extractInterval = Math.min(30, Math.max(1, Number(container.querySelector('#ttm-chat-interval').value) || 4));
+        ledger.autoHide = container.querySelector('#ttm-chat-autohide').checked;
+        ledger.keepVisibleTurns = Math.min(200, Math.max(4, Number(container.querySelector('#ttm-chat-keep-visible').value) || 20));
+        await this.ctrl.persistLedger();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        await this.ctrl.applyAutoHideNow();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        this.setStatus('已保存归档节奏并同步楼层隐藏范围');
+        this.render();
+      } catch (err) {
+        if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存归档设置失败：${err.message}`);
+      }
     });
 
     container.querySelector('#ttm-unhide-all')?.addEventListener('click', async () => {
-      ledger.autoHide = false;
-      await this.ctrl.persistLedger();
-      const restored = await this.ctrl.restoreHiddenFloorsNow();
-      this.setStatus(`已恢复插件自动隐藏的 ${restored} 层对话（手动隐藏楼层未受影响）`);
-      this.render();
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      try {
+        ledger.autoHide = false;
+        await this.ctrl.persistLedger();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        const restored = await this.ctrl.restoreHiddenFloorsNow();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        this.setStatus(`已恢复插件自动隐藏的 ${restored} 层对话（手动隐藏楼层未受影响）`);
+        this.render();
+      } catch (err) {
+        if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`恢复隐藏楼层失败：${err.message}`);
+      }
     });
 
     container.querySelector('#ttm-add-roster')?.addEventListener('click', () => {
@@ -455,29 +504,36 @@ export class MemoryWorkbenchUI {
     });
 
     container.querySelector('#ttm-save-scene')?.addEventListener('click', async () => {
-      ledger.scene.timeAndPlace = container.querySelector('#ttm-sc-timeplace').value.trim();
-      ledger.scene.atmosphere = container.querySelector('#ttm-sc-atmo').value.trim();
-      ledger.scene.immediateHooks = container.querySelector('#ttm-sc-hooks').value
-        .split('\n')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const roster = [];
-      container.querySelectorAll?.('#ttm-roster-list .ttm-row-3')?.forEach((row) => {
-        const name = resolveCanonicalName(ledger.aliases, row.querySelector('.ttm-r-name').value);
-        if (!name) return;
-        roster.push({
-          name,
-          attire: row.querySelector('.ttm-r-attire').value.trim(),
-          status: row.querySelector('.ttm-r-status').value.trim(),
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      try {
+        ledger.scene.timeAndPlace = container.querySelector('#ttm-sc-timeplace').value.trim();
+        ledger.scene.atmosphere = container.querySelector('#ttm-sc-atmo').value.trim();
+        ledger.scene.immediateHooks = container.querySelector('#ttm-sc-hooks').value
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const roster = [];
+        container.querySelectorAll?.('#ttm-roster-list .ttm-row-3')?.forEach((row) => {
+          const name = resolveCanonicalName(ledger.aliases, row.querySelector('.ttm-r-name').value);
+          if (!name) return;
+          roster.push({
+            name,
+            attire: row.querySelector('.ttm-r-attire').value.trim(),
+            status: row.querySelector('.ttm-r-status').value.trim(),
+          });
         });
-      });
-      ledger.scene.presentRoster = roster;
-      await this.ctrl.persistLedger();
-      this.setStatus('即时现场与在场名册已保存');
-      this.render();
+        ledger.scene.presentRoster = roster;
+        await this.ctrl.persistLedger();
+        this.setStatus('即时现场与在场名册已保存');
+        this.render();
+      } catch (err) {
+        this.setStatus(`保存即时现场失败：${err.message}`);
+      }
     });
 
     container.querySelector('#ttm-save-rpg')?.addEventListener('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      const unsafeKeys = new Set(['__proto__', 'constructor', 'prototype']);
       const parseKv = (txt) => {
         const out = {};
         for (const line of txt.split('\n')) {
@@ -485,37 +541,49 @@ export class MemoryWorkbenchUI {
           if (idx <= 0) continue;
           const k = line.slice(0, idx).trim();
           const rawV = line.slice(idx + 1).trim();
-          if (!k) continue;
+          if (!k || unsafeKeys.has(k)) continue;
           const num = Number(rawV);
           out[k] = rawV !== '' && Number.isFinite(num) && String(num) === rawV ? num : rawV;
         }
         return out;
       };
-      ledger.rpg.initialized = true;
-      ledger.rpg.worldLabel = container.querySelector('#ttm-rpg-label').value.trim();
-      ledger.rpg.stats = parseKv(container.querySelector('#ttm-rpg-stats').value);
-      ledger.rpg.resources = parseKv(container.querySelector('#ttm-rpg-res').value);
-      ledger.rpg.inventory = container.querySelector('#ttm-rpg-inv').value
-        .split('\n')
-        .map((l) => l.split('|').map((x) => x.trim()))
-        .filter(([name]) => Boolean(name))
-        .map(([name, qty, desc]) => ({
-          name,
-          qty: Number.isFinite(Number(qty)) && qty !== '' ? Number(qty) : (qty || 1),
-          desc: desc || '',
-        }));
-      ledger.rpg.quests = container.querySelector('#ttm-rpg-quests').value
-        .split('\n')
-        .map((l) => l.split('|').map((x) => x.trim()))
-        .filter(([name]) => Boolean(name))
-        .map(([name, status, desc]) => ({
-          name,
-          status: ['active', 'done', 'failed'].includes(status) ? status : 'active',
-          desc: desc || '',
-        }));
-      await this.ctrl.persistLedger();
-      this.setStatus('RPG 状态面板已保存');
-      this.render();
+      const splitTriple = (line) => {
+        const parts = line.split('|');
+        return [
+          (parts[0] || '').trim(),
+          (parts[1] || '').trim(),
+          parts.slice(2).join('|').trim(),
+        ];
+      };
+      try {
+        ledger.rpg.initialized = true;
+        ledger.rpg.worldLabel = container.querySelector('#ttm-rpg-label').value.trim();
+        ledger.rpg.stats = parseKv(container.querySelector('#ttm-rpg-stats').value);
+        ledger.rpg.resources = parseKv(container.querySelector('#ttm-rpg-res').value);
+        ledger.rpg.inventory = container.querySelector('#ttm-rpg-inv').value
+          .split('\n')
+          .map(splitTriple)
+          .filter(([name]) => Boolean(name))
+          .map(([name, qty, desc]) => ({
+            name,
+            qty: Number.isFinite(Number(qty)) && qty !== '' ? Number(qty) : (qty || 1),
+            desc: desc || '',
+          }));
+        ledger.rpg.quests = container.querySelector('#ttm-rpg-quests').value
+          .split('\n')
+          .map(splitTriple)
+          .filter(([name]) => Boolean(name))
+          .map(([name, status, desc]) => ({
+            name,
+            status: ['active', 'done', 'failed'].includes(status) ? status : 'active',
+            desc: desc || '',
+          }));
+        await this.ctrl.persistLedger();
+        this.setStatus('RPG 状态面板已保存');
+        this.render();
+      } catch (err) {
+        this.setStatus(`保存 RPG 状态失败：${err.message}`);
+      }
     });
   }
 
@@ -591,7 +659,9 @@ export class MemoryWorkbenchUI {
 
     this.renderGraphInspector(container.querySelector('#ttm-graph-inspector'), currentTurn);
 
+    const renderedEpoch = this.ctrl.chatEpoch;
     container.querySelector('#ttm-nf-add')?.addEventListener('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       const subject = container.querySelector('#ttm-nf-subj').value.trim();
       const target = container.querySelector('#ttm-nf-target').value.trim() || null;
       const trend = container.querySelector('#ttm-nf-trend').value || null;
@@ -601,37 +671,53 @@ export class MemoryWorkbenchUI {
         this.setStatus('请至少填写「主体人名」和「具体内容」');
         return;
       }
-      applyFactUpdate(ledger, {
-        subject,
-        target,
-        isRelation: Boolean(target),
-        predicate,
-        object,
-        trend,
-      }, Math.max(0, currentTurn));
-      await this.ctrl.persistAndSyncGraph();
-      this.selectedGraphItem = { type: 'node', key: `node:${resolveCanonicalName(ledger.aliases, subject)}`, name: resolveCanonicalName(ledger.aliases, subject) };
-      this.setStatus('已写入事实，旧状态已归入历史演变轴');
-      this.render();
+      try {
+        applyFactUpdate(ledger, {
+          subject,
+          target,
+          isRelation: Boolean(target),
+          predicate,
+          object,
+          trend,
+        }, Math.max(0, currentTurn));
+        const syncRes = await this.ctrl.persistAndSyncGraph();
+        this.selectedGraphItem = { type: 'node', key: `node:${resolveCanonicalName(ledger.aliases, subject)}`, name: resolveCanonicalName(ledger.aliases, subject) };
+        this.setStatus(syncRes?.synced === false
+          ? '已写入事实到本地，但检索库同步未完成（可稍后重试）'
+          : '已写入事实，旧状态已归入历史演变轴');
+        this.render();
+      } catch (err) {
+        this.setStatus(`写入事实失败：${err.message}`);
+      }
     });
 
     container.querySelector('#ttm-al-add')?.addEventListener('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       const from = container.querySelector('#ttm-al-from').value.trim();
       const to = container.querySelector('#ttm-al-to').value.trim();
       if (!registerAlias(ledger, from, to)) {
         this.setStatus('别名绑定无效（不能使用代词泛称或自指）');
         return;
       }
-      await this.ctrl.persistLedger();
-      this.setStatus(`已将「${from}」归并至「${to}」`);
-      this.render();
+      try {
+        await this.ctrl.persistLedger();
+        this.setStatus(`已将「${from}」归并至「${to}」`);
+        this.render();
+      } catch (err) {
+        this.setStatus(`保存别名失败：${err.message}`);
+      }
     });
 
     container.querySelectorAll?.('.ttm-chip-del')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
-        delete ledger.aliases[btn.dataset.alias];
-        await this.ctrl.persistLedger();
-        this.render();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        try {
+          delete ledger.aliases[btn.dataset.alias];
+          await this.ctrl.persistLedger();
+          this.render();
+        } catch (err) {
+          this.setStatus(`移除别名失败：${err.message}`);
+        }
       });
     });
   }
@@ -735,19 +821,26 @@ export class MemoryWorkbenchUI {
         </div>
       `;
 
+      const inspectorEpoch = this.ctrl.chatEpoch;
       box.querySelector('#ttm-dos-save')?.addEventListener('click', async () => {
-        ledger.dossiers[name] = {
-          name,
-          summary: box.querySelector('#ttm-dos-sum').value.trim(),
-          tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-          updatedAtTurn: Math.max(0, currentTurn),
-        };
-        await this.ctrl.persistLedger();
-        this.setStatus(`已保存「${name}」人物档案`);
-        this.render();
+        if (!this.isCurrentChatContext(inspectorEpoch, ledger)) return;
+        try {
+          ledger.dossiers[name] = {
+            name,
+            summary: box.querySelector('#ttm-dos-sum').value.trim(),
+            tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+            updatedAtTurn: Math.max(0, currentTurn),
+          };
+          await this.ctrl.persistLedger();
+          this.setStatus(`已保存「${name}」人物档案`);
+          this.render();
+        } catch (err) {
+          this.setStatus(`保存档案失败：${err.message}`);
+        }
       });
     }
 
+    const factEpoch = this.ctrl.chatEpoch;
     box.querySelector('#ttm-clear-sel')?.addEventListener('click', () => {
       this.selectedGraphItem = null;
       this.render();
@@ -755,38 +848,38 @@ export class MemoryWorkbenchUI {
 
     box.querySelectorAll?.('[data-pin-fact]')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
+        if (!this.isCurrentChatContext(factEpoch, ledger)) return;
         const f = ledger.facts.find((x) => x.id === btn.dataset.pinFact);
         if (f) {
-          f.pinned = !f.pinned;
-          await this.ctrl.persistAndSyncGraph();
-          this.render();
+          try {
+            f.pinned = !f.pinned;
+            await this.ctrl.persistAndSyncGraph();
+            this.render();
+          } catch (err) {
+            this.setStatus(`更新钉住状态失败：${err.message}`);
+          }
         }
       });
     });
 
     box.querySelectorAll?.('[data-del-fact]')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
-        ledger.facts = ledger.facts.filter((x) => x.id !== btn.dataset.delFact);
-        ledger.indexMeta.dirty = true;
-        await this.ctrl.persistAndSyncGraph();
-        this.render();
+        if (!this.isCurrentChatContext(factEpoch, ledger)) return;
+        try {
+          ledger.facts = ledger.facts.filter((x) => x.id !== btn.dataset.delFact);
+          ledger.indexMeta.dirty = true;
+          await this.ctrl.persistAndSyncGraph();
+          this.render();
+        } catch (err) {
+          this.setStatus(`删除事实失败：${err.message}`);
+        }
       });
     });
   }
 
   renderEpisodesTab(container) {
     const ledger = this.ctrl.ledger;
-    const q = this.episodeQuery.trim().toLowerCase();
-
-    const filtered = [...(ledger.episodes || [])]
-      .reverse()
-      .filter((ep) => {
-        if (this.episodeFilter === 'pinned' && !ep.pinned) return false;
-        if (this.episodeFilter === 'hooks' && !(ep.hook && !ep.hookResolved)) return false;
-        if (!q) return true;
-        const hay = `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.entities || []).join(' ')} ${ep.hook || ''}`.toLowerCase();
-        return hay.includes(q);
-      });
+    const renderedEpoch = this.ctrl.chatEpoch;
 
     container.innerHTML = `
       <div class="ttm-toolbar">
@@ -801,91 +894,227 @@ export class MemoryWorkbenchUI {
         </div>
         <button type="button" class="ttm-btn" id="ttm-ep-new">+ 新增纪事</button>
       </div>
-
-      ${filtered.length === 0 ? '<div class="ttm-empty-hint">暂无匹配的记忆纪事。</div>' : `
-        <ol class="ttm-timeline">
-          ${filtered.map((ep) => {
-            const isEditing = this.editingEpisodeId === ep.id;
-            const floorText = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}–#${ep.endTurn + 1}`;
-            const itemClasses = [
-              'ttm-tl-item',
-              ep.pinned ? 'is-pinned' : '',
-              !ep.pinned && ep.importance === 'milestone' ? 'is-milestone' : '',
-            ].filter(Boolean).join(' ');
-
-            return `
-              <li class="${itemClasses}">
-                <div class="ttm-tl-meta">
-                  <span class="ttm-tl-floor">${floorText}</span>
-                  ${ep.pinned ? '<span class="ttm-tl-mark">已钉住</span>' : ''}
-                  ${ep.importance === 'milestone' ? '<span class="ttm-tl-mark is-milestone">里程碑</span>' : ''}
-                </div>
-                <div class="ttm-tl-main">
-                  ${isEditing ? `
-                    <div class="ttm-tl-edit">
-                      <div class="ttm-grid-2">
-                        <label class="ttm-field"><span>事件标题</span><input type="text" id="ttm-ed-title" value="${esc(ep.title)}"></label>
-                        <label class="ttm-field"><span>关联人物 / 事物（逗号分隔）</span><input type="text" id="ttm-ed-ent" value="${esc((ep.entities || []).join(', '))}"></label>
-                      </div>
-                      <label class="ttm-field" style="margin-top:8px;"><span>具体经过</span><textarea id="ttm-ed-sum" rows="3">${esc(ep.summary)}</textarea></label>
-                      <label class="ttm-field" style="margin-top:8px;"><span>原话摘录（每行一句）</span><textarea id="ttm-ed-quotes" rows="2">${esc((ep.quotes || []).join('\n'))}</textarea></label>
-                      <label class="ttm-field" style="margin-top:8px;"><span>未完伏笔（无则留空）</span><input type="text" id="ttm-ed-hook" value="${esc(ep.hook)}"></label>
-                      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
-                        <button type="button" class="ttm-btn ttm-btn-ghost" id="ttm-ed-cancel">取消</button>
-                        <button type="button" class="ttm-btn ttm-btn-primary" data-save-ep="${esc(ep.id)}">保存修改</button>
-                      </div>
-                    </div>
-                  ` : `
-                    <div class="ttm-tl-head">
-                      <h4 class="ttm-tl-title">${esc(ep.title)}</h4>
-                    </div>
-                    <p class="ttm-tl-summary">${esc(ep.summary)}</p>
-                    ${(ep.quotes || []).length > 0 ? `<blockquote class="ttm-tl-quotes">${ep.quotes.map((qt) => `「${esc(qt)}」`).join(' · ')}</blockquote>` : ''}
-                    <div class="ttm-tl-foot">
-                      <div class="ttm-tl-tags">
-                        ${(ep.entities || []).map((e) => `<span class="ttm-tl-entity">${esc(e)}</span>`).join('')}
-                        ${ep.hook ? `<button type="button" class="ttm-tag ${ep.hookResolved ? 'ttm-tag-muted' : 'ttm-tag-warn'}" data-toggle-hook="${esc(ep.id)}" title="点击切换伏笔回收状态">${ep.hookResolved ? '已回收 · ' : '伏笔 · '}${esc(ep.hook)}</button>` : ''}
-                      </div>
-                      <div class="ttm-tl-actions">
-                        <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ${ep.pinned ? 'ttm-btn-primary' : ''}" data-pin-ep="${esc(ep.id)}" title="钉住后每轮常驻注入">${ep.pinned ? '取消钉住' : '钉住'}</button>
-                        <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost" data-edit-ep="${esc(ep.id)}">编辑</button>
-                        <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ttm-btn-danger" data-del-ep="${esc(ep.id)}">删除</button>
-                      </div>
-                    </div>
-                  `}
-                </div>
-              </li>
-            `;
-          }).join('')}
-        </ol>
-      `}
+      <div id="ttm-ep-list-wrap"></div>
     `;
 
+    const listWrap = container.querySelector('#ttm-ep-list-wrap');
+    const renderList = () => {
+      const q = this.episodeQuery.trim().toLowerCase();
+      const baseList = [...(ledger.episodes || [])].reverse();
+      const filtered = baseList.filter((ep) => {
+        if (this.episodeFilter === 'pinned' && !ep.pinned) return false;
+        if (this.episodeFilter === 'hooks' && !(ep.hook && !ep.hookResolved)) return false;
+        if (!q) return true;
+        const hay = `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.entities || []).join(' ')} ${ep.hook || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+      const displayList = this.newEpisodeDraft ? [this.newEpisodeDraft, ...filtered] : filtered;
+
+      listWrap.innerHTML = displayList.length === 0
+        ? '<div class="ttm-empty-hint">暂无匹配的记忆纪事。</div>'
+        : `
+          <ol class="ttm-timeline">
+            ${displayList.map((ep) => {
+              const isEditing = this.editingEpisodeId === ep.id;
+              const floorText = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}–#${ep.endTurn + 1}`;
+              const itemClasses = [
+                'ttm-tl-item',
+                ep.pinned ? 'is-pinned' : '',
+                !ep.pinned && ep.importance === 'milestone' ? 'is-milestone' : '',
+              ].filter(Boolean).join(' ');
+
+              return `
+                <li class="${itemClasses}">
+                  <div class="ttm-tl-meta">
+                    <span class="ttm-tl-floor">${floorText}</span>
+                    ${ep.pinned ? '<span class="ttm-tl-mark">已钉住</span>' : ''}
+                    ${ep.importance === 'milestone' ? '<span class="ttm-tl-mark is-milestone">里程碑</span>' : ''}
+                  </div>
+                  <div class="ttm-tl-main">
+                    ${isEditing ? `
+                      <div class="ttm-tl-edit">
+                        <div class="ttm-grid-2">
+                          <label class="ttm-field"><span>事件标题</span><input type="text" id="ttm-ed-title" value="${esc(ep.title)}"></label>
+                          <label class="ttm-field"><span>关联人物 / 事物（逗号分隔）</span><input type="text" id="ttm-ed-ent" value="${esc((ep.entities || []).join(', '))}"></label>
+                        </div>
+                        <label class="ttm-field" style="margin-top:8px;"><span>具体经过</span><textarea id="ttm-ed-sum" rows="3" placeholder="在此填写需要保留的事件细节...">${esc(ep.summary)}</textarea></label>
+                        <label class="ttm-field" style="margin-top:8px;"><span>原话摘录（每行一句）</span><textarea id="ttm-ed-quotes" rows="2">${esc((ep.quotes || []).join('\n'))}</textarea></label>
+                        <label class="ttm-field" style="margin-top:8px;"><span>未完伏笔（无则留空）</span><input type="text" id="ttm-ed-hook" value="${esc(ep.hook)}"></label>
+                        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
+                          <button type="button" class="ttm-btn ttm-btn-ghost" id="ttm-ed-cancel">取消</button>
+                          <button type="button" class="ttm-btn ttm-btn-primary" data-save-ep="${esc(ep.id)}">保存修改</button>
+                        </div>
+                      </div>
+                    ` : `
+                      <div class="ttm-tl-head">
+                        <h4 class="ttm-tl-title">${esc(ep.title)}</h4>
+                      </div>
+                      <p class="ttm-tl-summary">${esc(ep.summary)}</p>
+                      ${(ep.quotes || []).length > 0 ? `<blockquote class="ttm-tl-quotes">${ep.quotes.map((qt) => `「${esc(qt)}」`).join(' · ')}</blockquote>` : ''}
+                      <div class="ttm-tl-foot">
+                        <div class="ttm-tl-tags">
+                          ${(ep.entities || []).map((e) => `<span class="ttm-tl-entity">${esc(e)}</span>`).join('')}
+                          ${ep.hook ? `<button type="button" class="ttm-tag ${ep.hookResolved ? 'ttm-tag-muted' : 'ttm-tag-warn'}" data-toggle-hook="${esc(ep.id)}" title="点击切换伏笔回收状态">${ep.hookResolved ? '已回收 · ' : '伏笔 · '}${esc(ep.hook)}</button>` : ''}
+                        </div>
+                        <div class="ttm-tl-actions">
+                          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ${ep.pinned ? 'ttm-btn-primary' : ''}" data-pin-ep="${esc(ep.id)}" title="钉住后每轮常驻注入">${ep.pinned ? '取消钉住' : '钉住'}</button>
+                          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost" data-edit-ep="${esc(ep.id)}">编辑</button>
+                          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ttm-btn-danger" data-del-ep="${esc(ep.id)}">删除</button>
+                        </div>
+                      </div>
+                    `}
+                  </div>
+                </li>
+              `;
+            }).join('')}
+          </ol>
+        `;
+
+      listWrap.querySelectorAll?.('[data-pin-ep]')?.forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          const ep = ledger.episodes.find((x) => x.id === btn.dataset.pinEp);
+          if (!ep) return;
+          try {
+            ep.pinned = !ep.pinned;
+            await this.ctrl.persistAndSyncGraph();
+            renderList();
+          } catch (err) {
+            this.setStatus(`更新钉住状态失败：${err.message}`);
+          }
+        });
+      });
+
+      listWrap.querySelectorAll?.('[data-toggle-hook]')?.forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          const ep = ledger.episodes.find((x) => x.id === btn.dataset.toggleHook);
+          if (!ep) return;
+          try {
+            ep.hookResolved = !ep.hookResolved;
+            ep.hookResolvedAtTurn = ep.hookResolved ? Math.max(0, this.ctrl.getCurrentTurnIndex()) : null;
+            await this.ctrl.persistAndSyncGraph();
+            renderList();
+          } catch (err) {
+            this.setStatus(`更新伏笔状态失败：${err.message}`);
+          }
+        });
+      });
+
+      listWrap.querySelectorAll?.('[data-edit-ep]')?.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.newEpisodeDraft = null;
+          this.editingEpisodeId = btn.dataset.editEp;
+          renderList();
+        });
+      });
+
+      listWrap.querySelector('#ttm-ed-cancel')?.addEventListener('click', () => {
+        this.editingEpisodeId = null;
+        this.newEpisodeDraft = null;
+        renderList();
+      });
+
+      listWrap.querySelectorAll?.('[data-save-ep]')?.forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          const isDraft = btn.dataset.saveEp === '__draft__';
+          const title = listWrap.querySelector('#ttm-ed-title').value.trim() || '未命名事件';
+          const summary = listWrap.querySelector('#ttm-ed-sum').value.trim();
+          const entities = listWrap.querySelector('#ttm-ed-ent').value
+            .split(/[,，]/)
+            .map((s) => resolveCanonicalName(ledger.aliases, s))
+            .filter(Boolean);
+          const quotes = listWrap.querySelector('#ttm-ed-quotes').value
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          const hook = listWrap.querySelector('#ttm-ed-hook').value.trim();
+          if (!summary) {
+            this.setStatus('请填写事件「具体经过」后再保存');
+            return;
+          }
+
+          try {
+            if (isDraft && this.newEpisodeDraft) {
+              const id = `ep-${ledger.nextSeq++}`;
+              ledger.episodes.push({
+                ...this.newEpisodeDraft,
+                id,
+                title,
+                summary,
+                entities,
+                quotes,
+                hook,
+              });
+              this.newEpisodeDraft = null;
+            } else {
+              const ep = ledger.episodes.find((x) => x.id === btn.dataset.saveEp);
+              if (!ep) return;
+              ep.title = title;
+              ep.summary = summary;
+              ep.entities = entities;
+              ep.quotes = quotes;
+              ep.hook = hook;
+            }
+            ledger.indexMeta.dirty = true;
+            this.editingEpisodeId = null;
+            const syncRes = await this.ctrl.persistAndSyncGraph();
+            this.setStatus(syncRes?.synced === false
+              ? '纪事已保存到本地，但检索库同步未完成（可稍后重试）'
+              : '纪事已更新并同步至检索库');
+            this.syncHeaderCounts();
+            renderList();
+          } catch (err) {
+            this.setStatus(`保存纪事失败：${err.message}`);
+          }
+        });
+      });
+
+      listWrap.querySelectorAll?.('[data-del-ep]')?.forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          try {
+            ledger.episodes = ledger.episodes.filter((x) => x.id !== btn.dataset.delEp);
+            ledger.indexMeta.dirty = true;
+            await this.ctrl.persistAndSyncGraph();
+            this.syncHeaderCounts();
+            renderList();
+          } catch (err) {
+            this.setStatus(`删除纪事失败：${err.message}`);
+          }
+        });
+      });
+    };
+
     const searchInput = container.querySelector('#ttm-ep-search');
-    searchInput?.addEventListener('input', () => {
+    let imeComposing = false;
+    searchInput?.addEventListener('compositionstart', () => { imeComposing = true; });
+    searchInput?.addEventListener('compositionend', () => {
+      imeComposing = false;
       this.episodeQuery = searchInput.value;
-      this.renderEpisodesTab(container);
-      const nextInput = container.querySelector('#ttm-ep-search');
-      if (nextInput) {
-        nextInput.focus();
-        nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
-      }
+      renderList();
+    });
+    searchInput?.addEventListener('input', () => {
+      if (imeComposing) return;
+      this.episodeQuery = searchInput.value;
+      renderList();
     });
 
     container.querySelectorAll?.('[data-epf]')?.forEach((btn) => {
       btn.addEventListener('click', () => {
         this.episodeFilter = btn.dataset.epf;
-        this.renderEpisodesTab(container);
+        container.querySelectorAll?.('[data-epf]')?.forEach((p) => p.classList?.toggle?.('active', p.dataset.epf === this.episodeFilter));
+        renderList();
       });
     });
 
-    container.querySelector('#ttm-ep-new')?.addEventListener('click', async () => {
+    container.querySelector('#ttm-ep-new')?.addEventListener('click', () => {
       const turn = Math.max(0, this.ctrl.getCurrentTurnIndex());
-      const id = `ep-${ledger.nextSeq++}`;
-      ledger.episodes.push({
-        id,
+      this.newEpisodeDraft = {
+        id: '__draft__',
         title: '手动补充纪事',
-        summary: '在此填写需要保留的事件细节...',
+        summary: '',
         quotes: [],
         startTurn: turn,
         endTurn: turn,
@@ -893,81 +1122,20 @@ export class MemoryWorkbenchUI {
         concepts: [],
         hook: '',
         hookResolved: false,
+        hookResolvedAtTurn: null,
         importance: 'high',
         pinned: true,
         causedBy: [],
-      });
-      this.editingEpisodeId = id;
+      };
+      this.editingEpisodeId = '__draft__';
+      this.episodeQuery = '';
+      if (searchInput) searchInput.value = '';
       this.episodeFilter = 'all';
-      await this.ctrl.persistAndSyncGraph();
-      this.renderEpisodesTab(container);
+      container.querySelectorAll?.('[data-epf]')?.forEach((p) => p.classList?.toggle?.('active', p.dataset.epf === 'all'));
+      renderList();
     });
 
-    container.querySelectorAll?.('[data-pin-ep]')?.forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const ep = ledger.episodes.find((x) => x.id === btn.dataset.pinEp);
-        if (ep) {
-          ep.pinned = !ep.pinned;
-          await this.ctrl.persistAndSyncGraph();
-          this.renderEpisodesTab(container);
-        }
-      });
-    });
-
-    container.querySelectorAll?.('[data-toggle-hook]')?.forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const ep = ledger.episodes.find((x) => x.id === btn.dataset.toggleHook);
-        if (ep) {
-          ep.hookResolved = !ep.hookResolved;
-          await this.ctrl.persistAndSyncGraph();
-          this.renderEpisodesTab(container);
-        }
-      });
-    });
-
-    container.querySelectorAll?.('[data-edit-ep]')?.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.editingEpisodeId = btn.dataset.editEp;
-        this.renderEpisodesTab(container);
-      });
-    });
-
-    container.querySelector('#ttm-ed-cancel')?.addEventListener('click', () => {
-      this.editingEpisodeId = null;
-      this.renderEpisodesTab(container);
-    });
-
-    container.querySelectorAll?.('[data-save-ep]')?.forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const ep = ledger.episodes.find((x) => x.id === btn.dataset.saveEp);
-        if (!ep) return;
-        ep.title = container.querySelector('#ttm-ed-title').value.trim() || '未命名事件';
-        ep.summary = container.querySelector('#ttm-ed-sum').value.trim();
-        ep.entities = container.querySelector('#ttm-ed-ent').value
-          .split(/[,，]/)
-          .map((s) => resolveCanonicalName(ledger.aliases, s))
-          .filter(Boolean);
-        ep.quotes = container.querySelector('#ttm-ed-quotes').value
-          .split('\n')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        ep.hook = container.querySelector('#ttm-ed-hook').value.trim();
-        ledger.indexMeta.dirty = true;
-        this.editingEpisodeId = null;
-        await this.ctrl.persistAndSyncGraph();
-        this.setStatus('纪事已更新并同步至检索库');
-        this.renderEpisodesTab(container);
-      });
-    });
-
-    container.querySelectorAll?.('[data-del-ep]')?.forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        ledger.episodes = ledger.episodes.filter((x) => x.id !== btn.dataset.delEp);
-        ledger.indexMeta.dirty = true;
-        await this.ctrl.persistAndSyncGraph();
-        this.renderEpisodesTab(container);
-      });
-    });
+    renderList();
   }
 
   renderModelSelectHtml(selectId, list, currentModel) {
@@ -985,7 +1153,7 @@ export class MemoryWorkbenchUI {
     const logi = settings.logisticsApi;
     const emb = settings.embeddingApi;
     const rerank = settings.rerankApi || {};
-    const lastPreview = this.ctrl.recallCoordinator?.lastCommit;
+    const lastPreview = this.ctrl.recallCoordinator?.lastPreview || this.ctrl.recallCoordinator?.lastCommit;
 
     const savedEmb = this.ctrl.settings?.embeddingApi || emb;
     const embDraftDirty = Boolean(
@@ -998,18 +1166,26 @@ export class MemoryWorkbenchUI {
       ? this.ctrl.syncHealth.message
       : '';
 
-    const embOpen = Boolean(
-      this.openDisclosures.emb
-      || emb.enabled
-      || savedEmb.enabled
-      || vecSync.running
-      || embError
-      || (integrity && savedEmb.enabled && integrity.missingTotal > 0)
-      || this.fetchedModels.embedding.length,
+    const resolveDisclosure = (key, autoOpen) => (
+      this.openDisclosures[key] === null ? Boolean(autoOpen) : Boolean(this.openDisclosures[key])
     );
-    const rerankOpen = Boolean(this.openDisclosures.rerank || rerank.enabled || this.fetchedModels.rerank.length);
-    const previewOpen = Boolean(this.openDisclosures.preview || lastPreview);
-    const dbOpen = Boolean(this.openDisclosures.db || this.dbInspection);
+    const embOpen = resolveDisclosure(
+      'emb',
+      emb.enabled
+        || savedEmb.enabled
+        || vecSync.running
+        || embError
+        || (integrity && savedEmb.enabled && integrity.missingTotal > 0)
+        || this.fetchedModels.embedding.length,
+    );
+    const rerankOpen = resolveDisclosure('rerank', rerank.enabled || this.fetchedModels.rerank.length);
+    const previewOpen = resolveDisclosure('preview', Boolean(lastPreview));
+    const dbOpen = resolveDisclosure('db', Boolean(this.dbInspection));
+    const isResetArmed = Boolean(
+      this.confirmResetTarget
+      && this.confirmResetTarget.epoch === this.ctrl.chatEpoch
+      && this.confirmResetTarget.stableId === this.ctrl.stableId,
+    );
 
     const embSummaryMeta = vecSync.running
       ? `正在同步 ${vecSync.done}/${vecSync.total} (${vecSync.pct || 0}%)`
@@ -1266,7 +1442,7 @@ export class MemoryWorkbenchUI {
             <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-bf-start" ${this.backfillState.running ? 'disabled' : ''}>继续补齐旧楼层</button>
             <button type="button" class="ttm-btn" id="ttm-bf-stop" ${!this.backfillState.running ? 'disabled' : ''}>停止扫描</button>
             <button type="button" class="ttm-btn ttm-btn-danger" id="ttm-reset-ledger" ${this.backfillState.running ? 'disabled' : ''} style="margin-left:auto;">
-              ${this.confirmResetArmed ? '再次点击确认清空全部记忆' : '清空当前存档全部记忆'}
+              ${isResetArmed ? '再次点击确认清空全部记忆' : '清空当前存档全部记忆'}
             </button>
           </div>
 
@@ -1375,10 +1551,11 @@ export class MemoryWorkbenchUI {
       const useProxy = container.querySelector('#ttm-logi-proxy').checked;
       const logiUrl = container.querySelector('#ttm-logi-url').value.trim();
       const logiKey = container.querySelector('#ttm-logi-key').value.trim();
-      const embUrl = container.querySelector('#ttm-emb-url').value.trim() || logiUrl;
-      const embKey = container.querySelector('#ttm-emb-key').value.trim() || logiKey;
-      const rerankUrl = container.querySelector('#ttm-rerank-url').value.trim() || embUrl || logiUrl;
-      const rerankKey = container.querySelector('#ttm-rerank-key').value.trim() || embKey || logiKey;
+      // Keep blank sub-API URL/key empty in stored config so inheritance stays live at runtime
+      const embUrl = container.querySelector('#ttm-emb-url').value.trim();
+      const embKey = container.querySelector('#ttm-emb-key').value.trim();
+      const rerankUrl = container.querySelector('#ttm-rerank-url').value.trim();
+      const rerankKey = container.querySelector('#ttm-rerank-key').value.trim();
 
       return {
         ...settings,
@@ -1415,6 +1592,13 @@ export class MemoryWorkbenchUI {
         },
       };
     };
+
+    const resolveDraftEmb = (draft) => resolveEffectiveSubApi(draft.embeddingApi, draft.logisticsApi);
+    const resolveDraftRerank = (draft) => resolveEffectiveSubApi(
+      draft.rerankApi,
+      resolveDraftEmb(draft),
+      draft.logisticsApi,
+    );
 
     // Drafts must never mutate live generation settings before explicit Save succeeds.
     const applyDraftBackToSettingsMemory = (draft) => {
@@ -1457,7 +1641,7 @@ export class MemoryWorkbenchUI {
       this.openDisclosures.emb = true;
       this.setStatus('正在拉取向量 Embedding 模型列表...');
       try {
-        const models = await this.ctrl.fetchModelsForDraft(draft.embeddingApi, 'embedding');
+        const models = await this.ctrl.fetchModelsForDraft(resolveDraftEmb(draft), 'embedding');
         this.fetchedModels.embedding = models;
         if (models[0] && !draft.embeddingApi.model) {
           draft.embeddingApi.model = models[0];
@@ -1475,7 +1659,7 @@ export class MemoryWorkbenchUI {
       this.openDisclosures.rerank = true;
       this.setStatus('正在拉取重排 Reranker 模型列表...');
       try {
-        const models = await this.ctrl.fetchModelsForDraft(draft.rerankApi, 'rerank');
+        const models = await this.ctrl.fetchModelsForDraft(resolveDraftRerank(draft), 'rerank');
         this.fetchedModels.rerank = models;
         if (models[0] && !draft.rerankApi.model) {
           draft.rerankApi.model = models[0];
@@ -1527,12 +1711,25 @@ export class MemoryWorkbenchUI {
       this.openDisclosures.emb = true;
       this.setStatus('正在测试向量接口并探测维度（最长等待 15 秒）...');
       try {
-        const res = await this.ctrl.testEmbeddingDraft(draft.embeddingApi);
-        draft.embeddingApi.dims = res.dims;
-        draft.embeddingApi.enabled = true;
-        await this.ctrl.updateSettings(draft);
-        this.settingsDraft = null;
-        this.setStatus(`向量接口连接成功（维度 ${res.dims}），已保存并在后台静默建立当前存档索引`);
+        const testedEmb = resolveDraftEmb(draft);
+        const res = await this.ctrl.testEmbeddingDraft(testedEmb);
+        const nextEmb = { ...draft.embeddingApi, dims: res.dims, enabled: true };
+        const persistedEffective = resolveEffectiveSubApi(nextEmb, this.ctrl.settings.logisticsApi);
+        const matchesPersisted = persistedEffective.baseUrl === testedEmb.baseUrl
+          && persistedEffective.apiKey === testedEmb.apiKey;
+        if (matchesPersisted) {
+          await this.ctrl.updateSettings({
+            ...this.ctrl.settings,
+            embeddingApi: nextEmb,
+          });
+          if (this.settingsDraft) {
+            this.settingsDraft = { ...draft, embeddingApi: nextEmb };
+          }
+          this.setStatus(`向量接口连接成功（维度 ${res.dims}），已保存并在后台静默建立当前存档索引`);
+        } else {
+          this.settingsDraft = { ...draft, embeddingApi: nextEmb };
+          this.setStatus(`向量接口连接成功（维度 ${res.dims}），因复用了未保存的后勤地址/密钥，请点击「保存全部接口设置」一并生效`);
+        }
         this.render();
       } catch (err) {
         this.setStatus(`向量连接失败：${err.message}`);
@@ -1545,11 +1742,26 @@ export class MemoryWorkbenchUI {
       this.openDisclosures.rerank = true;
       this.setStatus('正在测试重排 Reranker 接口（最长等待 15 秒）...');
       try {
-        const res = await this.ctrl.testRerankDraft(draft.rerankApi);
-        draft.rerankApi.enabled = true;
-        await this.ctrl.updateSettings(draft);
-        this.settingsDraft = null;
-        this.setStatus(`重排接口连接成功（相关性得分 ${res.topScore}，已自动开启并保存）`);
+        const testedRerank = resolveDraftRerank(draft);
+        const res = await this.ctrl.testRerankDraft(testedRerank);
+        const nextRerank = { ...draft.rerankApi, enabled: true };
+        const savedEmbEff = resolveEffectiveSubApi(this.ctrl.settings.embeddingApi, this.ctrl.settings.logisticsApi);
+        const persistedEffective = resolveEffectiveSubApi(nextRerank, savedEmbEff, this.ctrl.settings.logisticsApi);
+        const matchesPersisted = persistedEffective.baseUrl === testedRerank.baseUrl
+          && persistedEffective.apiKey === testedRerank.apiKey;
+        if (matchesPersisted) {
+          await this.ctrl.updateSettings({
+            ...this.ctrl.settings,
+            rerankApi: nextRerank,
+          });
+          if (this.settingsDraft) {
+            this.settingsDraft = { ...draft, rerankApi: nextRerank };
+          }
+          this.setStatus(`重排接口连接成功（相关性得分 ${res.topScore}，已自动开启并保存）`);
+        } else {
+          this.settingsDraft = { ...draft, rerankApi: nextRerank };
+          this.setStatus(`重排接口连接成功（相关性得分 ${res.topScore}），因复用了未保存的上方地址/密钥，请点击「保存全部接口设置」一并生效`);
+        }
         this.render();
       } catch (err) {
         this.setStatus(`重排连接失败：${err.message}`);
@@ -1560,11 +1772,12 @@ export class MemoryWorkbenchUI {
     saveApiBtn?.addEventListener('click', () => withBusyButton(saveApiBtn, '保存中...', async () => {
       const draft = collectDraftSettings();
       try {
-        const previous = this.ctrl.settings.embeddingApi;
-        const profileChanged = ['baseUrl', 'model', 'format'].some((key) => previous[key] !== draft.embeddingApi[key]);
+        const prevEffective = resolveEffectiveSubApi(this.ctrl.settings.embeddingApi, this.ctrl.settings.logisticsApi);
+        const nextEffective = resolveDraftEmb(draft);
+        const profileChanged = ['baseUrl', 'model', 'format'].some((key) => prevEffective[key] !== nextEffective[key]);
         if (draft.embeddingApi.enabled && (!draft.embeddingApi.dims || profileChanged)) {
           this.setStatus('正在校验向量维度...');
-          const res = await this.ctrl.testEmbeddingDraft(draft.embeddingApi);
+          const res = await this.ctrl.testEmbeddingDraft(nextEffective);
           draft.embeddingApi.dims = res.dims;
         }
         await this.ctrl.updateSettings(draft);
@@ -1733,19 +1946,25 @@ export class MemoryWorkbenchUI {
     });
 
     container.querySelector('#ttm-reset-ledger')?.addEventListener('click', async () => {
-      if (!this.confirmResetArmed) {
-        this.confirmResetArmed = true;
-        clearTimeout(this.confirmResetTimer);
+      const curEpoch = this.ctrl.chatEpoch;
+      const curSid = this.ctrl.stableId;
+      const armedForThisChat = Boolean(
+        this.confirmResetTarget
+        && this.confirmResetTarget.epoch === curEpoch
+        && this.confirmResetTarget.stableId === curSid,
+      );
+      if (!armedForThisChat) {
+        this.clearResetConfirm();
+        this.confirmResetTarget = { epoch: curEpoch, stableId: curSid };
         this.confirmResetTimer = setTimeout(() => {
-          this.confirmResetArmed = false;
+          this.clearResetConfirm();
           this.refreshIfOpen();
         }, 4500);
         this.setStatus('请在 4 秒内再次点击确认按钮，以清空当前存档的全部记忆与索引');
         this.render();
         return;
       }
-      clearTimeout(this.confirmResetTimer);
-      this.confirmResetArmed = false;
+      this.clearResetConfirm();
       this.setStatus('正在清空当前存档记忆并恢复隐藏楼层...');
       try {
         const res = await this.ctrl.resetCurrentChatMemory();

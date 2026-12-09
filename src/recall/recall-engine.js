@@ -1,9 +1,9 @@
 // Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
-import { embedTexts, rerankDocuments } from '../ai/llm-client.js';
+import { embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
+import { isEligibleForMemory, isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection } from '../core/prompt-assembler.js';
 import {
   getEffectiveKeepVisible,
@@ -43,7 +43,7 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   const hi = Math.min((chat?.length ?? 0) - 1, currentTurn);
   for (let i = hi; i >= 0 && recentMessages.length < 3; i--) {
     const msg = chat[i];
-    if (!msg || isUserManuallyHidden(msg) || !String(msg.mes || '').trim()) continue;
+    if (!msg || !isEligibleForMemory(msg, { includeHidden: false })) continue;
     recentMessages.unshift({ turn: i, text: String(msg.mes).trim(), isUser: Boolean(msg.is_user) });
   }
 
@@ -221,24 +221,27 @@ export function scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, { topK 
   for (const chunk of eligibleChunks) {
     const cTokens = tokenizeForRecall(chunk.text);
     if (cTokens.length === 0) continue;
-    let rawHits = 0;
-    let specificHits = 0;
-    let novelHits = 0;
+    const matchedRaw = new Set();
+    const matchedSpecific = new Set();
+    const novelSpecific = new Set();
     let hasLongTokenHit = false;
     const coveredEpToks = episodeTokensByTurn.get(chunk.turn);
 
     for (const tok of cTokens) {
       if (rawTokens.has(tok)) {
-        rawHits++;
+        matchedRaw.add(tok);
         if (specificQueryTokens.has(tok)) {
-          specificHits++;
+          matchedSpecific.add(tok);
           if (tok.length >= 3) hasLongTokenHit = true;
-          if (!coveredEpToks || !coveredEpToks.has(tok)) novelHits++;
+          if (!coveredEpToks || !coveredEpToks.has(tok)) novelSpecific.add(tok);
         }
       }
     }
 
-    if (specificHits < 2 && !hasLongTokenHit && rawHits < 3) continue;
+    const rawHits = matchedRaw.size;
+    const specificHits = matchedSpecific.size;
+    const novelHits = novelSpecific.size;
+    if (specificHits < 2 && !hasLongTokenHit) continue;
     const score = ((rawHits + specificHits * 0.6) / Math.sqrt(cTokens.length + 8)) * 4.0
       + (novelHits > 0 ? 0.45 : 0);
     if (score >= 0.85) {
@@ -288,7 +291,10 @@ export async function recallRelevantEpisodes({
   const visibleStartTurn = Math.max(0, currentTurn - immediateTailWindow + 1);
   const fullVisibleStartTurn = Math.max(0, currentTurn - keepVisible + 1);
 
-  const rerankEnabled = Boolean(settings.rerankApi?.enabled && settings.rerankApi?.model);
+  const effectiveEmbApi = resolveEffectiveSubApi(settings.embeddingApi, settings.logisticsApi);
+  const effectiveRerankApi = resolveEffectiveSubApi(settings.rerankApi, effectiveEmbApi, settings.logisticsApi);
+
+  const rerankEnabled = Boolean(effectiveRerankApi?.enabled && effectiveRerankApi?.model);
   const candidateLimit = rerankEnabled
     ? Math.max(18, topK * 3)
     : Math.max(topK * 2, 10);
@@ -317,9 +323,9 @@ export async function recallRelevantEpisodes({
   if (db && ((ledger.episodes?.length || 0) > 0 || eligibleChunks.length > 0)) {
     try {
       let queryVec = null;
-      if (settings.embeddingApi?.enabled && settings.embeddingApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
+      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
         try {
-          const vecs = await embedTexts([queryInfo.augmentedQueryText], settings.embeddingApi);
+          const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi);
           if (vecs[0]?.length === db.dim) queryVec = vecs[0];
         } catch (err) {
           console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
@@ -426,22 +432,29 @@ export async function recallRelevantEpisodes({
     })),
   ];
 
-  if (rerankEnabled && combined.length >= 1 && typeof rerankFn === 'function') {
+  const liveCombined = combined.filter((entry) => (
+    entry.type === 'episode'
+      ? canRecallEpisode(entry.item, currentTurn, visibleStartTurn, chat)
+      : canRecallRawChunk(entry.item, currentTurn, fullVisibleStartTurn, chat)
+  ));
+
+  if (rerankEnabled && liveCombined.length >= 1 && typeof rerankFn === 'function') {
     try {
       const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
-      const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(settings.rerankApi.topN)) || topK));
-      const requestTopN = rrfChunkCandidates.length > 0
-        ? combined.length
-        : Math.min(combined.length, desiredTop);
+      const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
+      const hasLiveChunks = liveCombined.some((x) => x.type === 'chunk');
+      const requestTopN = hasLiveChunks
+        ? liveCombined.length
+        : Math.min(liveCombined.length, desiredTop);
 
-      const ranked = await rerankFn(rerankQuery, combined.map((x) => x.doc), {
-        ...settings.rerankApi,
+      const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
+        ...effectiveRerankApi,
         topN: requestTopN,
       });
 
       const seen = new Set();
       const valid = ranked
-        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < combined.length && Number.isFinite(r.score))
+        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < liveCombined.length && Number.isFinite(r.score))
         .sort((a, b) => b.score - a.score)
         .filter((r) => {
           if (seen.has(r.index)) return false;
@@ -451,14 +464,14 @@ export async function recallRelevantEpisodes({
       if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
 
       finalEpisodes = valid
-        .filter((r) => combined[r.index].type === 'episode' && r.score >= minScore)
+        .filter((r) => liveCombined[r.index].type === 'episode' && r.score >= minScore)
         .slice(0, desiredTop)
-        .map((r) => combined[r.index].item);
+        .map((r) => liveCombined[r.index].item);
 
       rankedChunkPool = valid
-        .filter((r) => combined[r.index].type === 'chunk' && r.score >= minScore)
+        .filter((r) => liveCombined[r.index].type === 'chunk' && r.score >= minScore)
         .slice(0, maxRawChunks + 3)
-        .map((r) => combined[r.index].item);
+        .map((r) => liveCombined[r.index].item);
 
       rerankReport.status = 'applied';
       rerankReport.topScore = Number(valid[0].score.toFixed(4));
@@ -527,6 +540,7 @@ export class RecallCoordinator {
   constructor() {
     this.inflightPrefetch = null;
     this.lastCommit = null; // { signature, text, tokens, depth, episodes, focusEntities, timestamp }
+    this.lastPreview = null;
     this.revision = 0;
     this.requestId = 0;
   }
@@ -545,6 +559,7 @@ export class RecallCoordinator {
     this.requestId++;
     this.inflightPrefetch = null;
     this.lastCommit = null;
+    this.lastPreview = null;
   }
 
   startPrefetch(params) {
@@ -569,9 +584,11 @@ export class RecallCoordinator {
     chat,
     currentTurn,
     settings,
+    isPreview = false,
   }) {
     const revision = this.revision;
-    const requestId = ++this.requestId;
+    const requestId = isPreview ? this.requestId : ++this.requestId;
+    const startSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat);
 
     const recalled = await recallRelevantEpisodes({
       db,
@@ -592,10 +609,9 @@ export class RecallCoordinator {
     });
 
     const emittedRawChunks = assembled.emittedRawChunks || [];
-    const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat);
     const depth = computeInjectionDepth(chat, ledger, settings);
     const result = {
-      signature: finalSig,
+      signature: startSig,
       text: assembled.text,
       tokens: assembled.tokens,
       sections: assembled.sections,
@@ -608,7 +624,12 @@ export class RecallCoordinator {
       focusEntities: recalled.focusEntities,
       timestamp: Date.now(),
     };
-    if (this.revision === revision && this.requestId === requestId) this.lastCommit = result;
+    if (!isPreview && this.revision === revision && this.requestId === requestId) {
+      this.lastCommit = result;
+      this.lastPreview = result;
+    } else if (isPreview && this.revision === revision) {
+      this.lastPreview = result;
+    }
     return result;
   }
 
@@ -640,7 +661,6 @@ export class RecallCoordinator {
       if (this.revision !== revision) return null;
     }
     if (result && result !== this.lastCommit) {
-      setPromptFn?.('');
       return null;
     }
     if (!result) {

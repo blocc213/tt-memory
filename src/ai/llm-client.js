@@ -28,6 +28,48 @@ export function normalizeBaseUrl(rawUrl, format = 'openai') {
   return url;
 }
 
+function getUrlOriginKey(rawUrl, format = 'openai') {
+  const norm = normalizeBaseUrl(rawUrl, format);
+  try {
+    return new URL(norm).origin.toLowerCase();
+  } catch {
+    return norm.toLowerCase();
+  }
+}
+
+export function resolveEffectiveSubApi(subCfg, ...fallbacks) {
+  const cfg = { ...(subCfg || {}) };
+  const explicitUrl = String(cfg.baseUrl ?? '').trim();
+  const explicitKey = String(cfg.apiKey ?? '').trim();
+  let baseUrl = explicitUrl;
+  let apiKey = explicitKey;
+  const subFormat = cfg.format || 'openai';
+
+  for (const fb of fallbacks) {
+    if (!fb || typeof fb !== 'object' || fb.source === 'st_current') continue;
+    const fbUrl = String(fb.baseUrl ?? '').trim();
+    const fbKey = String(fb.apiKey ?? '').trim();
+    const fbFormat = fb.format || 'openai';
+
+    if (!baseUrl && fbUrl) {
+      baseUrl = fbUrl;
+      if (!apiKey && fbKey) apiKey = fbKey;
+      continue;
+    }
+    // Only inherit credentials when no custom URL was specified or origins match identically
+    if (!apiKey && fbKey) {
+      if (!explicitUrl && !baseUrl) {
+        apiKey = fbKey;
+      } else if (baseUrl && fbUrl && getUrlOriginKey(baseUrl, subFormat) === getUrlOriginKey(fbUrl, fbFormat)) {
+        apiKey = fbKey;
+      }
+    }
+  }
+  cfg.baseUrl = baseUrl;
+  cfg.apiKey = apiKey;
+  return cfg;
+}
+
 function buildTransportUrl(targetUrl, useTtProxy = true) {
   if (!useTtProxy) return targetUrl;
   return `/proxy/${encodeURIComponent(targetUrl)}`;
@@ -100,7 +142,10 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
     return data;
   } catch (err) {
     const reason = controller.signal.aborted ? controller.signal.reason : err;
-    const wrapped = new Error(redactSecrets(reason?.message || String(reason), apiKey), { cause: reason });
+    const wrapped = new Error(
+      redactSecrets(reason?.message || String(reason), apiKey),
+      apiKey ? undefined : { cause: reason },
+    );
     if (Number.isInteger(err?.httpStatus)) wrapped.httpStatus = err.httpStatus;
     if (signal?.aborted) wrapped.isUserAbort = true;
     throw wrapped;
@@ -167,7 +212,9 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
     : 2800;
 
   if (format === 'gemini') {
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
     const sysText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
     const contents = messages
       .filter((m) => m.role !== 'system')
@@ -186,7 +233,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
     };
     const data = await fetchJsonWithTimeout(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(body),
     }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
@@ -276,22 +323,35 @@ export async function fetchModelList(apiConfig, { preferKind = 'chat' } = {}) {
   const apiKey = String(cfg.apiKey ?? '').trim();
 
   if (format === 'gemini') {
-    const endpoint = `${baseUrl}/models?key=${encodeURIComponent(apiKey)}`;
-    const data = await fetchJsonWithTimeout(endpoint, { method: 'GET' }, {
-      useTtProxy: cfg.useTtProxy !== false,
-      apiKey,
-      timeoutMs: 25000,
-    });
-    const raw = (Array.isArray(data?.models) ? data.models : [])
-      .map((m) => String(m?.name || m?.id || '').replace(/^models\//, ''))
-      .filter(Boolean);
+    const headers = {};
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
+    const raw = [];
+    const seenTokens = new Set();
+    let pageToken = '';
+    for (let page = 0; page < 5; page++) {
+      const endpoint = pageToken
+        ? `${baseUrl}/models?pageToken=${encodeURIComponent(pageToken)}`
+        : `${baseUrl}/models`;
+      const data = await fetchJsonWithTimeout(endpoint, { method: 'GET', headers }, {
+        useTtProxy: cfg.useTtProxy !== false,
+        apiKey,
+        timeoutMs: 25000,
+      });
+      const chunk = (Array.isArray(data?.models) ? data.models : [])
+        .map((m) => String(m?.name || m?.id || '').replace(/^models\//, ''))
+        .filter(Boolean);
+      raw.push(...chunk);
+      const nextToken = typeof data?.nextPageToken === 'string' ? data.nextPageToken : '';
+      if (!nextToken || seenTokens.has(nextToken)) break;
+      seenTokens.add(nextToken);
+      pageToken = nextToken;
+    }
     const models = sortModelsByKind(raw, preferKind);
     if (!models.length) throw new Error('模型列表为空');
     return models;
   }
 
   // SiliconFlow supports ?sub_type=embedding / rerank / chat, while standard OpenAI ignores unknown query or returns all
-  const endpoint = `${baseUrl}/models`;
   const headers = {};
   if (apiKey) {
     if (format === 'claude') {
@@ -301,18 +361,33 @@ export async function fetchModelList(apiConfig, { preferKind = 'chat' } = {}) {
       headers.Authorization = `Bearer ${apiKey}`;
     }
   }
-  const data = await fetchJsonWithTimeout(endpoint, { method: 'GET', headers }, {
-    useTtProxy: cfg.useTtProxy !== false,
-    apiKey,
-    timeoutMs: 25000,
-  });
+  const raw = [];
+  const seenAfter = new Set();
+  let afterId = '';
+  const maxPages = format === 'claude' ? 5 : 1;
+  for (let page = 0; page < maxPages; page++) {
+    const endpoint = afterId
+      ? `${baseUrl}/models?after_id=${encodeURIComponent(afterId)}`
+      : `${baseUrl}/models`;
+    const data = await fetchJsonWithTimeout(endpoint, { method: 'GET', headers }, {
+      useTtProxy: cfg.useTtProxy !== false,
+      apiKey,
+      timeoutMs: 25000,
+    });
 
-  const list = Array.isArray(data?.data)
-    ? data.data
-    : (Array.isArray(data?.models) ? data.models : (Array.isArray(data) ? data : []));
-  const raw = list
-    .map((m) => (typeof m === 'string' ? m : (m?.id || m?.name || '')))
-    .filter(Boolean);
+    const list = Array.isArray(data?.data)
+      ? data.data
+      : (Array.isArray(data?.models) ? data.models : (Array.isArray(data) ? data : []));
+    raw.push(
+      ...list
+        .map((m) => (typeof m === 'string' ? m : (m?.id || m?.name || '')))
+        .filter(Boolean),
+    );
+    const nextAfter = format === 'claude' && data?.has_more && typeof data?.last_id === 'string' ? data.last_id : '';
+    if (!nextAfter || seenAfter.has(nextAfter)) break;
+    seenAfter.add(nextAfter);
+    afterId = nextAfter;
+  }
   const models = sortModelsByKind(raw, preferKind);
   if (!models.length) throw new Error('模型列表为空');
   return models;
@@ -357,14 +432,16 @@ async function embedSingleBatch(texts, embeddingConfig, { signal, timeoutMs = 60
   if (!model) throw new Error('未填写向量 Embedding 模型名称');
 
   if (format === 'gemini') {
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:batchEmbedContents?key=${encodeURIComponent(apiKey)}`;
+    const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:batchEmbedContents`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers['x-goog-api-key'] = apiKey;
     const requests = texts.map((t) => ({
       model: model.startsWith('models/') ? model : `models/${model}`,
       content: { parts: [{ text: String(t || ' ') }] },
     }));
     const data = await fetchJsonWithTimeout(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ requests }),
     }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs, signal });
 

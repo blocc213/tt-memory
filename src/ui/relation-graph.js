@@ -56,7 +56,7 @@ export function buildGraphData(ledger, protagonistName = '', currentTurn = Infin
     srcNode.degree++;
     dstNode.degree++;
 
-    const pairKey = [srcNode.id, dstNode.id].sort().join('::');
+    const pairKey = JSON.stringify([srcNode.id, dstNode.id].sort());
     if (!pairMap.has(pairKey)) {
       pairMap.set(pairKey, {
         key: pairKey,
@@ -244,34 +244,69 @@ export function renderRelationGraphSvg(container, ledger, {
     badge.setAttribute('dy', '4');
     badge.textContent = node.label.slice(0, 2);
 
-    // Pointer drag + click distinction
-    let dragging = false;
+    // Pointer drag + click distinction using SVG coordinate transform
+    let activePointerId = null;
+    let downClientX = 0;
+    let downClientY = 0;
+    let grabOffsetX = 0;
+    let grabOffsetY = 0;
     let moved = false;
+
+    const toSvgPoint = (clientX, clientY) => {
+      const ctm = typeof svg.getScreenCTM === 'function' ? svg.getScreenCTM() : null;
+      if (ctm && typeof ctm.inverse === 'function') {
+        const inv = ctm.inverse();
+        return {
+          x: inv.a * clientX + inv.c * clientY + inv.e,
+          y: inv.b * clientX + inv.d * clientY + inv.f,
+        };
+      }
+      const rect = svg.getBoundingClientRect();
+      return {
+        x: ((clientX - rect.left) * width) / Math.max(1, rect.width),
+        y: ((clientY - rect.top) * height) / Math.max(1, rect.height),
+      };
+    };
+
+    const endDrag = (pointerId) => {
+      if (activePointerId !== pointerId) return;
+      activePointerId = null;
+      try {
+        if (g.hasPointerCapture?.(pointerId)) g.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore already-released capture
+      }
+    };
+
     g.addEventListener('pointerdown', (ev) => {
-      dragging = true;
+      if (activePointerId !== null) return;
+      activePointerId = ev.pointerId;
+      downClientX = ev.clientX;
+      downClientY = ev.clientY;
       moved = false;
-      g.setPointerCapture(ev.pointerId);
+      const pt = toSvgPoint(ev.clientX, ev.clientY);
+      grabOffsetX = node.x - pt.x;
+      grabOffsetY = node.y - pt.y;
+      try { g.setPointerCapture?.(ev.pointerId); } catch { /* ignore */ }
     });
     g.addEventListener('pointermove', (ev) => {
-      if (!dragging) return;
-      const rect = svg.getBoundingClientRect();
-      const scaleX = width / Math.max(1, rect.width);
-      const scaleY = height / Math.max(1, rect.height);
-      const nx = Math.max(36, Math.min(width - 36, (ev.clientX - rect.left) * scaleX));
-      const ny = Math.max(28, Math.min(height - 34, (ev.clientY - rect.top) * scaleY));
-      if (Math.hypot(nx - node.x, ny - node.y) > 3) moved = true;
-      node.x = nx;
-      node.y = ny;
+      if (activePointerId !== ev.pointerId) return;
+      if (Math.hypot(ev.clientX - downClientX, ev.clientY - downClientY) > 5) moved = true;
+      const pt = toSvgPoint(ev.clientX, ev.clientY);
+      node.x = Math.max(36, Math.min(width - 36, pt.x + grabOffsetX));
+      node.y = Math.max(28, Math.min(height - 34, pt.y + grabOffsetY));
       updatePositions();
     });
     g.addEventListener('pointerup', (ev) => {
-      if (!dragging) return;
-      dragging = false;
-      g.releasePointerCapture(ev.pointerId);
-      if (!moved) {
+      if (activePointerId !== ev.pointerId) return;
+      const wasClick = !moved;
+      endDrag(ev.pointerId);
+      if (wasClick) {
         onSelect({ type: 'node', key: `node:${node.id}`, name: node.id });
       }
     });
+    g.addEventListener('pointercancel', (ev) => endDrag(ev.pointerId));
+    g.addEventListener('lostpointercapture', (ev) => endDrag(ev.pointerId));
 
     g.append(circle, badge, text);
     nodeLayer.appendChild(g);

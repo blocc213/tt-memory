@@ -190,7 +190,7 @@ export class TriviumMemoryGraph {
       totalIndexed,
       totalExpected,
       missingTotal,
-      complete: (!useVec || validDims) && missingTotal === 0,
+      complete: profileMatches && (!useVec || validDims) && missingTotal === 0,
     };
   }
 
@@ -215,16 +215,26 @@ export class TriviumMemoryGraph {
       || ledger.indexMeta.dim !== dim
       || ledger.indexMeta.profileHash !== profileKey;
 
+    const ownerPrefix = `ttmem_${fnv1aHex(stableId || 'default-chat')}_`;
+    const knownNamespaces = Array.from(new Set([
+      ...(Array.isArray(ledger.indexMeta.knownNamespaces) ? ledger.indexMeta.knownNamespaces : []),
+      ledger.indexMeta.namespace,
+      namespace,
+    ].filter((ns) => typeof ns === 'string' && ns.startsWith(ownerPrefix))));
+
     if (profileChanged) {
       ledger.indexMeta = {
         namespace,
         dim,
         profileHash: profileKey,
+        knownNamespaces,
         dirty: true,
         rebuild: false,
         nodeMap: {},
         fingerprints: {},
       };
+    } else {
+      ledger.indexMeta.knownNamespaces = knownNamespaces;
     }
 
     return { db, namespace, dim, useVec, needsFullRebuild: profileChanged };
@@ -253,7 +263,7 @@ export class TriviumMemoryGraph {
     const existingId = ledger.indexMeta.nodeMap[key];
     if (Number.isInteger(existingId)) {
       const node = await db.get(existingId);
-      if (node) return existingId;
+      if (node && node.payload?.kind === 'entity' && node.payload?.name === name) return existingId;
     }
     const id = await db.insert(this.zeroOrUnitVector(dim), {
       kind: 'entity',
@@ -329,10 +339,12 @@ export class TriviumMemoryGraph {
       ledger.indexMeta.rebuild = true;
     }
     if (needsFullRebuild || ledger.indexMeta.rebuild) {
+      options.signal?.throwIfAborted();
       ledger.indexMeta.rebuild = true;
       const result = await db.query('MATCH (n) RETURN n');
       if (result.type !== 'query') throw new Error('Unexpected database rebuild response');
       for (const row of result.rows) {
+        options.signal?.throwIfAborted();
         for (const value of Object.values(row)) {
           if (value.type === 'node') await db.delete(value.value.id);
         }
@@ -387,7 +399,8 @@ export class TriviumMemoryGraph {
     for (const ep of ledger.episodes) {
       const key = `ep:${ep.id}`;
       const existingId = ledger.indexMeta.nodeMap[key];
-      const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+      const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+      const present = Boolean(node && node.payload?.kind === 'episode' && node.payload?.epId === ep.id);
       if (!present) missingEpisodes.push(ep);
     }
 
@@ -395,7 +408,8 @@ export class TriviumMemoryGraph {
     for (const f of ledger.facts) {
       const key = `fact:${f.id}`;
       const existingId = ledger.indexMeta.nodeMap[key];
-      const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+      const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+      const present = Boolean(node && node.payload?.kind === 'fact' && node.payload?.factId === f.id);
       if (!present) {
         missingFacts.push(f);
       }
@@ -405,7 +419,8 @@ export class TriviumMemoryGraph {
     if (rawChunks) {
       for (const c of rawChunks) {
         const existingId = ledger.indexMeta.nodeMap[c.key];
-        const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+        const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+        const present = Boolean(node && node.payload?.kind === 'raw_chunk' && node.payload?.chunkKey === c.key);
         if (!present) missingChunks.push(c);
       }
     }
@@ -495,6 +510,7 @@ export class TriviumMemoryGraph {
 
     try {
       for (let start = 0; start < missingEpisodes.length; start += batchSize) {
+        options.signal?.throwIfAborted();
         const slice = missingEpisodes.slice(start, start + batchSize);
         const epVectors = (useVec && embedTextsFn)
           ? await embedBatchChecked(slice.map((ep) => this.episodeIndexText(ep)))
@@ -547,6 +563,7 @@ export class TriviumMemoryGraph {
       }
 
       for (let start = 0; start < missingFacts.length; start += batchSize) {
+        options.signal?.throwIfAborted();
         const slice = missingFacts.slice(start, start + batchSize);
         const factVectors = (useVec && embedTextsFn)
           ? await embedBatchChecked(slice.map((f) => this.factIndexText(f)))
@@ -610,6 +627,7 @@ export class TriviumMemoryGraph {
       }
 
       for (let start = 0; start < missingChunks.length; start += batchSize) {
+        options.signal?.throwIfAborted();
         const slice = missingChunks.slice(start, start + batchSize);
         const chunkVectors = (useVec && embedTextsFn)
           ? await embedBatchChecked(slice.map((c) => `${c.speaker}: ${c.text}`))
@@ -681,12 +699,30 @@ export class TriviumMemoryGraph {
   }
 
   async inspectDatabase(stableId, ledger, embeddingConfig, { sampleLimit = 25 } = {}) {
-    const { db, namespace, dim } = await this.openForLedger(stableId, ledger, embeddingConfig);
+    const { useVec, validDims, dim, namespace } = this.resolveProfileInfo(stableId, embeddingConfig);
+    if (useVec && !validDims) {
+      throw new Error('请先测试向量接口并确认有效维度');
+    }
+    // Strictly read-only: open target namespace directly without mutating `ledger.indexMeta`
+    const db = await this.dbApi.open(namespace, {
+      dim,
+      storageMode: 'mmap',
+      syncMode: 'normal',
+      loadTextIndex: true,
+      autoBuildQuiver: true,
+    });
     const stats = typeof db.stats === 'function'
       ? await db.stats()
-      : { namespace, dim, nodeCount: Object.keys(ledger.indexMeta.nodeMap || {}).length, estimatedMemoryBytes: 0, graph: { nodeCount: 0, edgeCount: 0 } };
+      : {
+        namespace,
+        dim,
+        nodeCount: ledger.indexMeta?.namespace === namespace ? Object.keys(ledger.indexMeta?.nodeMap || {}).length : 0,
+        estimatedMemoryBytes: 0,
+        graph: { nodeCount: 0, edgeCount: 0 },
+      };
 
-    const keys = Object.keys(ledger.indexMeta.nodeMap || {});
+    const metaMatches = ledger.indexMeta?.namespace === namespace;
+    const keys = metaMatches ? Object.keys(ledger.indexMeta?.nodeMap || {}) : [];
     const breakdown = {
       episodes: keys.filter((k) => k.startsWith('ep:')).length,
       facts: keys.filter((k) => k.startsWith('fact:')).length,
@@ -695,19 +731,27 @@ export class TriviumMemoryGraph {
     };
 
     const sampleNodes = [];
-    if (typeof db.query === 'function' && sampleLimit > 0) {
+    if (typeof db.query === 'function') {
       try {
         const res = await db.query('MATCH (n) RETURN n');
         if (res?.type === 'query' && Array.isArray(res.rows)) {
-          for (const row of res.rows.slice(-sampleLimit).reverse()) {
+          const allNodes = [];
+          for (const row of res.rows) {
             for (const val of Object.values(row)) {
-              if (val?.type === 'node' && val.value) {
-                sampleNodes.push({
-                  id: val.value.id,
-                  payload: val.value.payload,
-                  edgeCount: Array.isArray(val.value.edges) ? val.value.edges.length : 0,
-                });
-              }
+              if (val?.type === 'node' && val.value) allNodes.push(val.value);
+            }
+          }
+          breakdown.episodes = allNodes.filter((n) => n.payload?.kind === 'episode').length;
+          breakdown.facts = allNodes.filter((n) => n.payload?.kind === 'fact').length;
+          breakdown.entities = allNodes.filter((n) => n.payload?.kind === 'entity').length;
+          breakdown.rawChunks = allNodes.filter((n) => n.payload?.kind === 'raw_chunk').length;
+          if (sampleLimit > 0) {
+            for (const n of allNodes.slice(-sampleLimit).reverse()) {
+              sampleNodes.push({
+                id: n.id,
+                payload: n.payload,
+                edgeCount: Array.isArray(n.edges) ? n.edges.length : 0,
+              });
             }
           }
         }

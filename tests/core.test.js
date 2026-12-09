@@ -8,6 +8,7 @@ import {
   detectRecommendedModeFromCard,
   getActiveFactsAtTurn,
   getRelationTimeline,
+  normalizeLedger,
   registerAlias,
   resolveCanonicalName,
   rollbackLedgerToTurn,
@@ -17,6 +18,7 @@ import {
   adoptHiddenFloorsInRange,
   isEpisodeManuallyHidden,
   reconcileAutoHide,
+  releaseAllManagedHideFlags,
   restoreAllAutoHidden,
 } from '../src/core/hide-manager.js';
 import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
@@ -301,4 +303,112 @@ test('formatEpisodesBlock strictly respects small token budgets even on a single
   const bodyLine = block.split('\n')[1] || '';
   assert.ok(bodyLine.length > 0);
   assert.ok(estimateTokens(bodyLine) <= 30, `expected <= 30 tokens, got ${estimateTokens(bodyLine)}`);
+});
+
+test('v1.6.0 core hardening: prototype keys rejected, negative inventory blocked, hook resolution rolls back, manual-hide facts filtered, and releaseAllManagedHideFlags preserves legacy hides', () => {
+  const ledger = createEmptyLedger('rpg');
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '破庙伏笔', summary: '发现一封密信', hook: '密信落款人身份', startTurn: 0, endTurn: 1 },
+    ],
+    facts: [
+      { subject: '密探', predicate: '身份', object: '内鬼', isRelation: false },
+    ],
+    dossiers: [
+      { name: '__proto__', summary: 'polluted', tags: ['bad'] },
+      { name: '密探', summary: '隐藏楼层里的角色', tags: ['危险'] },
+    ],
+    rpgPatch: {
+      stats: { __proto__: 'bad', constructor: 'bad', 境界: '筑基' },
+      resources: { prototype: 'bad', 灵石: 50 },
+      inventoryChanges: [
+        { name: '不存在的丹药', op: 'delta', qty: -5, desc: '不应生成负数库存' },
+        { name: '青铜钥匙', op: 'delta', qty: 1, desc: '刻着符文' },
+      ],
+    },
+  }, { startTurn: 0, endTurn: 1 });
+
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.hasOwn(ledger.dossiers, '__proto__'), false);
+  assert.equal(Object.hasOwn(ledger.rpg.stats, 'constructor'), false);
+  assert.equal(ledger.rpg.stats['境界'], '筑基');
+  assert.equal(ledger.rpg.inventory.some((i) => i.name === '不存在的丹药'), false);
+  assert.equal(ledger.rpg.inventory.some((i) => i.name === '青铜钥匙' && i.qty === 1), true);
+
+  // Batch 2 resolves hook at turn 3; rolling back to turn 1 must reopen hook
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '拆穿身份', summary: '揭开落款人真相', startTurn: 2, endTurn: 3 },
+    ],
+    resolvedHooks: ['密信落款人身份'],
+  }, { startTurn: 2, endTurn: 3 });
+  assert.equal(ledger.episodes[0].hookResolved, true);
+  assert.equal(ledger.episodes[0].hookResolvedAtTurn, 3);
+
+  rollbackLedgerToTurn(ledger, 1);
+  assert.equal(ledger.episodes[0].hookResolved, false);
+  assert.equal(ledger.episodes[0].hookResolvedAtTurn, null);
+
+  // Facts & dossiers originating on a user-manually-hidden floor must NOT leak into prompt injection
+  const chat = [
+    { is_user: true, mes: '私密楼层0', is_system: true }, // manually hidden
+    { is_user: false, mes: '私密楼层1', is_system: true }, // manually hidden
+    { is_user: true, mes: '普通楼层2', is_system: false },
+  ];
+  const assembled = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: [],
+    focusEntities: ['密探'],
+    currentTurn: 2,
+    settings: { ...DEFAULT_GLOBAL_SETTINGS, budget: { ...DEFAULT_GLOBAL_SETTINGS.budget, scene: 0 } },
+    chat,
+  });
+  assert.equal(assembled.text.includes('内鬼'), false);
+  assert.equal(assembled.text.includes('隐藏楼层里的角色'), false);
+  assert.equal(assembled.text.includes('【即时现场】'), false);
+
+  // releaseAllManagedHideFlags preserves adopted legacy hides as hidden while restoring plugin-hidden floors
+  const mixedChat = [
+    { mes: 'legacy', is_system: true, tt_memory_hidden: true, tt_memory_adopted: true },
+    { mes: 'plugin', is_system: true, tt_memory_hidden: true },
+    { mes: 'manual', is_system: true },
+  ];
+  const rel = releaseAllManagedHideFlags(mixedChat);
+  assert.equal(rel.changedCount, 1);
+  assert.equal(rel.releasedAdopted, 1);
+  assert.equal(mixedChat[0].is_system, true);
+  assert.equal(mixedChat[0].tt_memory_hidden, undefined);
+  assert.equal(mixedChat[0].tt_memory_adopted, undefined);
+  assert.equal(mixedChat[1].is_system, false);
+  assert.equal(mixedChat[2].is_system, true);
+
+  // normalizeLedger reserves explicit IDs before generating IDs for ID-less entries
+  const normalized = normalizeLedger({
+    nextSeq: 1,
+    episodes: [
+      { title: '无ID事件', summary: '第一条无ID事件' },
+      { id: 'ep-1', title: '显式ID事件', summary: '第二条显式ID事件' },
+    ],
+    facts: [
+      { subject: '甲', predicate: '身份', object: '无ID事实' },
+      { id: 'f-1', subject: '乙', predicate: '身份', object: '显式ID事实' },
+    ],
+  });
+  assert.equal(normalized.episodes.length, 2);
+  assert.equal(normalized.episodes.some((e) => e.id === 'ep-1' && e.title === '显式ID事件'), true);
+  assert.equal(normalized.facts.length, 2);
+  assert.equal(normalized.facts.some((f) => f.id === 'f-1' && f.subject === '乙'), true);
+
+  // Oversized numeric suffixes never stall nextUniqueId and >6 manual quotes survive reload
+  const hugeQuotes = Array.from({ length: 8 }, (_, i) => `原话${i + 1}`);
+  const safeNorm = normalizeLedger({
+    nextSeq: Number.MAX_SAFE_INTEGER + 100,
+    episodes: [
+      { id: 'ep-999999999999999999999', title: '超大ID', summary: '不死循环', quotes: hugeQuotes },
+      { title: '后续无ID', summary: '正常分配安全序号' },
+    ],
+  });
+  assert.equal(safeNorm.episodes.length, 2);
+  assert.equal(safeNorm.episodes[0].quotes.length, 8);
+  assert.equal(safeNorm.episodes[1].id, 'ep-1');
 });

@@ -112,8 +112,17 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
     .replace(/("(?:\\.|[^"\\])*")|,\s*(?=[}\]])/g, '$1');
 
   const parsed = JSON.parse(jsonStr);
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('后勤模型返回的 JSON 不是有效对象');
+  }
+  const knownKeys = ['scene', 'aliases', 'dossiers', 'facts', 'episodes', 'resolvedHooks', 'rpgPatch'];
+  if (!knownKeys.some((k) => Object.hasOwn(parsed, k))) {
+    throw new Error('后勤模型返回的 JSON 缺少约定记忆字段');
+  }
+  for (const arrKey of ['aliases', 'dossiers', 'facts', 'episodes', 'resolvedHooks']) {
+    if (Object.hasOwn(parsed, arrKey) && parsed[arrKey] !== null && !Array.isArray(parsed[arrKey])) {
+      throw new Error(`后勤模型返回的 ${arrKey} 字段类型异常`);
+    }
   }
 
   // Convert 1-based #floor numbers from prompt into 0-based turn indices

@@ -14,6 +14,7 @@ import {
   isTransientApiError,
   l2Normalize,
   rerankDocuments,
+  resolveEffectiveSubApi,
   sortModelsByKind,
   testEmbeddingConnection,
   testRerankConnection,
@@ -1074,4 +1075,95 @@ test('archive vector integrity summary & incremental batch checkpointing preserv
   assert.equal(after.missingTotal, 0);
   assert.equal(after.totalIndexed, 6);
   assert.equal(after.complete, true);
+});
+
+test('v1.6.0 backend hardening: Gemini uses x-goog-api-key header, parseExtractionResponse rejects unrelated JSON, inspectDatabase is read-only, and preview recall does not cancel generation', async () => {
+  // 1. Gemini sends API key via x-goog-api-key header instead of URL query parameter, and paginates model list
+  const seenRequests = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seenRequests.push({ url: String(url), headers: init?.headers || {} });
+    if (String(url).includes(':generateContent')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"episodes":[]}' }] } }] }),
+      };
+    }
+    if (String(url).includes('pageToken=p2')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-2.5-pro' }] }) };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash' }], nextPageToken: 'p2' }),
+    };
+  };
+  try {
+    await callLogisticsLlm(
+      [{ role: 'user', content: 'hi' }],
+      { format: 'gemini', baseUrl: 'https://gem.test/v1beta', apiKey: 'AIzaTestSecretKey123456', model: 'gemini-2.5-flash', useTtProxy: false },
+    );
+    const models = await fetchModelList({
+      format: 'gemini', baseUrl: 'https://gem.test/v1beta', apiKey: 'AIzaTestSecretKey123456', useTtProxy: false,
+    });
+    assert.equal(models.includes('gemini-2.5-flash'), true);
+    assert.equal(models.includes('gemini-2.5-pro'), true);
+    for (const req of seenRequests) {
+      assert.equal(req.url.includes('key='), false, `URL must not contain API key query param: ${req.url}`);
+      assert.equal(req.headers['x-goog-api-key'], 'AIzaTestSecretKey123456');
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 2. parseExtractionResponse rejects protocol-unrelated JSON and non-array list fields
+  assert.throws(() => parseExtractionResponse('{"ok":true}', 0, 2), /缺少约定记忆字段/);
+  assert.throws(() => parseExtractionResponse('{"episodes":"bad"}', 0, 2), /episodes 字段类型异常/);
+
+  // 3. inspectDatabase never mutates ledger.indexMeta even when embedding profile differs
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+  ledger.indexMeta = {
+    namespace: 'old-ns',
+    dim: 1,
+    profileHash: 'lexical',
+    dirty: false,
+    rebuild: false,
+    nodeMap: { 'ep:ep-1': 1 },
+    fingerprints: {},
+  };
+  const beforeMeta = JSON.stringify(ledger.indexMeta);
+  await graph.inspectDatabase('chat-ro', ledger, { enabled: true, format: 'openai', baseUrl: 'https://api.test/v1', model: 'bge-m3', dims: 2 });
+  assert.equal(JSON.stringify(ledger.indexMeta), beforeMeta);
+
+  // 4. Preview recall (isPreview: true) does not cancel or invalidate an in-flight generation recall
+  const coord = new RecallCoordinator();
+  const chat = [{ is_user: true, mes: '破庙里的青铜钥匙' }];
+  const l2 = createEmptyLedger('story');
+  applyExtractionBatch(l2, {
+    episodes: [{ title: '破庙拾钥', summary: '在破庙捡到青铜钥匙', startTurn: 0, endTurn: 0 }],
+  }, { startTurn: 0, endTurn: 0 });
+  const prevReqId = coord.requestId;
+  await coord.executeRecall({
+    db: null,
+    stableId: 'chat-prev',
+    ledger: l2,
+    chat,
+    currentTurn: 0,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+    isPreview: true,
+  });
+  assert.equal(coord.requestId, prevReqId);
+
+  // 5. resolveEffectiveSubApi never leaks parent API key across different origins
+  const parentApi = { baseUrl: 'https://provider-a.test/v1', apiKey: 'sk-parent-secret', format: 'openai' };
+  const diffOrigin = resolveEffectiveSubApi({ baseUrl: 'https://provider-b.test/v1', apiKey: '', format: 'openai' }, parentApi);
+  assert.equal(diffOrigin.apiKey, '');
+  const sameOrigin = resolveEffectiveSubApi({ baseUrl: 'https://provider-a.test/v1', apiKey: '', format: 'openai' }, parentApi);
+  assert.equal(sameOrigin.apiKey, 'sk-parent-secret');
+  const inheritedBoth = resolveEffectiveSubApi({ baseUrl: '', apiKey: '', format: 'openai' }, parentApi);
+  assert.equal(inheritedBoth.baseUrl, 'https://provider-a.test/v1');
+  assert.equal(inheritedBoth.apiKey, 'sk-parent-secret');
 });

@@ -2,7 +2,12 @@
 // Story mode emits pure narrative memory cues (zero RPG/table jargon).
 // RPG mode additionally emits the world-adapted RPG status/inventory/quest panel.
 
-import { isEpisodeManuallyHidden, isUserManuallyHidden } from './hide-manager.js';
+import {
+  OWNED_HIDE_FLAG,
+  isEpisodeManuallyHidden,
+  isSystemArtifactMessage,
+  isUserManuallyHidden,
+} from './hide-manager.js';
 import {
   getActiveFactsAtTurn,
   getRelationTimeline,
@@ -60,7 +65,10 @@ function fitLinesWithinBudget(lines, maxTokens) {
 }
 
 export function formatSceneBlock(scene, maxTokens = 360) {
-  if (!scene) return '';
+  if (!scene || maxTokens <= 0) return '';
+  const header = '【当前现场备忘】';
+  const bodyBudget = maxTokens - estimateTokens(header) - 1;
+  if (bodyBudget <= 1) return '';
   const lines = [];
   if (scene.timeAndPlace) {
     lines.push(`- 时空现场：${scene.timeAndPlace}${scene.atmosphere ? `（${scene.atmosphere}）` : ''}`);
@@ -78,12 +86,16 @@ export function formatSceneBlock(scene, maxTokens = 360) {
     lines.push(`- 眼前悬念：${scene.immediateHooks.join('；')}`);
   }
   if (lines.length === 0) return '';
-  const fitted = fitLinesWithinBudget(lines, maxTokens);
-  return `【当前现场备忘】\n${fitted.lines.join('\n')}`;
+  const fitted = fitLinesWithinBudget(lines, bodyBudget);
+  if (fitted.lines.length === 0) return '';
+  return `${header}\n${fitted.lines.join('\n')}`;
 }
 
 export function formatRpgBlock(rpg, maxTokens = 460) {
-  if (!rpg || !rpg.initialized) return '';
+  if (!rpg || !rpg.initialized || maxTokens <= 0) return '';
+  const header = rpg.worldLabel ? `【${String(rpg.worldLabel).slice(0, 32)}·状态栏】` : '【角色状态与行囊】';
+  const bodyBudget = maxTokens - estimateTokens(header) - 1;
+  if (bodyBudget <= 1) return '';
   const lines = [];
   const statEntries = Object.entries(rpg.stats || {});
   if (statEntries.length > 0) {
@@ -105,13 +117,19 @@ export function formatRpgBlock(rpg, maxTokens = 460) {
     lines.push(`- 进行中目标：${activeQuests.map((q) => `${q.name}${q.desc ? `（${q.desc}）` : ''}`).join('；')}`);
   }
   if (lines.length === 0) return '';
-  const header = rpg.worldLabel ? `【${rpg.worldLabel}·状态栏】` : '【角色状态与行囊】';
-  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  const fitted = fitLinesWithinBudget(lines, bodyBudget);
+  if (fitted.lines.length === 0) return '';
   return `${header}\n${fitted.lines.join('\n')}`;
 }
 
-export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn, maxTokens = 560) {
-  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
+export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn, maxTokens = 560, chat = null) {
+  if (maxTokens <= 0) return '';
+  const header = '【人物印象与既定事实】';
+  const bodyBudget = maxTokens - estimateTokens(header) - 1;
+  if (bodyBudget <= 1) return '';
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => !(
+    chat && Number.isInteger(f.validFromTurn) && isUserManuallyHidden(chat[f.validFromTurn])
+  ));
   if (activeFacts.length === 0 && Object.keys(ledger.dossiers || {}).length === 0) return '';
 
   const focusSet = new Set(
@@ -133,8 +151,9 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   const lines = [];
   const addedDossiers = new Set();
   for (const name of focusSet) {
-    const d = ledger.dossiers?.[name];
+    const d = Object.hasOwn(ledger.dossiers || {}, name) ? ledger.dossiers[name] : null;
     if (d && d.summary && !addedDossiers.has(name)) {
+      if (chat && Number.isInteger(d.updatedAtTurn) && isUserManuallyHidden(chat[d.updatedAtTurn])) continue;
       addedDossiers.add(name);
       const tagText = d.tags?.length ? ` [${d.tags.join('/')}]` : '';
       lines.push(`- ${name}${tagText}：${d.summary}`);
@@ -143,9 +162,9 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
 
   for (const { fact, subj, tgt } of scoredFacts) {
     if (fact.isRelation && tgt) {
-      // Include brief evolution breadcrumb if this relationship evolved from an older state!
       const history = getRelationTimeline(ledger, subj, tgt, currentTurn)
-        .filter((h) => h.subject === fact.subject && h.predicate === fact.predicate && h.id !== fact.id);
+        .filter((h) => h.subject === fact.subject && h.predicate === fact.predicate && h.id !== fact.id)
+        .filter((h) => !(chat && Number.isInteger(h.validFromTurn) && isUserManuallyHidden(chat[h.validFromTurn])));
       const prevNote = history.length > 0
         ? `（曾：${history[history.length - 1].object} → 第${fact.validFromTurn + 1}楼起变为现态）`
         : '';
@@ -157,8 +176,9 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   }
 
   if (lines.length === 0) return '';
-  const fitted = fitLinesWithinBudget(lines, maxTokens);
-  return `【人物印象与既定事实】\n${fitted.lines.join('\n')}`;
+  const fitted = fitLinesWithinBudget(lines, bodyBudget);
+  if (fitted.lines.length === 0) return '';
+  return `${header}\n${fitted.lines.join('\n')}`;
 }
 
 function formatSingleEpisodeLine(ep) {
@@ -213,14 +233,15 @@ export function selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, limit 
   const episodes = ledger?.episodes || [];
   if (episodes.length === 0) return [];
 
-  // Determine the start of the contiguous unhidden visible tail at `currentTurn`
+  // Determine the start of the contiguous unhidden visible dialogue tail (skipping tool/narrator artifacts)
   const hi = Math.min(chat.length - 1, currentTurn);
   let visibleTailStart = hi + 1;
   for (let t = hi; t >= 0; t--) {
-    if (chat[t]?.is_system) break;
+    const m = chat[t];
+    if (isSystemArtifactMessage(m)) continue;
+    if (m?.is_system) break;
     visibleTailStart = t;
   }
-  // If no hidden floor exists before visibleTailStart, there is no hidden seam to bridge
   if (visibleTailStart <= 0) return [];
 
   const seamCandidates = episodes.filter((ep) => {
@@ -229,16 +250,25 @@ export function selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, limit 
     if (endT > currentTurn || endT >= visibleTailStart) return false;
     if (isEpisodeManuallyHidden(ep, chat)) return false;
     for (let t = ep.startTurn; t <= endT; t++) {
-      if (chat[t]?.is_system && !isUserManuallyHidden(chat[t])) return true;
+      const m = chat[t];
+      if (!isSystemArtifactMessage(m) && m?.is_system === true && m?.[OWNED_HIDE_FLAG] === true) return true;
     }
     return false;
   });
 
   if (seamCandidates.length === 0) return [];
-  // Pick the latest `limit` distinct turn-span episodes right below `visibleTailStart`
-  return [...seamCandidates]
-    .sort((a, b) => ((b.endTurn ?? b.startTurn) - (a.endTurn ?? a.startTurn)) || (b.startTurn - a.startTurn))
-    .slice(0, limit);
+  const sorted = [...seamCandidates]
+    .sort((a, b) => ((b.endTurn ?? b.startTurn) - (a.endTurn ?? a.startTurn)) || (b.startTurn - a.startTurn));
+  const picked = [];
+  const seenSpans = new Set();
+  for (const ep of sorted) {
+    const span = `${ep.startTurn}:${ep.endTurn ?? ep.startTurn}`;
+    if (seenSpans.has(span) && sorted.length > limit) continue;
+    seenSpans.add(span);
+    picked.push(ep);
+    if (picked.length >= limit) break;
+  }
+  return picked;
 }
 
 export function dedupeChunksAgainstText(chunks, emittedText) {
@@ -257,6 +287,11 @@ export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460, {
   emittedEpisodesText = '',
   maxChunks = 3,
 } = {}) {
+  if (maxTokens <= 0) return { block: '', emittedChunks: [] };
+  const header = '【历史原文片段兜底（未归纳细节参考）】';
+  const bodyBudget = maxTokens - estimateTokens(header) - 1;
+  if (bodyBudget <= 1) return { block: '', emittedChunks: [] };
+
   const valid = (rawChunks || []).filter((c) => (
     c
     && Number.isInteger(c.turn)
@@ -264,16 +299,29 @@ export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460, {
     && c.text
     && !(chat && isUserManuallyHidden(chat[c.turn]))
   ));
+  // Select in recall-relevance priority order first, then sort budget-approved chunks chronologically!
   const deduped = dedupeChunksAgainstText(valid, emittedEpisodesText).slice(0, maxChunks);
   if (deduped.length === 0) return { block: '', emittedChunks: [] };
 
-  const chronological = [...deduped].sort((a, b) => (a.turn - b.turn) || ((a.partIdx || 0) - (b.partIdx || 0)));
-  const lines = chronological.map((c) => `- (#${c.turn + 1} ${c.speaker || '对话原文'})：「${c.text}」`);
-  const fitted = fitLinesWithinBudget(lines, maxTokens);
-  if (fitted.lines.length === 0) return { block: '', emittedChunks: [] };
+  const selected = [];
+  let used = 0;
+  for (const c of deduped) {
+    const line = `- (#${c.turn + 1} ${c.speaker || '对话原文'})：「${c.text}」`;
+    const cost = estimateTokens(line) + 1;
+    if (used + cost > bodyBudget && selected.length > 0) continue;
+    if (cost > bodyBudget && selected.length === 0) {
+      const clipped = truncateLineToBudget(line, Math.max(0, bodyBudget - 1));
+      if (clipped) selected.push({ c, line: clipped });
+      break;
+    }
+    selected.push({ c, line });
+    used += cost;
+  }
+  if (selected.length === 0) return { block: '', emittedChunks: [] };
+  selected.sort((a, b) => (a.c.turn - b.c.turn) || ((a.c.partIdx || 0) - (b.c.partIdx || 0)));
   return {
-    block: `【历史原文片段兜底（未归纳细节参考）】\n${fitted.lines.join('\n')}`,
-    emittedChunks: chronological.slice(0, fitted.lines.length),
+    block: `${header}\n${selected.map((x) => x.line).join('\n')}`,
+    emittedChunks: selected.map((x) => x.c),
   };
 }
 
@@ -291,16 +339,17 @@ export function assembleMemoryInjection({
 }) {
 
   const budget = settings.tokenBudget || {};
-  const sceneBlock = formatSceneBlock(ledger.scene, budget.scene || 360);
+  const sceneBlock = formatSceneBlock(ledger.scene, budget.scene ?? 360);
   // Key mode separation: switching back to 'story' hides RPG tracker without deleting ledger.rpg!
   const rpgBlock = ledger.mode === 'rpg'
-    ? formatRpgBlock(ledger.rpg, budget.rpg || 460)
+    ? formatRpgBlock(ledger.rpg, budget.rpg ?? 460)
     : '';
   const relationsBlock = formatRelationsAndFactsBlock(
     ledger,
     focusEntities,
     currentTurn,
-    budget.relations || 560,
+    budget.relations ?? 560,
+    chat,
   );
 
   // Priority order for budget fitting: 1) Pinned -> 2) Mid-term hidden seam bridge -> 3) Recalled associative hits
@@ -320,11 +369,11 @@ export function assembleMemoryInjection({
   const episodesBlock = formatEpisodesBlock(
     Array.from(episodeMap.values()),
     currentTurn,
-    budget.episodes || 1300,
+    budget.episodes ?? 1300,
   );
 
   const rawChunkFormatted = settings.enableRawChunkFallback !== false
-    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks || 460, {
+    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks ?? 460, {
       chat,
       emittedEpisodesText: episodesBlock,
       maxChunks: 3,

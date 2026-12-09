@@ -142,22 +142,147 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
   const base = createEmptyLedger(fallbackMode);
   if (!raw || typeof raw !== 'object') return base;
   const indexMeta = { ...base.indexMeta, ...(raw.indexMeta || {}) };
+  const rawEpisodes = Array.isArray(raw.episodes) ? raw.episodes : [];
+  const rawFacts = Array.isArray(raw.facts) ? raw.facts : [];
+  let maxSeq = Number.isSafeInteger(raw.nextSeq) && raw.nextSeq >= 1 && raw.nextSeq < Number.MAX_SAFE_INTEGER - 1000000
+    ? raw.nextSeq
+    : 1;
+  const bumpSeq = (id) => {
+    const m = String(id || '').match(/-(\d+)$/);
+    if (!m) return;
+    const n = Number(m[1]);
+    if (Number.isSafeInteger(n) && n >= 0 && n < Number.MAX_SAFE_INTEGER - 1000000) {
+      maxSeq = Math.max(maxSeq, n + 1);
+    }
+  };
+  // Reserve all explicit IDs first so ID-less entries never collide with later explicit IDs
+  const reservedEpIds = new Set();
+  for (const rawEp of rawEpisodes) {
+    const eid = rawEp && typeof rawEp === 'object' ? String(rawEp.id ?? '').trim() : '';
+    if (eid) {
+      reservedEpIds.add(eid);
+      bumpSeq(eid);
+    }
+  }
+  const reservedFactIds = new Set();
+  for (const rawF of rawFacts) {
+    const fid = rawF && typeof rawF === 'object' ? String(rawF.id ?? '').trim() : '';
+    if (fid) {
+      reservedFactIds.add(fid);
+      bumpSeq(fid);
+    }
+  }
+  const nextUniqueId = (prefix, used, reserved) => {
+    let id = `${prefix}-${maxSeq++}`;
+    while (used.has(id) || reserved.has(id)) id = `${prefix}-${maxSeq++}`;
+    return id;
+  };
+
+  const episodes = [];
+  const seenEpIds = new Set();
+  for (const rawEp of rawEpisodes) {
+    if (!rawEp || typeof rawEp !== 'object' || Array.isArray(rawEp)) continue;
+    const summary = String(rawEp.summary ?? '').trim();
+    const title = String(rawEp.title ?? '').trim();
+    const quotes = Array.isArray(rawEp.quotes) ? rawEp.quotes.map((q) => String(q ?? '').trim()).filter(Boolean) : [];
+    const hook = String(rawEp.hook ?? '').trim();
+    if (!summary && !title && quotes.length === 0 && !hook) continue;
+    const explicitId = String(rawEp.id ?? '').trim();
+    const id = explicitId || nextUniqueId('ep', seenEpIds, reservedEpIds);
+    if (seenEpIds.has(id)) continue;
+    seenEpIds.add(id);
+    bumpSeq(id);
+    const sTurn = Number.isInteger(rawEp.startTurn) && rawEp.startTurn >= 0 ? rawEp.startTurn : 0;
+    const eTurn = Number.isInteger(rawEp.endTurn) && rawEp.endTurn >= sTurn ? rawEp.endTurn : sTurn;
+    episodes.push({
+      id,
+      title: title || summary.slice(0, 18) || hook.slice(0, 18) || '未命名事件',
+      summary,
+      quotes,
+      startTurn: sTurn,
+      endTurn: eTurn,
+      entities: Array.isArray(rawEp.entities) ? rawEp.entities.map((e) => String(e ?? '').trim()).filter(Boolean) : [],
+      concepts: Array.isArray(rawEp.concepts) ? rawEp.concepts.map((c) => String(c ?? '').trim()).filter(Boolean) : [],
+      hook,
+      hookResolved: Boolean(rawEp.hookResolved),
+      hookResolvedAtTurn: Number.isInteger(rawEp.hookResolvedAtTurn) ? rawEp.hookResolvedAtTurn : null,
+      importance: ['milestone', 'high', 'normal'].includes(rawEp.importance) ? rawEp.importance : 'normal',
+      pinned: Boolean(rawEp.pinned),
+      causedBy: Array.isArray(rawEp.causedBy) ? rawEp.causedBy.filter((x) => typeof x === 'string') : [],
+    });
+  }
+
+  const facts = [];
+  const seenFactIds = new Set();
+  for (const rawF of rawFacts) {
+    if (!rawF || typeof rawF !== 'object' || Array.isArray(rawF)) continue;
+    const subject = String(rawF.subject ?? '').trim();
+    const predicate = String(rawF.predicate ?? '').trim();
+    const object = String(rawF.object ?? '').trim();
+    if (!subject || !predicate || !object) continue;
+    const explicitId = String(rawF.id ?? '').trim();
+    const id = explicitId || nextUniqueId('f', seenFactIds, reservedFactIds);
+    if (seenFactIds.has(id)) continue;
+    seenFactIds.add(id);
+    bumpSeq(id);
+    const vFrom = Number.isInteger(rawF.validFromTurn) && rawF.validFromTurn >= 0 ? rawF.validFromTurn : 0;
+    const vUntil = Number.isInteger(rawF.validUntilTurn) && rawF.validUntilTurn >= 0 ? rawF.validUntilTurn : null;
+    facts.push({
+      id,
+      subject,
+      isRelation: Boolean(rawF.isRelation && rawF.target),
+      target: rawF.target ? String(rawF.target).trim() : null,
+      predicate,
+      object,
+      trend: rawF.trend ? String(rawF.trend).trim() : null,
+      validFromTurn: vFrom,
+      validUntilTurn: vUntil,
+      supersededBy: typeof rawF.supersededBy === 'string' ? rawF.supersededBy : null,
+      evolvedFrom: typeof rawF.evolvedFrom === 'string' ? rawF.evolvedFrom : null,
+      pinned: Boolean(rawF.pinned),
+    });
+  }
+
+  const safeUndoLog = (Array.isArray(raw.undoLog) ? raw.undoLog : []).filter(
+    (frame) => frame && typeof frame === 'object' && Number.isInteger(frame.endTurn) && frame.snapshot && typeof frame.snapshot === 'object',
+  );
+
+  const rpgInv = Array.isArray(raw.rpg?.inventory)
+    ? raw.rpg.inventory
+      .filter((it) => it && typeof it === 'object' && String(it.name ?? '').trim())
+      .map((it) => ({ name: String(it.name).trim(), qty: it.qty ?? 1, desc: String(it.desc ?? '').trim() }))
+    : [];
+  const rpgQuests = Array.isArray(raw.rpg?.quests)
+    ? raw.rpg.quests
+      .filter((q) => q && typeof q === 'object' && String(q.name ?? '').trim())
+      .map((q) => ({ name: String(q.name).trim(), status: ['active', 'done', 'failed'].includes(q.status) ? q.status : 'active', desc: String(q.desc ?? '').trim() }))
+    : [];
+
   return {
     ...base,
     ...raw,
+    nextSeq: maxSeq,
+    lastExtractedTurn: Number.isInteger(raw.lastExtractedTurn) && raw.lastExtractedTurn >= -1 ? raw.lastExtractedTurn : -1,
     mode: raw.mode === 'rpg' ? 'rpg' : (raw.mode === 'story' ? 'story' : base.mode),
-    scene: { ...base.scene, ...(raw.scene || {}) },
+    scene: {
+      ...base.scene,
+      ...(raw.scene && typeof raw.scene === 'object' ? raw.scene : {}),
+      presentRoster: Array.isArray(raw.scene?.presentRoster) ? raw.scene.presentRoster.filter((p) => p && typeof p === 'object' && p.name) : [],
+      immediateHooks: Array.isArray(raw.scene?.immediateHooks) ? raw.scene.immediateHooks.map((h) => String(h ?? '').trim()).filter(Boolean) : [],
+    },
     aliases: normalizeDictionary(raw.aliases),
     dossiers: normalizeDictionary(raw.dossiers),
-    facts: Array.isArray(raw.facts) ? raw.facts : [],
-    episodes: Array.isArray(raw.episodes) ? raw.episodes : [],
+    facts,
+    episodes,
     rpg: {
       ...base.rpg,
-      ...(raw.rpg || {}),
+      ...(raw.rpg && typeof raw.rpg === 'object' ? raw.rpg : {}),
       stats: normalizeDictionary(raw.rpg?.stats),
       resources: normalizeDictionary(raw.rpg?.resources),
+      inventory: rpgInv,
+      quests: rpgQuests,
     },
-    undoLog: Array.isArray(raw.undoLog) ? raw.undoLog : [],
+    undoLog: safeUndoLog,
     indexMeta: {
       ...indexMeta,
       nodeMap: normalizeDictionary(indexMeta.nodeMap),
@@ -313,20 +438,21 @@ export function applyRpgPatch(ledger, patch) {
   if (typeof patch.worldLabel === 'string' && patch.worldLabel.trim()) {
     rpg.worldLabel = patch.worldLabel.trim();
   }
-  if (patch.stats && typeof patch.stats === 'object') {
+  const isScalarRpgVal = (v) => typeof v === 'string' || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean';
+  if (patch.stats && typeof patch.stats === 'object' && !Array.isArray(patch.stats)) {
     for (const [k, v] of Object.entries(patch.stats)) {
       const key = cleanName(k);
-      if (!key) continue;
+      if (!key || !isSafeKey(key)) continue;
       if (v === null || v === '') delete rpg.stats[key];
-      else rpg.stats[key] = v;
+      else if (isScalarRpgVal(v)) rpg.stats[key] = v;
     }
   }
-  if (patch.resources && typeof patch.resources === 'object') {
+  if (patch.resources && typeof patch.resources === 'object' && !Array.isArray(patch.resources)) {
     for (const [k, v] of Object.entries(patch.resources)) {
       const key = cleanName(k);
-      if (!key) continue;
+      if (!key || !isSafeKey(key)) continue;
       if (v === null || v === '') delete rpg.resources[key];
-      else rpg.resources[key] = v;
+      else if (isScalarRpgVal(v)) rpg.resources[key] = v;
     }
   }
   if (Array.isArray(patch.inventoryChanges)) {
@@ -351,6 +477,12 @@ export function applyRpgPatch(ledger, patch) {
         }
         if (item.desc !== undefined) rpg.inventory[idx].desc = String(item.desc).trim();
       } else {
+        if (op === 'delta') {
+          const nextQty = Number(item.qty);
+          if (!Number.isFinite(nextQty) || nextQty <= 0) continue;
+          rpg.inventory.push({ name, qty: nextQty, desc: String(item.desc ?? '').trim() });
+          continue;
+        }
         rpg.inventory.push({
           name,
           qty: item.qty ?? 1,
@@ -433,8 +565,10 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, i
   if (Array.isArray(extraction?.dossiers)) {
     for (const d of extraction.dossiers) {
       const name = resolveCanonicalName(ledger.aliases, d?.name);
-      if (!name) continue;
-      const prev = ledger.dossiers[name] || { name, summary: '', tags: [], updatedAtTurn: endTurn };
+      if (!name || !isSafeKey(name)) continue;
+      const prev = Object.hasOwn(ledger.dossiers, name)
+        ? ledger.dossiers[name]
+        : { name, summary: '', tags: [], updatedAtTurn: endTurn };
       const mergedTags = Array.from(new Set([
         ...(prev.tags || []),
         ...(Array.isArray(d.tags) ? d.tags.map(cleanName).filter(Boolean) : []),
@@ -461,8 +595,11 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, i
   if (Array.isArray(extraction?.resolvedHooks)) {
     const resolvedSet = new Set(extraction.resolvedHooks.map((x) => cleanName(x)).filter(Boolean));
     for (const ep of ledger.episodes) {
-      if (ep.hook && (resolvedSet.has(ep.id) || resolvedSet.has(ep.hook))) {
+      // Never allow mid-range historical repairs to resolve hooks from future episodes
+      if (ep.startTurn > endTurn) continue;
+      if (ep.hook && !ep.hookResolved && (resolvedSet.has(ep.id) || resolvedSet.has(ep.hook))) {
         ep.hookResolved = true;
+        ep.hookResolvedAtTurn = endTurn;
       }
     }
   }
@@ -506,6 +643,7 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, i
         concepts,
         hook: String(rawEp.hook ?? '').trim(),
         hookResolved: false,
+        hookResolvedAtTurn: null,
         importance,
         pinned: Boolean(rawEp.pinned),
         causedBy: Array.isArray(rawEp.causedBy) ? rawEp.causedBy.filter((id) => typeof id === 'string') : [],
@@ -583,14 +721,24 @@ export function rollbackLedgerToTurn(ledger, targetTurn) {
     ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= targetTurn);
     if (missingCheckpoint) {
       ledger.scene = createEmptySceneState();
+      ledger.rpg = createEmptyRpgState();
       ledger.undoLog = [];
       newLastTurn = (ledger.episodes.length > 0 || ledger.facts.length > 0) ? targetTurn : -1;
     }
   }
 
+  // Reopen hooks that were resolved in rolled-back future batches
+  const effectiveCut = newLastTurn;
+  for (const ep of ledger.episodes) {
+    if (ep.hookResolved && Number.isInteger(ep.hookResolvedAtTurn) && ep.hookResolvedAtTurn > effectiveCut) {
+      ep.hookResolved = false;
+      ep.hookResolvedAtTurn = null;
+    }
+  }
+
   const reopenedFactIds = [];
   for (const fact of ledger.facts) {
-    if (fact.validUntilTurn !== null && fact.validUntilTurn > targetTurn) {
+    if (fact.validUntilTurn !== null && fact.validUntilTurn > effectiveCut) {
       fact.validUntilTurn = null;
       fact.supersededBy = null;
       reopenedFactIds.push(fact.id);

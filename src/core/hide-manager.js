@@ -119,3 +119,27 @@ export function restoreAllAutoHidden(chat) {
     keepVisibleTurns: 0,
   });
 }
+
+/**
+ * Releases tt-memory ownership on reset: restores tt-memory-owned hidden floors back to visible,
+ * while keeping legacy adopted floors hidden (`is_system: true`) but stripping ownership flags
+ * so normal extraction won't read them unless the user explicitly chooses `includeHidden`.
+ */
+export function releaseAllManagedHideFlags(chat) {
+  if (!Array.isArray(chat) || chat.length === 0) return { changedCount: 0, releasedAdopted: 0 };
+  let changedCount = 0;
+  let releasedAdopted = 0;
+  for (const msg of chat) {
+    if (!msg || typeof msg !== 'object') continue;
+    if (msg[ADOPTED_HIDE_FLAG] === true) {
+      delete msg[OWNED_HIDE_FLAG];
+      delete msg[ADOPTED_HIDE_FLAG];
+      releasedAdopted++;
+    } else if (msg[OWNED_HIDE_FLAG] === true) {
+      msg.is_system = false;
+      delete msg[OWNED_HIDE_FLAG];
+      changedCount++;
+    }
+  }
+  return { changedCount, releasedAdopted };
+}
