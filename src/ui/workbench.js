@@ -60,6 +60,7 @@ export class MemoryWorkbenchUI {
     this.overlay = null;
     this.settingsDraft = null;
     this.pendingBackgroundRefresh = false;
+    this.apiActionBusy = false;
     this.openDisclosures = { emb: false, rerank: false, preview: false, db: false };
   }
 
@@ -167,7 +168,7 @@ export class MemoryWorkbenchUI {
   refreshIfOpen({ force = false } = {}) {
     this.updateHealthIndicator();
     if (!this.overlay || this.overlay.style.display === 'none') return;
-    if (!force && this.isUserEditingInput()) {
+    if (!force && (this.isUserEditingInput() || this.apiActionBusy)) {
       this.pendingBackgroundRefresh = true;
       const health = this.ctrl?.syncHealth;
       if (health && (health.state === 'error' || health.state === 'retrying') && health.message) {
@@ -1387,38 +1388,63 @@ export class MemoryWorkbenchUI {
       }
     });
 
-    container.querySelector('#ttm-logi-test')?.addEventListener('click', async () => {
+    const withBusyButton = async (btn, busyLabel, fn) => {
+      if (this.apiActionBusy) return;
+      this.apiActionBusy = true;
+      const prevText = btn?.textContent;
+      if (btn) {
+        btn.disabled = true;
+        if (prevText && busyLabel) btn.textContent = busyLabel;
+      }
+      try {
+        return await fn();
+      } finally {
+        this.apiActionBusy = false;
+        if (btn) {
+          btn.disabled = false;
+          if (prevText && busyLabel) btn.textContent = prevText;
+        }
+        if (this.pendingBackgroundRefresh && !this.isUserEditingInput()) {
+          this.refreshIfOpen();
+        }
+      }
+    };
+
+    const logiTestBtn = container.querySelector('#ttm-logi-test');
+    logiTestBtn?.addEventListener('click', () => withBusyButton(logiTestBtn, '测试中...', async () => {
       const draft = collectDraftSettings();
-      this.setStatus('正在测试后勤模型连接...');
+      this.setStatus('正在测试后勤模型连接（最长等待 15 秒）...');
       try {
         const res = await this.ctrl.testLogisticsDraft(draft.logisticsApi);
         this.setStatus(`后勤模型连接成功，响应预览：${res.preview}`);
       } catch (err) {
         this.setStatus(`后勤模型连接失败：${err.message}`);
       }
-    });
+    }));
 
-    container.querySelector('#ttm-emb-test')?.addEventListener('click', async () => {
+    const embTestBtn = container.querySelector('#ttm-emb-test');
+    embTestBtn?.addEventListener('click', () => withBusyButton(embTestBtn, '探测维度中...', async () => {
       const draft = collectDraftSettings();
       this.openDisclosures.emb = true;
-      this.setStatus('正在测试向量接口并探测维度...');
+      this.setStatus('正在测试向量接口并探测维度（最长等待 15 秒）...');
       try {
         const res = await this.ctrl.testEmbeddingDraft(draft.embeddingApi);
         draft.embeddingApi.dims = res.dims;
         draft.embeddingApi.enabled = true;
         await this.ctrl.updateSettings(draft);
         this.settingsDraft = null;
-        this.setStatus(`向量接口连接成功，已锁定维度 ${res.dims} 并保存配置`);
+        this.setStatus(`向量接口连接成功（维度 ${res.dims}），已保存并在后台静默建立当前存档索引`);
         this.render();
       } catch (err) {
         this.setStatus(`向量连接失败：${err.message}`);
       }
-    });
+    }));
 
-    container.querySelector('#ttm-rerank-test')?.addEventListener('click', async () => {
+    const rerankTestBtn = container.querySelector('#ttm-rerank-test');
+    rerankTestBtn?.addEventListener('click', () => withBusyButton(rerankTestBtn, '测试重排中...', async () => {
       const draft = collectDraftSettings();
       this.openDisclosures.rerank = true;
-      this.setStatus('正在测试重排 Reranker 接口...');
+      this.setStatus('正在测试重排 Reranker 接口（最长等待 15 秒）...');
       try {
         const res = await this.ctrl.testRerankDraft(draft.rerankApi);
         draft.rerankApi.enabled = true;
@@ -1429,9 +1455,10 @@ export class MemoryWorkbenchUI {
       } catch (err) {
         this.setStatus(`重排连接失败：${err.message}`);
       }
-    });
+    }));
 
-    container.querySelector('#ttm-save-api')?.addEventListener('click', async () => {
+    const saveApiBtn = container.querySelector('#ttm-save-api');
+    saveApiBtn?.addEventListener('click', () => withBusyButton(saveApiBtn, '保存中...', async () => {
       const draft = collectDraftSettings();
       try {
         const previous = this.ctrl.settings.embeddingApi;
@@ -1448,7 +1475,7 @@ export class MemoryWorkbenchUI {
       } catch (err) {
         this.setStatus(`接口配置未保存：${err.message}`);
       }
-    });
+    }));
 
     container.querySelector('#ttm-emb-rebuild')?.addEventListener('click', async () => {
       this.openDisclosures.emb = true;

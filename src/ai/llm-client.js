@@ -57,16 +57,31 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
     }
 
     const url = buildTransportUrl(targetUrl, useTtProxy);
-    const res = await fetch(url, {
-      ...init,
-      headers: {
-        ...stHeaders,
-        ...(init.headers || {}),
-      },
-      signal: controller.signal,
+    let onAbortRace = null;
+    const abortRace = new Promise((_, reject) => {
+      onAbortRace = () => reject(controller.signal.reason || new Error('请求已取消'));
+      if (controller.signal.aborted) onAbortRace();
+      else controller.signal.addEventListener('abort', onAbortRace, { once: true });
     });
 
-    const rawText = await res.text();
+    let res;
+    let rawText;
+    try {
+      res = await Promise.race([
+        fetch(url, {
+          ...init,
+          headers: {
+            ...stHeaders,
+            ...(init.headers || {}),
+          },
+          signal: controller.signal,
+        }),
+        abortRace,
+      ]);
+      rawText = await Promise.race([res.text(), abortRace]);
+    } finally {
+      if (onAbortRace) controller.signal.removeEventListener('abort', onAbortRace);
+    }
     let data = null;
     try {
       data = rawText ? JSON.parse(rawText) : null;
@@ -95,7 +110,7 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
   }
 }
 
-export async function callLogisticsLlm(messages, apiConfig, { signal } = {}) {
+export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs } = {}) {
   const cfg = apiConfig || {};
   signal?.throwIfAborted();
 
@@ -103,14 +118,42 @@ export async function callLogisticsLlm(messages, apiConfig, { signal } = {}) {
     const ctx = getStContext();
     const systemMsg = messages.find((m) => m.role === 'system')?.content || '';
     const userPrompt = messages.filter((m) => m.role !== 'system').map((m) => m.content).join('\n\n');
-    const reply = await ctx.generateRaw({
-      systemPrompt: systemMsg,
-      prompt: userPrompt,
-      quietToLoud: false,
-    });
-    signal?.throwIfAborted();
-    return String(reply ?? '');
+    let timer = null;
+    let onAbort = null;
+    try {
+      const guards = [
+        ctx.generateRaw({
+          systemPrompt: systemMsg,
+          prompt: userPrompt,
+          quietToLoud: false,
+        }),
+      ];
+      // Only enforce wall-clock timeout on st_current when explicitly requested (e.g. interactive 15s test button)
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        guards.push(new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            try { ctx.stopGeneration?.(); } catch { /* ignore */ }
+            reject(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`));
+          }, timeoutMs);
+        }));
+      }
+      if (signal) {
+        guards.push(new Promise((_, reject) => {
+          onAbort = () => reject(signal.reason || new Error('请求已取消'));
+          if (signal.aborted) onAbort();
+          else signal.addEventListener('abort', onAbort, { once: true });
+        }));
+      }
+      const reply = await Promise.race(guards);
+      signal?.throwIfAborted();
+      return String(reply ?? '');
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    }
   }
+
+  const httpTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 120000;
 
   const format = cfg.format || 'openai';
   const baseUrl = normalizeBaseUrl(cfg.baseUrl, format);
@@ -145,7 +188,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal } = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, signal });
+    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
     const parts = data?.candidates?.[0]?.content?.parts;
     if (!Array.isArray(parts)) throw new Error('Gemini 后勤接口未返回有效内容块');
@@ -175,7 +218,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal } = {}) {
         ...(system ? { system } : {}),
         messages: nonSystem,
       }),
-    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, signal });
+    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
     if (!Array.isArray(data?.content)) throw new Error('Claude 后勤接口未返回有效内容块');
     const text = data.content
@@ -199,7 +242,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal } = {}) {
       temperature,
       max_tokens: maxTokens,
     }),
-  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, signal });
+  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
   const content = data?.choices?.[0]?.message?.content;
   if (!content) throw new Error('后勤接口返回了空内容');
@@ -280,10 +323,14 @@ export async function fetchLogisticsModels(apiConfig) {
 }
 
 export async function testLogisticsConnection(apiConfig) {
+  const cfg = apiConfig || {};
+  if (cfg.source !== 'st_current' && !String(cfg.baseUrl ?? '').trim() && !String(cfg.apiKey ?? '').trim()) {
+    throw new Error('请先填写后勤接口的 API 地址 (Base URL) 与密钥 (API Key)');
+  }
   const reply = await callLogisticsLlm([
     { role: 'system', content: '只返回 JSON: {"ok":true}' },
     { role: 'user', content: '连接测试' },
-  ], apiConfig);
+  ], cfg, { timeoutMs: 15000 });
   return { ok: true, preview: reply.slice(0, 80) };
 }
 
@@ -301,7 +348,7 @@ export function l2Normalize(vec) {
   return vec.map((value) => (value / scale) / norm);
 }
 
-async function embedSingleBatch(texts, embeddingConfig, { signal } = {}) {
+async function embedSingleBatch(texts, embeddingConfig, { signal, timeoutMs = 60000 } = {}) {
   const cfg = embeddingConfig || {};
   const format = cfg.format || 'openai';
   const baseUrl = normalizeBaseUrl(cfg.baseUrl, format);
@@ -319,7 +366,7 @@ async function embedSingleBatch(texts, embeddingConfig, { signal } = {}) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ requests }),
-    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: 60000, signal });
+    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs, signal });
 
     const embeddings = Array.isArray(data?.embeddings)
       ? data.embeddings.map((e) => l2Normalize(e?.values))
@@ -341,7 +388,7 @@ async function embedSingleBatch(texts, embeddingConfig, { signal } = {}) {
       model,
       input: texts.map((t) => String(t || ' ')),
     }),
-  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: 60000, signal });
+  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs, signal });
 
   const list = Array.isArray(data?.data) ? [...data.data] : [];
   if (list.some((item) => item?.index != null)) {
@@ -358,13 +405,13 @@ async function embedSingleBatch(texts, embeddingConfig, { signal } = {}) {
   return embeddings;
 }
 
-export async function embedTexts(texts, embeddingConfig, { batchSize = 16, signal } = {}) {
+export async function embedTexts(texts, embeddingConfig, { batchSize = 32, signal, timeoutMs = 60000 } = {}) {
   if (!Array.isArray(texts) || texts.length === 0) return [];
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error('向量批次大小必须为正整数');
   const all = [];
   for (let i = 0; i < texts.length; i += batchSize) {
     const slice = texts.slice(i, i + batchSize);
-    const vecs = await embedSingleBatch(slice, embeddingConfig, { signal });
+    const vecs = await embedSingleBatch(slice, embeddingConfig, { signal, timeoutMs });
     if (all.length && vecs.some((vec) => vec.length !== all[0].length)) throw new Error('向量接口跨批次维度不一致');
     all.push(...vecs);
   }
@@ -372,7 +419,11 @@ export async function embedTexts(texts, embeddingConfig, { batchSize = 16, signa
 }
 
 export async function testEmbeddingConnection(embeddingConfig) {
-  const vecs = await embedTexts(['岁时记向量连接测试'], embeddingConfig);
+  const cfg = embeddingConfig || {};
+  if (!String(cfg.baseUrl ?? '').trim() && !String(cfg.apiKey ?? '').trim()) {
+    throw new Error('请先填写向量接口的 Base URL 与 API Key（若上方选了复用酒馆主连接，此处需单独填写）');
+  }
+  const vecs = await embedTexts(['岁时记向量连接测试'], cfg, { timeoutMs: 15000 });
   const dims = vecs[0]?.length || 0;
   if (!dims) throw new Error('未能获取有效向量维度');
   return { ok: true, dims };
@@ -382,7 +433,7 @@ export async function testEmbeddingConnection(embeddingConfig) {
  * Calls OpenAI/Cohere/SiliconFlow/Jina/vLLM/OneAPI compatible `/rerank` endpoint.
  * Returns `Array<{ index: number, score: number }>` sorted by score descending.
  */
-export async function rerankDocuments(query, documents, rerankConfig, { signal } = {}) {
+export async function rerankDocuments(query, documents, rerankConfig, { signal, timeoutMs = 25000 } = {}) {
   if (!Array.isArray(documents) || documents.length === 0) return [];
   const cfg = rerankConfig || {};
   const baseUrl = normalizeBaseUrl(cfg.baseUrl, 'openai');
@@ -405,7 +456,7 @@ export async function rerankDocuments(query, documents, rerankConfig, { signal }
       top_n: topN,
       return_documents: false,
     }),
-  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: 35000, signal });
+  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs, signal });
 
   const rawResults = Array.isArray(data?.results)
     ? data.results
@@ -430,10 +481,15 @@ export async function rerankDocuments(query, documents, rerankConfig, { signal }
 }
 
 export async function testRerankConnection(rerankConfig) {
+  const cfg = rerankConfig || {};
+  if (!String(cfg.baseUrl ?? '').trim() && !String(cfg.apiKey ?? '').trim()) {
+    throw new Error('请先填写重排接口的 Base URL 与 API Key（若上方选了复用酒馆主连接，此处需单独填写）');
+  }
   const ranked = await rerankDocuments(
     '破庙借伞',
     ['两人在客栈喝茶闲聊', '暴雨夜在破庙借出一把青竹油纸伞'],
-    { ...rerankConfig, topN: 2 },
+    { ...cfg, topN: 2 },
+    { timeoutMs: 15000 },
   );
   const top = ranked[0];
   if (!top) throw new Error('重排返回结果为空');

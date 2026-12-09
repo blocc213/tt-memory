@@ -15,6 +15,8 @@ import {
   l2Normalize,
   rerankDocuments,
   sortModelsByKind,
+  testEmbeddingConnection,
+  testRerankConnection,
 } from '../src/ai/llm-client.js';
 import {
   DEFAULT_GLOBAL_SETTINGS,
@@ -957,4 +959,30 @@ test('mid-term continuity seam bridge keeps latest 2 just-hidden episodes on zer
   assert.doesNotMatch(res.sections.episodes, /舱内闲坐/);
   // Output remains strictly chronological (#75-77 before #78-80)
   assert.ok(res.sections.episodes.indexOf('码头验牒') < res.sections.episodes.indexOf('登船入舱'));
+});
+
+test('testEmbeddingConnection & testRerankConnection fail fast on blank endpoint/key and timeout aborts hanging res.text() streams', async (t) => {
+  await assert.rejects(testEmbeddingConnection({ baseUrl: '', apiKey: '', model: 'BAAI/bge-m3' }), /Base URL/);
+  await assert.rejects(testRerankConnection({ baseUrl: '', apiKey: '', model: 'BAAI/bge-reranker-v2-m3' }), /Base URL/);
+
+  // Simulate tt-server streamResponse where fetch() resolves headers immediately, but res.text() hangs indefinitely
+  let onTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn) => { onTimeout = fn; return 999; });
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    status: 200,
+    text: () => new Promise(() => {}), // never resolves!
+  }));
+
+  const pending = testRerankConnection({
+    baseUrl: 'https://api.example.test/v1',
+    apiKey: 'sk-test',
+    model: 'bge-reranker',
+    useTtProxy: false,
+  });
+  // Yield one microtask so fetch() resolves and reaches `await Promise.race([res.text(), abortRace])`
+  await Promise.resolve();
+  onTimeout();
+  await assert.rejects(pending, /请求超时/);
 });

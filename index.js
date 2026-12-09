@@ -846,12 +846,17 @@ class TtMemoryController {
     }
   }
 
-  async updateSettings(nextSettings) {
+  async updateSettings(nextSettings, { awaitGraphSync = false } = {}) {
     this.settings = await saveGlobalSettings(nextSettings);
     this.recallCoordinator.invalidate();
     if (this.ledger) {
-      await this.syncGraphQuietly();
       await this.applyAutoHideNow();
+      if (awaitGraphSync) {
+        await this.syncGraphQuietly();
+      } else {
+        // Never block interactive UI Test/Save buttons on multi-batch full-archive embedding rebuilds!
+        void this.syncGraphQuietly();
+      }
     }
   }
 

@@ -154,3 +154,24 @@ test('importLedgerBackup rejects malformed wrapper objects, stale epochs, and le
   assert.equal(controller.ledger.episodes[0].title, '保留事件');
   assert.equal(controller.ledger.lastExtractedTurn, 1);
 });
+
+test('embedding and reranker test buttons never hang waiting on background full-archive vector indexing', async () => {
+  let backgroundSyncFinished = false;
+  const neverEndingGraphSync = new Promise(() => {}); // simulates 500-floor background embedding queue
+  const { ui, click } = toolsFixture({
+    testEmbeddingDraft: async () => ({ ok: true, dims: 1024 }),
+    testRerankDraft: async () => ({ ok: true, topIndex: 1, topScore: 0.93 }),
+    updateSettings: async () => {
+      // Mirrors controller.updateSettings firing `void this.syncGraphQuietly()` without awaiting it
+      void neverEndingGraphSync.then(() => { backgroundSyncFinished = true; });
+    },
+  });
+
+  await click('#ttm-emb-test');
+  assert.equal(backgroundSyncFinished, false);
+  assert.match(ui.statusMessage, /向量接口连接成功.*1024/);
+
+  await click('#ttm-rerank-test');
+  assert.equal(backgroundSyncFinished, false);
+  assert.match(ui.statusMessage, /重排接口连接成功.*0\.93/);
+});
