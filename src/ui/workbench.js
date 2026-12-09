@@ -33,8 +33,10 @@ export class MemoryWorkbenchUI {
     this.episodeFilter = 'all'; // 'all' | 'pinned' | 'hooks'
     this.editingEpisodeId = null;
     this.backfillState = { running: false, text: '' };
+    this.fetchedModels = { chat: [], embedding: [], rerank: [] };
     this.statusMessage = '';
     this.overlay = null;
+    this.settingsDraft = null;
   }
 
   mountMenuTriggers() {
@@ -73,8 +75,13 @@ export class MemoryWorkbenchUI {
         container.appendChild(card);
         card.querySelector('#ttm-open-workbench-btn')?.addEventListener('click', () => this.open());
         card.querySelector('#ttm-quick-extract-btn')?.addEventListener('click', async () => {
-          await this.ctrl.manualExtractNow();
-          this.refreshIfOpen();
+          try {
+            await this.ctrl.manualExtractNow();
+            this.refreshIfOpen();
+          } catch (err) {
+            this.open();
+            this.setStatus(`记账失败：${err.message}`);
+          }
         });
       }
     }
@@ -325,9 +332,11 @@ export class MemoryWorkbenchUI {
     });
 
     container.querySelector('#ttm-add-roster')?.addEventListener('click', () => {
-      ledger.scene.presentRoster = ledger.scene.presentRoster || [];
-      ledger.scene.presentRoster.push({ name: '', attire: '', status: '' });
-      this.render();
+      const row = document.createElement('div');
+      row.className = 'ttm-row-3';
+      row.innerHTML = '<input type="text" class="ttm-r-name" placeholder="人名"><input type="text" class="ttm-r-attire" placeholder="当前衣着/外貌"><div style="display:flex;gap:6px;"><input type="text" class="ttm-r-status" placeholder="当前状态/伤势/动作"><button type="button" class="ttm-btn ttm-btn-sm ttm-btn-danger">删</button></div>';
+      row.querySelector('button').addEventListener('click', () => row.remove());
+      container.querySelector('#ttm-roster-list').appendChild(row);
     });
 
     container.querySelectorAll('.ttm-del-roster').forEach((btn) => {
@@ -582,13 +591,13 @@ export class MemoryWorkbenchUI {
             <span>人物核心画像</span>
             <input type="text" id="ttm-dos-sum" value="${esc(dossier.summary)}" placeholder="一句话人物性格与近期处境">
           </label>
-          <label class="ttm-field">
+          <div class="ttm-field">
             <span>标签（逗号分隔）</span>
             <div style="display:flex;gap:6px;">
               <input type="text" id="ttm-dos-tags" style="flex:1" value="${esc((dossier.tags || []).join(', '))}">
               <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-dos-save">保存档案</button>
             </div>
-          </label>
+          </div>
         </div>
         <div class="ttm-fact-list">
           ${allPersonFacts.map((f) => `
@@ -815,8 +824,7 @@ export class MemoryWorkbenchUI {
           .map((s) => s.trim())
           .filter(Boolean);
         ep.hook = container.querySelector('#ttm-ed-hook').value.trim();
-        // Force re-index of edited episode node
-        delete ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+        // Keep the old node ID so sync can remove its obsolete text/vector and edges.
         ledger.indexMeta.dirty = true;
         this.editingEpisodeId = null;
         await this.ctrl.persistAndSyncGraph();
@@ -835,10 +843,21 @@ export class MemoryWorkbenchUI {
     });
   }
 
+  renderModelSelectHtml(selectId, list, currentModel) {
+    if (!Array.isArray(list) || list.length === 0) return '';
+    return `
+      <select id="${selectId}" class="ttm-model-picker" style="margin-top:5px;">
+        <option value="">▼ 已拉取 ${list.length} 个模型，点击此处展开选择...</option>
+        ${list.map((m) => `<option value="${esc(m)}" ${m === currentModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+      </select>
+    `;
+  }
+
   renderToolsTab(container) {
-    const settings = this.ctrl.settings;
+    const settings = this.settingsDraft || this.ctrl.settings;
     const logi = settings.logisticsApi;
     const emb = settings.embeddingApi;
+    const rerank = settings.rerankApi || {};
     const lastPreview = this.ctrl.recallCoordinator.lastCommit;
 
     container.innerHTML = `
@@ -851,41 +870,41 @@ export class MemoryWorkbenchUI {
           </label>
         </div>
         <div class="ttm-grid-3">
-          <label class="ttm-field">
+          <div class="ttm-field">
             <span>连接来源</span>
             <select id="ttm-logi-source">
               <option value="custom" ${logi.source === 'custom' ? 'selected' : ''}>独立自定义 API (推荐便宜快模型)</option>
               <option value="st_current" ${logi.source === 'st_current' ? 'selected' : ''}>直接复用酒馆当前主连接</option>
             </select>
-          </label>
-          <label class="ttm-field">
+          </div>
+          <div class="ttm-field">
             <span>接口协议格式</span>
             <select id="ttm-logi-format">
               <option value="openai" ${logi.format === 'openai' ? 'selected' : ''}>OpenAI 兼容 (DeepSeek/硅基/各类中转)</option>
               <option value="gemini" ${logi.format === 'gemini' ? 'selected' : ''}>Google Gemini 原生</option>
               <option value="claude" ${logi.format === 'claude' ? 'selected' : ''}>Anthropic Claude 原生</option>
             </select>
-          </label>
+          </div>
           <label class="ttm-field-inline" style="align-self:end;padding-bottom:6px;">
             <input type="checkbox" id="ttm-logi-proxy" ${logi.useTtProxy !== false ? 'checked' : ''}>
             <span>走 tt-server 后端代理（免跨域报错）</span>
           </label>
-          <label class="ttm-field">
+          <div class="ttm-field">
             <span>API 地址 (Base URL)</span>
             <input type="text" id="ttm-logi-url" placeholder="如 https://api.siliconflow.cn/v1" value="${esc(logi.baseUrl)}">
-          </label>
-          <label class="ttm-field">
+          </div>
+          <div class="ttm-field">
             <span>API 密钥 (Key)</span>
             <input type="password" id="ttm-logi-key" placeholder="sk-..." value="${esc(logi.apiKey)}">
-          </label>
-          <label class="ttm-field">
-            <span>模型名称</span>
+          </div>
+          <div class="ttm-field">
+            <span>小秘书模型名称（可手填，或点拉取后在下拉框选）</span>
             <div style="display:flex;gap:6px;">
-              <input type="text" id="ttm-logi-model" list="ttm-logi-model-list" style="flex:1" placeholder="如 gemini-2.5-flash / deepseek-chat" value="${esc(logi.model)}">
-              <datalist id="ttm-logi-model-list"></datalist>
-              <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-logi-fetch-models" title="拉取模型列表">拉取</button>
+              <input type="text" id="ttm-logi-model" style="flex:1" placeholder="如 gemini-2.5-flash / deepseek-chat" value="${esc(logi.model)}">
+              <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-logi-fetch-models">🔄 拉取模型</button>
             </div>
-          </label>
+            ${this.renderModelSelectHtml('ttm-logi-model-select', this.fetchedModels.chat, logi.model)}
+          </div>
         </div>
         <div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end;">
           <button type="button" class="ttm-btn" id="ttm-logi-test">⚡ 测试小秘书连接</button>
@@ -895,38 +914,73 @@ export class MemoryWorkbenchUI {
 
       <section class="ttm-card">
         <div class="ttm-card-header">
-          <h3>🧭 可选增强：语义向量 Embedding API（不填也能用，填了开启满血语义联想）</h3>
+          <h3>🧭 可选增强 1：语义向量 Embedding API（不填也能用，填了开启语义联想）</h3>
           <label class="ttm-field-inline">
             <input type="checkbox" id="ttm-emb-enabled" ${emb.enabled ? 'checked' : ''}>
             <span>开启语义向量检索 ${emb.dims > 0 ? `(当前维度: ${emb.dims})` : ''}</span>
           </label>
         </div>
         <div class="ttm-grid-3">
-          <label class="ttm-field">
+          <div class="ttm-field">
             <span>向量接口格式</span>
             <select id="ttm-emb-format">
               <option value="openai" ${emb.format === 'openai' ? 'selected' : ''}>OpenAI 兼容 (硅基 bge-m3 / Qwen3 等)</option>
               <option value="gemini" ${emb.format === 'gemini' ? 'selected' : ''}>Google Gemini Embedding</option>
             </select>
-          </label>
-          <label class="ttm-field">
-            <span>向量 Base URL</span>
-            <input type="text" id="ttm-emb-url" placeholder="如 https://api.siliconflow.cn/v1" value="${esc(emb.baseUrl)}">
-          </label>
-          <label class="ttm-field">
-            <span>向量 API Key</span>
-            <input type="password" id="ttm-emb-key" placeholder="留空则复用上方小秘书 Key" value="${esc(emb.apiKey)}">
-          </label>
-          <label class="ttm-field">
+          </div>
+          <div class="ttm-field">
+            <span>向量 Base URL（留空复用上方小秘书地址）</span>
+            <input type="text" id="ttm-emb-url" placeholder="留空自动复用上方地址" value="${esc(emb.baseUrl)}">
+          </div>
+          <div class="ttm-field">
+            <span>向量 API Key（留空复用上方小秘书 Key）</span>
+            <input type="password" id="ttm-emb-key" placeholder="留空自动复用上方 Key" value="${esc(emb.apiKey)}">
+          </div>
+          <div class="ttm-field">
             <span>向量模型名称</span>
-            <input type="text" id="ttm-emb-model" placeholder="如 BAAI/bge-m3 或 text-embedding-004" value="${esc(emb.model)}">
-          </label>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="ttm-emb-model" style="flex:1" placeholder="如 BAAI/bge-m3 或 Qwen/Qwen3-Embedding-8B" value="${esc(emb.model)}">
+              <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-emb-fetch-models">🔄 拉取模型</button>
+            </div>
+            ${this.renderModelSelectHtml('ttm-emb-model-select', this.fetchedModels.embedding, emb.model)}
+          </div>
           <div class="ttm-field" style="justify-content:flex-end;">
             <button type="button" class="ttm-btn" id="ttm-emb-test">⚡ 测试并自动识别向量维度</button>
           </div>
           <div class="ttm-field" style="justify-content:flex-end;">
             <button type="button" class="ttm-btn" id="ttm-emb-rebuild">🔁 一键重建当前存档向量索引</button>
           </div>
+        </div>
+      </section>
+
+      <section class="ttm-card">
+        <div class="ttm-card-header">
+          <h3>🎯 可选增强 2：精排 Reranker API（千楼长聊强烈推荐，把粗筛候选二次精挑防跑偏）</h3>
+          <label class="ttm-field-inline">
+            <input type="checkbox" id="ttm-rerank-enabled" ${rerank.enabled ? 'checked' : ''}>
+            <span>开启 Reranker 二次精排</span>
+          </label>
+        </div>
+        <div class="ttm-grid-3">
+          <div class="ttm-field">
+            <span>重排 Base URL（留空复用向量/小秘书地址）</span>
+            <input type="text" id="ttm-rerank-url" placeholder="如 https://api.siliconflow.cn/v1" value="${esc(rerank.baseUrl)}">
+          </div>
+          <div class="ttm-field">
+            <span>重排 API Key（留空复用向量/小秘书 Key）</span>
+            <input type="password" id="ttm-rerank-key" placeholder="留空自动复用上方 Key" value="${esc(rerank.apiKey)}">
+          </div>
+          <div class="ttm-field">
+            <span>重排模型名称</span>
+            <div style="display:flex;gap:6px;">
+              <input type="text" id="ttm-rerank-model" style="flex:1" placeholder="如 BAAI/bge-reranker-v2-m3" value="${esc(rerank.model)}">
+              <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-rerank-fetch-models">🔄 拉取模型</button>
+            </div>
+            ${this.renderModelSelectHtml('ttm-rerank-model-select', this.fetchedModels.rerank, rerank.model)}
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px;justify-content:flex-end;">
+          <button type="button" class="ttm-btn" id="ttm-rerank-test">⚡ 测试重排连接</button>
         </div>
       </section>
 
@@ -958,8 +1012,14 @@ export class MemoryWorkbenchUI {
     `;
 
     const collectDraftSettings = () => {
+      const useProxy = container.querySelector('#ttm-logi-proxy').checked;
+      const logiUrl = container.querySelector('#ttm-logi-url').value.trim();
       const logiKey = container.querySelector('#ttm-logi-key').value.trim();
-      const embKeyRaw = container.querySelector('#ttm-emb-key').value.trim();
+      const embUrl = container.querySelector('#ttm-emb-url').value.trim() || logiUrl;
+      const embKey = container.querySelector('#ttm-emb-key').value.trim() || logiKey;
+      const rerankUrl = container.querySelector('#ttm-rerank-url').value.trim() || embUrl || logiUrl;
+      const rerankKey = container.querySelector('#ttm-rerank-key').value.trim() || embKey || logiKey;
+
       return {
         ...settings,
         enabled: container.querySelector('#ttm-global-enabled').checked,
@@ -967,8 +1027,8 @@ export class MemoryWorkbenchUI {
           ...settings.logisticsApi,
           source: container.querySelector('#ttm-logi-source').value,
           format: container.querySelector('#ttm-logi-format').value,
-          useTtProxy: container.querySelector('#ttm-logi-proxy').checked,
-          baseUrl: container.querySelector('#ttm-logi-url').value.trim(),
+          useTtProxy: useProxy,
+          baseUrl: logiUrl,
           apiKey: logiKey,
           model: container.querySelector('#ttm-logi-model').value.trim(),
         },
@@ -976,27 +1036,89 @@ export class MemoryWorkbenchUI {
           ...settings.embeddingApi,
           enabled: container.querySelector('#ttm-emb-enabled').checked,
           format: container.querySelector('#ttm-emb-format').value,
-          useTtProxy: container.querySelector('#ttm-logi-proxy').checked,
-          baseUrl: container.querySelector('#ttm-emb-url').value.trim() || container.querySelector('#ttm-logi-url').value.trim(),
-          apiKey: embKeyRaw || logiKey,
+          useTtProxy: useProxy,
+          baseUrl: embUrl,
+          apiKey: embKey,
           model: container.querySelector('#ttm-emb-model').value.trim(),
+        },
+        rerankApi: {
+          ...(settings.rerankApi || {}),
+          enabled: container.querySelector('#ttm-rerank-enabled').checked,
+          format: 'openai',
+          useTtProxy: useProxy,
+          baseUrl: rerankUrl,
+          apiKey: rerankKey,
+          model: container.querySelector('#ttm-rerank-model').value.trim(),
         },
       };
     };
 
+    // Drafts must never change the live generation connection before Save succeeds.
+    const applyDraftBackToSettingsMemory = (draft) => {
+      this.settingsDraft = draft;
+    };
+
+    const bindModelSelect = (selectId, inputId) => {
+      const sel = container.querySelector(selectId);
+      const inp = container.querySelector(inputId);
+      sel?.addEventListener('change', () => {
+        if (sel.value && inp) {
+          inp.value = sel.value;
+        }
+      });
+    };
+    bindModelSelect('#ttm-logi-model-select', '#ttm-logi-model');
+    bindModelSelect('#ttm-emb-model-select', '#ttm-emb-model');
+    bindModelSelect('#ttm-rerank-model-select', '#ttm-rerank-model');
+
     container.querySelector('#ttm-logi-fetch-models')?.addEventListener('click', async () => {
       const draft = collectDraftSettings();
-      this.setStatus('正在拉取模型列表...');
+      applyDraftBackToSettingsMemory(draft);
+      this.setStatus('正在拉取小秘书模型列表...');
       try {
-        const models = await this.ctrl.fetchModelsForDraft(draft.logisticsApi);
-        const datalist = container.querySelector('#ttm-logi-model-list');
-        datalist.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join('');
-        if (models[0] && !container.querySelector('#ttm-logi-model').value) {
-          container.querySelector('#ttm-logi-model').value = models[0];
+        const models = await this.ctrl.fetchModelsForDraft(draft.logisticsApi, 'chat');
+        this.fetchedModels.chat = models;
+        if (models[0] && !draft.logisticsApi.model) {
+          draft.logisticsApi.model = models[0];
         }
-        this.setStatus(`成功拉取 ${models.length} 个模型，可在模型输入框下拉选择`);
+        this.setStatus(`成功拉取 ${models.length} 个模型，请点击模型输入框下方的下拉列表选择`);
+        this.render();
       } catch (err) {
-        this.setStatus(`拉取模型失败：${err.message}`);
+        this.setStatus(`拉取小秘书模型失败：${err.message}`);
+      }
+    });
+
+    container.querySelector('#ttm-emb-fetch-models')?.addEventListener('click', async () => {
+      const draft = collectDraftSettings();
+      applyDraftBackToSettingsMemory(draft);
+      this.setStatus('正在拉取向量 Embedding 模型列表...');
+      try {
+        const models = await this.ctrl.fetchModelsForDraft(draft.embeddingApi, 'embedding');
+        this.fetchedModels.embedding = models;
+        if (models[0] && !draft.embeddingApi.model) {
+          draft.embeddingApi.model = models[0];
+        }
+        this.setStatus(`成功拉取 ${models.length} 个模型（向量模型已自动置顶），请在下方下拉框选择`);
+        this.render();
+      } catch (err) {
+        this.setStatus(`拉取向量模型失败：${err.message}`);
+      }
+    });
+
+    container.querySelector('#ttm-rerank-fetch-models')?.addEventListener('click', async () => {
+      const draft = collectDraftSettings();
+      applyDraftBackToSettingsMemory(draft);
+      this.setStatus('正在拉取重排 Reranker 模型列表...');
+      try {
+        const models = await this.ctrl.fetchModelsForDraft(draft.rerankApi, 'rerank');
+        this.fetchedModels.rerank = models;
+        if (models[0] && !draft.rerankApi.model) {
+          draft.rerankApi.model = models[0];
+        }
+        this.setStatus(`成功拉取 ${models.length} 个模型（Rerank 模型已自动置顶），请在下方下拉框选择`);
+        this.render();
+      } catch (err) {
+        this.setStatus(`拉取重排模型失败：${err.message}`);
       }
     });
 
@@ -1019,6 +1141,7 @@ export class MemoryWorkbenchUI {
         draft.embeddingApi.dims = res.dims;
         draft.embeddingApi.enabled = true;
         await this.ctrl.updateSettings(draft);
+        this.settingsDraft = null;
         this.setStatus(`向量接口连接成功！已自动锁定维度 ${res.dims} 并保存配置`);
         this.render();
       } catch (err) {
@@ -1026,21 +1149,38 @@ export class MemoryWorkbenchUI {
       }
     });
 
+    container.querySelector('#ttm-rerank-test')?.addEventListener('click', async () => {
+      const draft = collectDraftSettings();
+      this.setStatus('正在测试重排 Reranker 接口...');
+      try {
+        const res = await this.ctrl.testRerankDraft(draft.rerankApi);
+        draft.rerankApi.enabled = true;
+        await this.ctrl.updateSettings(draft);
+        this.settingsDraft = null;
+        this.setStatus(`重排接口连接成功！（测试相关性得分 ${res.topScore}，已自动开启并保存）`);
+        this.render();
+      } catch (err) {
+        this.setStatus(`重排连接失败：${err.message}`);
+      }
+    });
+
     container.querySelector('#ttm-save-api')?.addEventListener('click', async () => {
       const draft = collectDraftSettings();
-      if (draft.embeddingApi.enabled && !draft.embeddingApi.dims) {
-        this.setStatus('正在校验向量维度...');
-        try {
+      try {
+        const previous = this.ctrl.settings.embeddingApi;
+        const profileChanged = ['baseUrl', 'model', 'format'].some((key) => previous[key] !== draft.embeddingApi[key]);
+        if (draft.embeddingApi.enabled && (!draft.embeddingApi.dims || profileChanged)) {
+          this.setStatus('正在校验向量维度...');
           const res = await this.ctrl.testEmbeddingDraft(draft.embeddingApi);
           draft.embeddingApi.dims = res.dims;
-        } catch (err) {
-          this.setStatus(`向量接口校验未通过（已暂存其他设置）：${err.message}`);
-          draft.embeddingApi.enabled = false;
         }
+        await this.ctrl.updateSettings(draft);
+        this.settingsDraft = null;
+        this.setStatus('API 配置已全局保存');
+        this.render();
+      } catch (err) {
+        this.setStatus(`API 配置未保存：${err.message}`);
       }
-      await this.ctrl.updateSettings(draft);
-      this.setStatus('API 配置已全局保存');
-      this.render();
     });
 
     container.querySelector('#ttm-emb-rebuild')?.addEventListener('click', async () => {

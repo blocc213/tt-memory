@@ -1,11 +1,10 @@
 // Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
-import { embedTexts } from '../ai/llm-client.js';
+import { embedTexts, rerankDocuments } from '../ai/llm-client.js';
 import { isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection } from '../core/prompt-assembler.js';
 import {
-  getEffectiveAutoHide,
   getEffectiveKeepVisible,
   resolveCanonicalName,
 } from '../core/state.js';
@@ -90,6 +89,15 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   };
 }
 
+function canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) {
+  if (!ep || (ep.endTurn ?? ep.startTurn) > currentTurn) return false;
+  for (let turn = ep.startTurn; chat && turn <= (ep.endTurn ?? ep.startTurn); turn++) {
+    if (isUserManuallyHidden(chat[turn])) return false;
+  }
+  const isHiddenFloor = Boolean(chat?.[ep.startTurn]?.is_system);
+  return isHiddenFloor || ep.pinned || Boolean(ep.hook && !ep.hookResolved) || ep.startTurn < visibleStartTurn;
+}
+
 /**
  * Fast local associative scorer (entity match + CJK bigram + 1-hop entity/concept diffusion)
  * acting both as zero-API recall engine and RRF partner to TriviumDB's Rust searchAdvanced.
@@ -97,17 +105,10 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
 export function scoreEpisodesLocally(ledger, queryInfo, {
   currentTurn,
   visibleStartTurn,
+  chat = null,
   topK = 8,
 }) {
-  const candidates = (ledger.episodes || []).filter((ep) => {
-    if (!ep || ep.startTurn > currentTurn) return false;
-    // Skip episodes whose entire span is already sitting verbatim in visible recent chat,
-    // unless pinned or carrying an unresolved hook.
-    if (!ep.pinned && !(ep.hook && !ep.hookResolved) && ep.startTurn >= visibleStartTurn) {
-      return false;
-    }
-    return true;
-  });
+  const candidates = (ledger.episodes || []).filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
 
   if (candidates.length === 0) return [];
 
@@ -194,18 +195,23 @@ export async function recallRelevantEpisodes({
   currentTurn,
   settings,
   topK = 6,
+  rerankFn = rerankDocuments,
 }) {
-  const autoHide = getEffectiveAutoHide(ledger, settings);
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
-  const visibleStartTurn = autoHide && ledger.lastExtractedTurn >= 0
-    ? Math.max(0, ledger.lastExtractedTurn - keepVisible + 1)
-    : Math.max(0, currentTurn - keepVisible + 1);
+  // Only skip echoing episodes from the immediate unhidden recent tail (last ~6 turns)
+  // unless the floor was already auto-hidden (`is_system === true`).
+  const immediateTailWindow = Math.min(keepVisible, 6);
+  const visibleStartTurn = Math.max(0, currentTurn - immediateTailWindow + 1);
+  const candidateLimit = settings.rerankApi?.enabled && settings.rerankApi?.model
+    ? Math.max(18, topK * 3)
+    : Math.max(topK * 2, 10);
 
   const queryInfo = buildRecallQuery(chat, ledger, currentTurn);
   const localHits = scoreEpisodesLocally(ledger, queryInfo, {
     currentTurn,
     visibleStartTurn,
-    topK: topK * 2,
+    chat,
+    topK: candidateLimit,
   });
 
   let dbEpisodeIds = [];
@@ -213,13 +219,17 @@ export async function recallRelevantEpisodes({
     try {
       let queryVec = null;
       if (settings.embeddingApi?.enabled && settings.embeddingApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
-        const vecs = await embedTexts([queryInfo.augmentedQueryText], settings.embeddingApi);
-        if (vecs[0]?.length === db.dim) queryVec = vecs[0];
+        try {
+          const vecs = await embedTexts([queryInfo.augmentedQueryText], settings.embeddingApi);
+          if (vecs[0]?.length === db.dim) queryVec = vecs[0];
+        } catch (err) {
+          console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
+        }
       }
 
       const adv = await db.searchAdvanced(queryVec, {
         queryText: queryInfo.augmentedQueryText.slice(0, 600),
-        topK: topK * 3,
+        topK: candidateLimit,
         recallK: Math.max(24, topK * 6),
         rerankK: Math.max(16, topK * 4),
         expandDepth: 2,
@@ -234,9 +244,9 @@ export async function recallRelevantEpisodes({
         },
       });
 
-      dbEpisodeIds = (adv?.hits || [])
+      dbEpisodeIds = [...new Set((Array.isArray(adv?.hits) ? adv.hits : [])
         .map((h) => h?.payload?.epId)
-        .filter(Boolean);
+        .filter(Boolean))];
     } catch (err) {
       console.warn('[TT-Memory] TriviumDB searchAdvanced fallback to local recall:', err?.message || err);
     }
@@ -249,8 +259,7 @@ export async function recallRelevantEpisodes({
 
   dbEpisodeIds.forEach((id, rank) => {
     const ep = epById.get(id);
-    if (!ep || ep.startTurn > currentTurn) return;
-    if (!ep.pinned && !(ep.hook && !ep.hookResolved) && ep.startTurn >= visibleStartTurn) return;
+    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) return;
     rrfScores.set(id, (rrfScores.get(id) || 0) + 1.15 / (K + rank + 1));
   });
 
@@ -258,14 +267,59 @@ export async function recallRelevantEpisodes({
     rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 1.0 / (K + rank + 1));
   });
 
-  const fused = Array.from(rrfScores.entries())
+  const rrfCandidates = Array.from(rrfScores.entries())
     .sort((a, b) => b[1] - a[1])
-    .slice(0, topK)
+    .slice(0, candidateLimit)
     .map(([id]) => epById.get(id))
     .filter(Boolean);
 
+  let finalEpisodes = rrfCandidates.slice(0, topK);
+
+  if (
+    settings.rerankApi?.enabled
+    && settings.rerankApi?.model
+    && rrfCandidates.length > 1
+    && typeof rerankFn === 'function'
+  ) {
+    try {
+      const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
+      const docs = rrfCandidates.map((ep) => [
+        ep.title ? `《${ep.title}》` : '',
+        ep.summary,
+        ...(ep.quotes || []).map((q) => `「${q}」`),
+        ep.hook && !ep.hookResolved ? `伏笔：${ep.hook}` : '',
+      ].filter(Boolean).join(' '));
+
+      const minScore = Number.isFinite(Number(settings.rerankApi.minScore))
+        ? Number(settings.rerankApi.minScore)
+        : 0.05;
+      const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(settings.rerankApi.topN)) || topK));
+      const ranked = await rerankFn(rerankQuery, docs, {
+        ...settings.rerankApi,
+        topN: desiredTop,
+      });
+
+      const seen = new Set();
+      const valid = ranked
+        .filter((r) => Number.isInteger(r?.index) && r.index >= 0 && r.index < rrfCandidates.length && Number.isFinite(r.score))
+        .sort((a, b) => b.score - a.score)
+        .filter((r) => {
+          if (seen.has(r.index)) return false;
+          seen.add(r.index);
+          return true;
+        });
+      if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
+      finalEpisodes = valid
+        .filter((r) => r.score >= minScore)
+        .slice(0, desiredTop)
+        .map((r) => rrfCandidates[r.index]);
+    } catch (err) {
+      console.warn('[TT-Memory] Rerank failed, falling back to RRF ranking:', err?.message || err);
+    }
+  }
+
   return {
-    episodes: fused,
+    episodes: finalEpisodes,
     focusEntities: queryInfo.focusEntities,
     visibleStartTurn,
     queryPreview: queryInfo.augmentedQueryText.slice(0, 200),
@@ -302,6 +356,8 @@ export class RecallCoordinator {
   constructor() {
     this.inflightPrefetch = null;
     this.lastCommit = null; // { signature, text, tokens, depth, episodes, focusEntities, timestamp }
+    this.revision = 0;
+    this.requestId = 0;
   }
 
   buildTurnSignature(stableId, currentTurn, ledger) {
@@ -309,21 +365,25 @@ export class RecallCoordinator {
   }
 
   invalidate() {
+    this.revision++;
+    this.requestId++;
     this.inflightPrefetch = null;
     this.lastCommit = null;
   }
 
   startPrefetch(params) {
     const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger);
-    if (this.lastCommit?.signature === sig) return;
-    this.inflightPrefetch = {
-      signature: sig,
-      promise: this.executeRecall(params, sig).finally(() => {
-        if (this.inflightPrefetch?.signature === sig) {
-          this.inflightPrefetch = null;
-        }
-      }),
-    };
+    if (this.lastCommit?.signature === sig || this.inflightPrefetch?.signature === sig) return;
+    const pending = { signature: sig, promise: null };
+    pending.promise = this.executeRecall(params, sig)
+      .catch((err) => {
+        console.warn('[TT-Memory] Recall prefetch failed:', err?.message || err);
+        return null;
+      })
+      .finally(() => {
+        if (this.inflightPrefetch === pending) this.inflightPrefetch = null;
+      });
+    this.inflightPrefetch = pending;
   }
 
   async executeRecall({
@@ -335,6 +395,8 @@ export class RecallCoordinator {
     settings,
   }, signature = null) {
     const sig = signature || this.buildTurnSignature(stableId, currentTurn, ledger);
+    const revision = this.revision;
+    const requestId = ++this.requestId;
 
     const recalled = await recallRelevantEpisodes({
       db,
@@ -350,6 +412,7 @@ export class RecallCoordinator {
       focusEntities: recalled.focusEntities,
       currentTurn,
       settings,
+      chat,
     });
 
     const depth = computeInjectionDepth(chat, ledger, settings);
@@ -363,27 +426,34 @@ export class RecallCoordinator {
       focusEntities: recalled.focusEntities,
       timestamp: Date.now(),
     };
-    this.lastCommit = result;
+    if (this.revision === revision && this.requestId === requestId) this.lastCommit = result;
     return result;
   }
 
   async prepareForGeneration(params, generationType = '') {
     const { stableId, ledger, currentTurn, settings, setPromptFn } = params;
     if (!settings?.enabled || !ledger) {
+      this.invalidate();
       setPromptFn?.('');
       return null;
     }
 
     const sig = this.buildTurnSignature(stableId, currentTurn, ledger);
-    const isReuseEligible = ['swipe', 'continue', 'regenerate'].includes(String(generationType || '').toLowerCase());
+    const revision = this.revision;
 
     let result = null;
-    if ((isReuseEligible || this.lastCommit?.signature === sig) && this.lastCommit?.signature === sig) {
+    if (this.lastCommit?.signature === sig) {
       result = this.lastCommit;
     } else if (this.inflightPrefetch?.signature === sig) {
       result = await this.inflightPrefetch.promise;
     } else {
-      result = await this.executeRecall(params, sig);
+      this.startPrefetch(params);
+      result = await this.inflightPrefetch.promise;
+    }
+    if (this.revision !== revision || (result && result !== this.lastCommit)) return null;
+    if (!result) {
+      setPromptFn?.('');
+      return null;
     }
 
     setPromptFn?.(

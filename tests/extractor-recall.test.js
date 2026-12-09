@@ -3,8 +3,17 @@ import assert from 'node:assert/strict';
 
 import {
   buildExtractionMessages,
+  extractRangeIntoLedger,
   parseExtractionResponse,
 } from '../src/ai/extractor.js';
+import {
+  callLogisticsLlm,
+  embedTexts,
+  fetchModelList,
+  l2Normalize,
+  rerankDocuments,
+  sortModelsByKind,
+} from '../src/ai/llm-client.js';
 import {
   DEFAULT_GLOBAL_SETTINGS,
   applyExtractionBatch,
@@ -13,9 +22,66 @@ import {
 import { TriviumMemoryGraph } from '../src/host/tt-host.js';
 import {
   RecallCoordinator,
+  buildRecallQuery,
   recallRelevantEpisodes,
 } from '../src/recall/recall-engine.js';
 import { buildGraphData } from '../src/ui/relation-graph.js';
+
+function createMockGraphDbApi() {
+  const databases = new Map();
+  let nextId = 1;
+  let failure = null;
+  const failIfRequested = (method) => {
+    if (failure === method) {
+      failure = null;
+      throw new Error(`mock ${method} failure`);
+    }
+  };
+  return {
+    databases,
+    failOn(method) { failure = method; },
+    api: {
+      async open(namespace, options) {
+        let nodes = databases.get(namespace);
+        if (!nodes) databases.set(namespace, nodes = new Map());
+        return {
+          namespace,
+          dim: options.dim || 1,
+          async insert(vector, payload) {
+            const id = nextId++;
+            nodes.set(id, { id, vector, payload, edges: [], text: '' });
+            return id;
+          },
+          async get(id) { return nodes.get(id) || null; },
+          async query() {
+            return { type: 'query', rows: [...nodes.values()].map((node) => ({ n: { type: 'node', value: node } })) };
+          },
+          async delete(id) {
+            nodes.delete(id);
+            for (const node of nodes.values()) node.edges = node.edges.filter((edge) => edge.targetId !== id);
+          },
+          async indexText(id, text) {
+            failIfRequested('indexText');
+            const node = nodes.get(id);
+            if (node) node.text += ` ${text}`;
+          },
+          async indexKeyword(id, keyword) {
+            const node = nodes.get(id);
+            if (node) node.text += ` ${keyword}`;
+          },
+          async link(sourceId, targetId, label, weight) {
+            failIfRequested('link');
+            const node = nodes.get(sourceId);
+            if (node) node.edges.push({ targetId, label, weight });
+          },
+          async buildTextIndex() { failIfRequested('buildTextIndex'); },
+          async flush() {},
+          async close() {},
+        };
+      },
+    },
+  };
+}
 
 test('parseExtractionResponse strips <think> reasoning tags, trailing commas, and clamps floor bounds', () => {
   const raw = `<think>先分析一下这段对话，沈清秋把折扇递给了洛冰河...</think>
@@ -124,6 +190,9 @@ test('hybrid associative recall bridges 300+ floor distant episodes & skips alre
           const n = nodes.get(id);
           if (n && patch?.$set) Object.assign(n.payload, patch.$set);
         },
+        async query() {
+          return { type: 'query', rows: [...nodes.values()].map((n) => ({ n: { type: 'node', value: n } })) };
+        },
         async delete(id) { nodes.delete(id); },
         async indexText(id, text) { const n = nodes.get(id); if (n) n.text += ` ${text}`; },
         async indexKeyword(id, kw) { const n = nodes.get(id); if (n) n.text += ` ${kw}`; },
@@ -157,6 +226,7 @@ test('hybrid associative recall bridges 300+ floor distant episodes & skips alre
     mes: i === 350 ? '窗外忽然又下起了倾盆暴雨，风吹得窗棂作响。' : `普通对话 ${i}`,
     is_user: i % 2 === 0,
     is_system: i < 326,
+    tt_memory_hidden: i < 326,
   }));
 
   const recalled = await recallRelevantEpisodes({
@@ -200,4 +270,350 @@ test('hybrid associative recall bridges 300+ floor distant episodes & skips alre
   const gData = buildGraphData(ledger, '洛冰河', 350);
   assert.equal(gData.nodes.length, 2);
   assert.equal(gData.edges.length, 1);
+});
+
+test('sortModelsByKind prioritizes embedding and reranker models appropriately without dropping entries', () => {
+  const raw = ['deepseek-chat', 'BAAI/bge-reranker-v2-m3', 'BAAI/bge-m3', 'Qwen/Qwen3-Embedding-8B'];
+  const embSorted = sortModelsByKind(raw, 'embedding');
+  assert.equal(embSorted[0], 'BAAI/bge-m3');
+  assert.equal(embSorted[1], 'Qwen/Qwen3-Embedding-8B');
+  assert.equal(embSorted.length, 4);
+
+  const rerankSorted = sortModelsByKind(raw, 'rerank');
+  assert.equal(rerankSorted[0], 'BAAI/bge-reranker-v2-m3');
+  assert.equal(rerankSorted.length, 4);
+});
+
+test('model list rejects empty OpenAI and Gemini responses', async (t) => {
+  let payload = { data: [] };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, text: async () => JSON.stringify(payload) }));
+  await assert.rejects(fetchModelList({ useTtProxy: false }), /模型列表为空/);
+  payload = { models: [] };
+  await assert.rejects(fetchModelList({ format: 'gemini', useTtProxy: false }), /模型列表为空/);
+});
+
+test('Gemini and Claude concatenate text blocks while ignoring non-text blocks', async (t) => {
+  let payload;
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, text: async () => JSON.stringify(payload) }));
+  payload = { candidates: [{ content: { parts: [
+    { text: 'first' }, { inlineData: { data: 'ignored' } }, { thought: true, text: 'hidden' }, { text: 'second' },
+  ] } }] };
+  assert.equal(await callLogisticsLlm([], { format: 'gemini', model: 'gemini-chat', useTtProxy: false }), 'firstsecond');
+  payload = { content: [
+    { type: 'thinking', text: 'hidden' }, { type: 'text', text: 'first' }, { type: 'tool_use', id: 'ignored' }, { type: 'text', text: 'second' },
+  ] };
+  assert.equal(await callLogisticsLlm([], { format: 'claude', model: 'claude-chat', useTtProxy: false }), 'firstsecond');
+});
+
+test('graph replaces edited records, reconnects edges, and rebuilds when switching profiles', async () => {
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '初遇', summary: '初次相见', entities: ['沈清秋', '洛冰河'] }],
+    facts: [{ subject: '沈清秋', target: '洛冰河', predicate: '态度', object: '戒备' }],
+  }, { startTurn: 0, endTurn: 0 });
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '同行', summary: '并肩同行', entities: ['沈清秋', '洛冰河'], causedBy: [ledger.episodes[0].id] }],
+    facts: [{ subject: '沈清秋', target: '洛冰河', predicate: '态度', object: '信赖' }],
+  }, { startTurn: 1, endTurn: 1 });
+
+  const lexicalConfig = DEFAULT_GLOBAL_SETTINGS.embeddingApi;
+  await graph.syncLedgerToDb('graph-edit-test', ledger, lexicalConfig);
+  const oldEpisodeNode = ledger.indexMeta.nodeMap[`ep:${ledger.episodes[1].id}`];
+  const oldFactNode = ledger.indexMeta.nodeMap[`fact:${ledger.facts[0].id}`];
+  ledger.episodes[1].summary = '修订后的同行经过';
+  ledger.facts[0].object = '修订后的戒备';
+  await graph.syncLedgerToDb('graph-edit-test', ledger, lexicalConfig);
+  const namespace = ledger.indexMeta.namespace;
+  let nodes = fixture.databases.get(namespace);
+  const currentEpisodeNode = ledger.indexMeta.nodeMap[`ep:${ledger.episodes[1].id}`];
+  const currentFactNode = ledger.indexMeta.nodeMap[`fact:${ledger.facts[0].id}`];
+  assert.notEqual(currentEpisodeNode, oldEpisodeNode);
+  assert.notEqual(currentFactNode, oldFactNode);
+  assert.equal(nodes.has(oldEpisodeNode), false);
+  assert.equal(nodes.has(oldFactNode), false);
+  assert.ok(nodes.get(currentEpisodeNode).edges.some((edge) => edge.label === 'caused_by' && edge.targetId === ledger.indexMeta.nodeMap[`ep:${ledger.episodes[0].id}`]));
+  assert.ok(nodes.get(ledger.indexMeta.nodeMap[`fact:${ledger.facts[1].id}`]).edges.some((edge) => edge.label === 'evolved_from' && edge.targetId === currentFactNode));
+  for (const node of nodes.values()) for (const edge of node.edges) assert.ok(nodes.has(edge.targetId), 'no graph edge points to a deleted node');
+
+  const vectorConfig = { enabled: true, format: 'openai', baseUrl: 'https://embed.example/v1', model: 'embed', dims: 2 };
+  await graph.syncLedgerToDb('graph-edit-test', ledger, vectorConfig, async (texts) => texts.map(() => [1, 0]));
+  await graph.syncLedgerToDb('graph-edit-test', ledger, lexicalConfig);
+  nodes = fixture.databases.get(namespace);
+  assert.equal([...nodes.values()].filter((node) => node.payload.kind === 'episode').length, ledger.episodes.length);
+  assert.equal([...nodes.values()].filter((node) => node.payload.kind === 'fact').length, ledger.facts.length);
+  assert.equal([...nodes.values()].filter((node) => node.payload.kind === 'entity').length, 2);
+  for (const node of nodes.values()) for (const edge of node.edges) assert.ok(nodes.has(edge.targetId), 'profile rebuild leaves no dangling edges');
+});
+
+test('graph sync failures rebuild cleanly on retry', async () => {
+  for (const method of ['indexText', 'link', 'buildTextIndex']) {
+    const fixture = createMockGraphDbApi();
+    const graph = new TriviumMemoryGraph(fixture.api);
+    const ledger = createEmptyLedger();
+    applyExtractionBatch(ledger, {
+      episodes: [{ summary: '青竹伞下相逢', entities: ['沈清秋'] }],
+    }, { startTurn: 0, endTurn: 0 });
+    fixture.failOn(method);
+    await assert.rejects(graph.syncLedgerToDb('graph-retry-test', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi), new RegExp(`mock ${method} failure`));
+    assert.equal(ledger.indexMeta.rebuild, true);
+    await graph.syncLedgerToDb('graph-retry-test', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi);
+    assert.equal(ledger.indexMeta.rebuild, false);
+    const nodes = fixture.databases.get(ledger.indexMeta.namespace);
+    assert.equal([...nodes.values()].filter((node) => node.payload.kind === 'episode').length, 1);
+    assert.equal([...nodes.values()].filter((node) => node.payload.kind === 'entity').length, 1);
+    for (const node of nodes.values()) for (const edge of node.edges) assert.ok(nodes.has(edge.targetId));
+  }
+});
+
+test('coordinator passes chat so pinned memories on manually hidden floors are not injected', async () => {
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [
+    { summary: '不可注入的手动隐藏秘密', startTurn: 0, endTurn: 0, pinned: true },
+    { summary: '允许注入的自动隐藏记忆', startTurn: 1, endTurn: 1, pinned: true },
+  ] }, { startTurn: 0, endTurn: 1 });
+  const chat = Array.from({ length: 20 }, () => ({ mes: '普通对话' }));
+  chat[0].is_system = true;
+  chat[1].is_system = true;
+  chat[1].tt_memory_hidden = true;
+  const result = await new RecallCoordinator().executeRecall({
+    db: null,
+    stableId: 'chat',
+    ledger,
+    chat,
+    currentTurn: 19,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+  assert.doesNotMatch(result.text, /不可注入的手动隐藏秘密/);
+  assert.match(result.text, /允许注入的自动隐藏记忆/);
+});
+
+test('optional Reranker re-orders RRF recall candidates accurately', async () => {
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '雨夜客栈闲聊', summary: '暴雨天在客栈聊起江湖传闻', concepts: ['暴雨'], startTurn: 1, endTurn: 2 },
+      { title: '破庙血誓', summary: '暴雨夜在破庙立下生死血誓并赠予玉佩', concepts: ['暴雨', '玉佩'], startTurn: 3, endTurn: 4 },
+    ],
+  }, { startTurn: 1, endTurn: 4 });
+
+  const chat = Array.from({ length: 40 }, (_, i) => ({
+    mes: i === 39 ? '摸到腰间的玉佩，又想起那场暴雨。' : `对话 ${i}`,
+    is_user: true,
+  }));
+
+  let rerankCalled = false;
+  const settingsWithRerank = {
+    ...DEFAULT_GLOBAL_SETTINGS,
+    rerankApi: {
+      ...DEFAULT_GLOBAL_SETTINGS.rerankApi,
+      enabled: true,
+      model: 'BAAI/bge-reranker-v2-m3',
+      topN: 2,
+      minScore: 0.1,
+    },
+  };
+
+  const recalled = await recallRelevantEpisodes({
+    db: null,
+    ledger,
+    chat,
+    currentTurn: 39,
+    settings: settingsWithRerank,
+    topK: 2,
+    rerankFn: async (_query, docs) => {
+      rerankCalled = true;
+      return docs.map((d, idx) => ({
+        index: idx,
+        score: d.includes('破庙血誓') ? 0.96 : 0.22,
+      })).sort((a, b) => b.score - a.score);
+    },
+  });
+
+  assert.equal(rerankCalled, true);
+  assert.equal(recalled.episodes[0].title, '破庙血誓');
+});
+
+test('extraction preserves JSON dialogue punctuation and reasoning-tag literals', () => {
+  const summary = '他说：,} 和 ,]，以及 <think>原话</think>，转义引号 "后仍是 ,}';
+  const parsed = parseExtractionResponse(`<think>ignore { analysis }</think>\n${JSON.stringify({ episodes: [null, { summary }] })}`, { startTurn: 0, endTurn: 0 });
+  assert.equal(parsed.episodes.length, 1);
+  assert.equal(parsed.episodes[0].summary, summary);
+});
+
+test('extraction resolves mentioned aliases when selecting reference facts', () => {
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, {
+    aliases: [{ alias: '青衣客', canonical: '沈清秋' }],
+    dossiers: [{ name: '洛冰河' }],
+    facts: [{ subject: '沈清秋', predicate: '持有物', object: '青竹油纸伞' }],
+  }, { startTurn: 0, endTurn: 0 });
+  const messages = buildExtractionMessages(ledger, [{ turn: 1, msg: { mes: '青衣客与洛冰河见面。' } }], { startTurn: 1, endTurn: 1 });
+  assert.match(messages[1].content, /沈清秋·持有物: 青竹油纸伞/);
+});
+
+test('extraction does not advance unloaded, stale, cancelled, or out-of-chat ranges', async () => {
+  const ledger = createEmptyLedger();
+  const params = { ledger, chat: [null], startTurn: 0, endTurn: 0, settings: DEFAULT_GLOBAL_SETTINGS };
+  await assert.rejects(extractRangeIntoLedger(params), /未加载/);
+  await assert.rejects(extractRangeIntoLedger({ ...params, chat: [] }), /范围无效/);
+  const stale = await extractRangeIntoLedger({ ...params, chat: [{ mes: '' }], verifyStillCurrent: () => false });
+  assert.equal(stale.abortedStale, true);
+  const signal = AbortSignal.abort(new Error('cancel extraction'));
+  await assert.rejects(extractRangeIntoLedger({ ...params, chat: [{ mes: '' }], signal }), /cancel extraction/);
+  assert.equal(ledger.lastExtractedTurn, -1);
+});
+
+test('HTTP failures redact short and encoded keys, reject invalid JSON, and preserve cancellation reasons', async (t) => {
+  const cfg = { model: 'chat', apiKey: 'a+b', useTtProxy: false };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: false, status: 401, text: async () => 'a+b / a%2Bb' }));
+  await assert.rejects(callLogisticsLlm([], cfg), (err) => err.message.includes('HTTP 401') && !err.message.includes('a+b') && !err.message.includes('a%2Bb'));
+  globalThis.fetch = async () => ({ ok: true, text: async () => 'not JSON' });
+  await assert.rejects(callLogisticsLlm([], cfg), /有效 JSON/);
+  globalThis.fetch = async (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('generic abort')), { once: true }));
+  const controller = new AbortController();
+  const pending = callLogisticsLlm([], cfg, { signal: controller.signal });
+  controller.abort(new Error('explicit cancellation'));
+  await assert.rejects(pending, /explicit cancellation/);
+});
+
+test('HTTP timeout aborts and cleans up its timer', async (t) => {
+  let onTimeout;
+  let cleared = false;
+  t.mock.method(globalThis, 'setTimeout', (fn) => { onTimeout = fn; return 123; });
+  t.mock.method(globalThis, 'clearTimeout', (id) => { if (id === 123) cleared = true; });
+  t.mock.method(globalThis, 'fetch', async (_url, { signal }) => new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('generic abort')), { once: true })));
+  const pending = callLogisticsLlm([], { model: 'chat', useTtProxy: false });
+  onTimeout();
+  await assert.rejects(pending, /请求超时/);
+  assert.equal(cleared, true);
+});
+
+test('embeddings validate every vector, batch size, dimensions, and response indices', async (t) => {
+  assert.ok(Math.abs(l2Normalize([1e308, 1e308])[0] - Math.SQRT1_2) < Number.EPSILON);
+  for (const vector of [[], [0, 0], [Infinity, 1], ['1', 2]]) assert.throws(() => l2Normalize(vector), /向量/);
+  const cfg = { model: 'embedding', useTtProxy: false };
+  let payload;
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, text: async () => JSON.stringify(payload) }));
+  payload = { data: [{ index: 1, embedding: [0, 2] }, { index: 0, embedding: [3, 0] }] };
+  assert.deepEqual(await embedTexts(['first', 'second'], cfg), [[1, 0], [0, 1]]);
+  payload = { data: [{ index: 0, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] };
+  await assert.rejects(embedTexts(['a', 'b'], cfg), /索引/);
+  payload = { data: [{ embedding: [1, 0] }, { embedding: [1] }] };
+  await assert.rejects(embedTexts(['a', 'b'], cfg), /维度/);
+  payload = { data: [] };
+  await assert.rejects(embedTexts(['a'], cfg), /数量或维度/);
+  for (const batchSize of [0, -1, 1.5, Infinity]) await assert.rejects(embedTexts(['a'], cfg, { batchSize }), /正整数/);
+  let batch = 0;
+  globalThis.fetch = async () => ({ ok: true, text: async () => JSON.stringify({ data: [{ embedding: ++batch === 1 ? [1, 0] : [1] }] }) });
+  await assert.rejects(embedTexts(['a', 'b'], cfg, { batchSize: 1 }), /跨批次维度/);
+});
+
+test('Gemini accepts models-prefixed IDs and checks all returned vectors', async (t) => {
+  const cfg = { format: 'gemini', model: 'models/gemini-embedding', useTtProxy: false };
+  let endpoint;
+  let payload = { embeddings: [{ values: [1, 0] }, { values: [] }] };
+  t.mock.method(globalThis, 'fetch', async (url) => { endpoint = url; return { ok: true, text: async () => JSON.stringify(payload) }; });
+  await assert.rejects(embedTexts(['a', 'b'], cfg), /空向量/);
+  assert.match(endpoint, /\/models\/gemini-embedding:batchEmbedContents/);
+  payload = { candidates: [{ content: { parts: [{ text: 'ok' }] } }] };
+  assert.equal(await callLogisticsLlm([], cfg), 'ok');
+  assert.match(endpoint, /\/models\/gemini-embedding:generateContent/);
+});
+
+test('reranking rejects invalid scores and deduplicates document indices', async (t) => {
+  let payload = { results: [null, { index: null, score: 1 }, { index: 0, score: 'bad' }] };
+  t.mock.method(globalThis, 'fetch', async () => ({ ok: true, text: async () => JSON.stringify(payload) }));
+  const cfg = { model: 'reranker', useTtProxy: false, topN: 2.8 };
+  await assert.rejects(rerankDocuments('q', ['a', 'b'], cfg), /有效评分或索引/);
+  payload = { results: [{ index: 0, score: '0.8' }] };
+  await assert.rejects(rerankDocuments('q', ['a'], cfg), /有效评分或索引/);
+  payload = { results: [{ index: 1, score: 0.2 }, { index: 1, relevance_score: 0.8 }, { index: 0, score: 0.5 }] };
+  assert.deepEqual(await rerankDocuments('q', ['a', 'b'], cfg), [{ index: 1, score: 0.8 }, { index: 0, score: 0.5 }]);
+});
+
+test('embedding outage still executes lexical DB recall and duplicate DB hits cannot inflate RRF', async (t) => {
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [
+    { summary: 'unrelated historical memory', startTurn: 0, endTurn: 0 },
+    { summary: 'another unrelated historical memory', startTurn: 1, endTurn: 1 },
+  ] }, { startTurn: 0, endTurn: 1 });
+  let searched = false;
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  const db = { dim: 2, async searchAdvanced(vector) {
+    searched = true;
+    assert.equal(vector, null);
+    return { hits: [ledger.episodes[0], ledger.episodes[1], ledger.episodes[1]].map((ep) => ({ payload: { epId: ep.id } })) };
+  } };
+  const result = await recallRelevantEpisodes({ db, ledger, chat: Array.from({ length: 20 }, () => ({ mes: 'present' })), currentTurn: 19,
+    settings: { ...DEFAULT_GLOBAL_SETTINGS, embeddingApi: { enabled: true, dims: 2, model: 'embedding', useTtProxy: false } } });
+  assert.equal(searched, true);
+  assert.deepEqual(result.episodes.map((ep) => ep.id), ledger.episodes.map((ep) => ep.id));
+});
+
+test('recall excludes future-spanning and manually-hidden episodes but keeps auto-hidden history', async () => {
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [
+    { summary: '青竹油纸伞', startTurn: 0, endTurn: 0 },
+    { summary: '青竹油纸伞', startTurn: 1, endTurn: 1 },
+    { summary: '青竹油纸伞', startTurn: 2, endTurn: 25 },
+  ] }, { startTurn: 0, endTurn: 25 });
+  const chat = Array.from({ length: 30 }, () => ({ mes: '青竹油纸伞' }));
+  chat[0].is_system = true;
+  chat[1].is_system = true;
+  chat[1].tt_memory_hidden = true;
+  const result = await recallRelevantEpisodes({ ledger, chat, currentTurn: 20, settings: DEFAULT_GLOBAL_SETTINGS });
+  assert.deepEqual(result.episodes.map((ep) => ep.id), [ledger.episodes[1].id]);
+});
+
+test('valid low reranker scores suppress recall rather than silently restoring RRF', async () => {
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [{ summary: '雨夜借伞', startTurn: 0, endTurn: 0 }, { summary: '雨夜还伞', startTurn: 1, endTurn: 1 }] }, { startTurn: 0, endTurn: 1 });
+  const result = await recallRelevantEpisodes({ ledger, chat: Array.from({ length: 20 }, () => ({ mes: '雨夜借伞' })), currentTurn: 19,
+    settings: { ...DEFAULT_GLOBAL_SETTINGS, rerankApi: { enabled: true, model: 'rerank', minScore: 0.5, topN: 2 } },
+    rerankFn: async () => [{ index: 0, score: 0.1 }, { index: 1, score: 0.2 }] });
+  assert.deepEqual(result.episodes, []);
+});
+
+test('coordinator deduplicates concurrent recall and invalidation prevents stale prompt writes', async () => {
+  const coordinator = new RecallCoordinator();
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [{ summary: '雨夜借伞', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 0 });
+  let release;
+  let calls = 0;
+  const db = { async searchAdvanced() { calls++; return new Promise((resolve) => { release = resolve; }); } };
+  const injections = [];
+  const params = { db, ledger, stableId: 'chat', chat: Array.from({ length: 20 }, () => ({ mes: '雨夜借伞' })), currentTurn: 19, settings: DEFAULT_GLOBAL_SETTINGS, setPromptFn: (text) => injections.push(text) };
+  coordinator.startPrefetch(params);
+  coordinator.startPrefetch(params);
+  const first = coordinator.prepareForGeneration(params);
+  const second = coordinator.prepareForGeneration(params);
+  assert.equal(calls, 1);
+  release({ hits: [] });
+  const results = await Promise.all([first, second]);
+  assert.equal(results[0], results[1]);
+  coordinator.invalidate();
+  const stale = coordinator.prepareForGeneration(params);
+  coordinator.invalidate();
+  release({ hits: [] });
+  assert.equal(await stale, null);
+  assert.equal(coordinator.lastCommit, null);
+  assert.equal(injections.length, 2);
+});
+
+test('older out-of-order recalls cannot replace the newest committed turn', async () => {
+  const coordinator = new RecallCoordinator();
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [{ summary: '雨夜借伞', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 0 });
+  const releases = [];
+  const db = { async searchAdvanced() { return new Promise((resolve) => releases.push(resolve)); } };
+  const params = { db, ledger, stableId: 'chat', chat: Array.from({ length: 21 }, () => ({ mes: '雨夜借伞' })), settings: DEFAULT_GLOBAL_SETTINGS };
+  const old = coordinator.executeRecall({ ...params, currentTurn: 19 });
+  const recent = coordinator.executeRecall({ ...params, currentTurn: 20 });
+  releases[1]({ hits: [] });
+  const expected = await recent;
+  releases[0]({ hits: [] });
+  await old;
+  assert.equal(coordinator.lastCommit, expected);
 });

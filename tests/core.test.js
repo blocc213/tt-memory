@@ -159,3 +159,41 @@ test('detectRecommendedModeFromCard & TriviumDB namespace sanitization', () => {
   const ns = buildTriviumNamespace('角色:沈清秋/存档 2026-12-09.jsonl', 1024, 'openai:bge-m3');
   assert.match(ns, /^[a-z0-9_-]{1,128}$/);
 });
+test('manual pinned episodes from manually hidden floors are not injected', () => {
+  const ledger = createEmptyLedger();
+  ledger.episodes.push({ id: 'hidden', startTurn: 0, endTurn: 1, pinned: true, summary: 'private hidden memory' });
+  const result = assembleMemoryInjection({ ledger, recalledEpisodes: [], currentTurn: 1,
+    chat: [{ is_system: true }, { is_system: true, tt_memory_hidden: true }],
+    settings: { ...DEFAULT_GLOBAL_SETTINGS, enabled: true } });
+  assert.doesNotMatch(result.text, /private hidden memory/);
+});
+
+test('rollback discards an entire affected batch and rebuilds stale graph indexes', () => {
+  const ledger = createEmptyLedger('rpg');
+  applyExtractionBatch(ledger, { scene: { timeAndPlace: '初始' }, episodes: [
+    { summary: '由第二至第四楼才可理解的事件', startTurn: 1, endTurn: 4 },
+  ], facts: [{ subject: '甲', predicate: '身份', object: '客人' }] }, { startTurn: 1, endTurn: 4 });
+  rollbackLedgerToTurn(ledger, 2);
+  assert.equal(ledger.episodes.length, 0);
+  assert.equal(ledger.facts.length, 0);
+  assert.equal(ledger.lastExtractedTurn, -1);
+  assert.equal(ledger.indexMeta.rebuild, true);
+});
+
+test('rollback handles future manual memories and clears state when checkpoints expired', () => {
+  const ledger = createEmptyLedger();
+  ledger.episodes.push({ id: 'manual', startTurn: 5, endTurn: 5, summary: 'manual' });
+  ledger.facts.push({ id: 'manual-fact', validFromTurn: 5, validUntilTurn: null });
+  assert.equal(rollbackLedgerToTurn(ledger, 4).rolledBack, true);
+  assert.equal(ledger.episodes.length, 0);
+  assert.equal(ledger.facts.length, 0);
+
+  const aged = createEmptyLedger();
+  aged.lastExtractedTurn = 100;
+  aged.scene.timeAndPlace = '无法安全恢复';
+  aged.undoLog = [{ endTurn: 100, prevLastExtractedTurn: 99, snapshot: {} }];
+  rollbackLedgerToTurn(aged, 1);
+  assert.equal(aged.lastExtractedTurn, -1);
+  assert.equal(aged.scene.timeAndPlace, '');
+  assert.equal(aged.indexMeta.rebuild, true);
+});

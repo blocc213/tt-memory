@@ -179,8 +179,8 @@ export function assembleMemoryInjection({
   focusEntities = [],
   currentTurn,
   settings,
+  chat = null,
 }) {
-  if (!ledger || !settings?.enabled) return { text: '', tokens: 0, sections: {} };
 
   const budget = settings.tokenBudget || {};
   const sceneBlock = formatSceneBlock(ledger.scene, budget.scene || 360);
@@ -195,17 +195,14 @@ export function assembleMemoryInjection({
     budget.relations || 560,
   );
 
-  // Merge pinned episodes + unresolved milestone hooks + dynamically recalled episodes
   const episodeMap = new Map();
+  const available = (ep) => ep.endTurn <= currentTurn
+    && !(chat && chat.slice(ep.startTurn, ep.endTurn + 1).some((msg) => msg?.is_system && !msg.tt_memory_hidden));
   for (const ep of ledger.episodes || []) {
-    if (ep.startTurn <= currentTurn && ep.pinned) {
-      episodeMap.set(ep.id, ep);
-    }
+    if (available(ep) && ep.pinned) episodeMap.set(ep.id, ep);
   }
   for (const ep of recalledEpisodes || []) {
-    if (ep && ep.startTurn <= currentTurn && !episodeMap.has(ep.id)) {
-      episodeMap.set(ep.id, ep);
-    }
+    if (ep && available(ep) && !episodeMap.has(ep.id)) episodeMap.set(ep.id, ep);
   }
 
   const episodesBlock = formatEpisodesBlock(

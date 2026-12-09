@@ -43,10 +43,34 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
     model: '',
     dims: 0,
   },
+  rerankApi: {
+    enabled: false,
+    format: 'openai', // 'openai' (/rerank: SiliconFlow, Jina, Cohere-compat, vLLM, OneAPI)
+    useTtProxy: true,
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+    topN: 6,
+    minScore: 0.05,
+  },
 });
 
 export function cloneJson(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeKey(key) {
+  return Boolean(key) && key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+}
+
+function normalizeDictionary(value) {
+  return isRecord(value)
+    ? Object.fromEntries(Object.entries(value).filter(([key]) => isSafeKey(key)))
+    : {};
 }
 
 export function mergeGlobalSettings(saved = {}) {
@@ -58,6 +82,7 @@ export function mergeGlobalSettings(saved = {}) {
     tokenBudget: { ...base.tokenBudget, ...(saved.tokenBudget || {}) },
     logisticsApi: { ...base.logisticsApi, ...(saved.logisticsApi || {}) },
     embeddingApi: { ...base.embeddingApi, ...(saved.embeddingApi || {}) },
+    rerankApi: { ...base.rerankApi, ...(saved.rerankApi || {}) },
   };
 }
 
@@ -104,26 +129,38 @@ export function createEmptyLedger(mode = 'story') {
       dim: 1,
       profileHash: 'lexical',
       dirty: true,
+      rebuild: false,
       nodeMap: {}, // { logicalKey: nodeId }
+      fingerprints: {},
+      aliasesFingerprint: '',
     },
   };
 }
-
 export function normalizeLedger(raw, fallbackMode = 'story') {
   const base = createEmptyLedger(fallbackMode);
   if (!raw || typeof raw !== 'object') return base;
+  const indexMeta = { ...base.indexMeta, ...(raw.indexMeta || {}) };
   return {
     ...base,
     ...raw,
     mode: raw.mode === 'rpg' ? 'rpg' : (raw.mode === 'story' ? 'story' : base.mode),
     scene: { ...base.scene, ...(raw.scene || {}) },
-    aliases: { ...(raw.aliases || {}) },
-    dossiers: { ...(raw.dossiers || {}) },
+    aliases: normalizeDictionary(raw.aliases),
+    dossiers: normalizeDictionary(raw.dossiers),
     facts: Array.isArray(raw.facts) ? raw.facts : [],
     episodes: Array.isArray(raw.episodes) ? raw.episodes : [],
-    rpg: { ...base.rpg, ...(raw.rpg || {}) },
+    rpg: {
+      ...base.rpg,
+      ...(raw.rpg || {}),
+      stats: normalizeDictionary(raw.rpg?.stats),
+      resources: normalizeDictionary(raw.rpg?.resources),
+    },
     undoLog: Array.isArray(raw.undoLog) ? raw.undoLog : [],
-    indexMeta: { ...base.indexMeta, ...(raw.indexMeta || {}) },
+    indexMeta: {
+      ...indexMeta,
+      nodeMap: normalizeDictionary(indexMeta.nodeMap),
+      fingerprints: normalizeDictionary(indexMeta.fingerprints),
+    },
   };
 }
 
@@ -165,7 +202,7 @@ export function resolveCanonicalName(aliases, rawName) {
   if (!cleaned) return '';
   let current = cleaned;
   const visited = new Set();
-  while (aliases && aliases[current] && !visited.has(current)) {
+  while (aliases && isSafeKey(current) && Object.hasOwn(aliases, current) && aliases[current] && !visited.has(current)) {
     visited.add(current);
     current = cleanName(aliases[current]);
   }
@@ -175,7 +212,7 @@ export function resolveCanonicalName(aliases, rawName) {
 export function registerAlias(ledger, fromAlias, toCanonical) {
   const from = cleanName(fromAlias);
   const to = resolveCanonicalName(ledger.aliases, toCanonical);
-  if (!from || !to || from === to) return false;
+  if (!isSafeKey(from) || !isSafeKey(to) || from === to) return false;
   if (GENERIC_ALIAS_BLOCKLIST.has(from) || from.length < 2) return false;
   // Prevent cycles
   if (resolveCanonicalName({ ...ledger.aliases, [from]: to }, to) === from && ledger.aliases[to]) {
@@ -207,6 +244,7 @@ export function normalizePredicate(predicate, target = null) {
  * and appends the new active fact starting at validFromTurn = turn.
  */
 export function applyFactUpdate(ledger, rawFact, turn) {
+  if (!rawFact || !Number.isInteger(turn) || turn < 0) return null;
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
   const target = rawFact.target ? resolveCanonicalName(ledger.aliases, rawFact.target) : null;
   const isRelation = Boolean(rawFact.isRelation || target);
@@ -496,61 +534,73 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn })
  * Used automatically when messages are deleted or swiped above lastExtractedTurn.
  */
 export function rollbackLedgerToTurn(ledger, targetTurn) {
-  if (targetTurn >= ledger.lastExtractedTurn) {
+  const impactedEpisodes = ledger.episodes.filter((ep) => ep.startTurn > targetTurn || ep.endTurn > targetTurn);
+  const impactedFacts = ledger.facts.filter((f) => f.validFromTurn > targetTurn);
+  const impactedFrames = ledger.undoLog.filter((frame) => frame.endTurn > targetTurn);
+  if (targetTurn >= ledger.lastExtractedTurn && !impactedEpisodes.length && !impactedFacts.length && !impactedFrames.length) {
     return { rolledBack: false, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
   }
 
-  const removedEpisodeIds = ledger.episodes
-    .filter((ep) => ep.startTurn > targetTurn)
-    .map((ep) => ep.id);
-  ledger.episodes = ledger.episodes.filter((ep) => ep.startTurn <= targetTurn);
-  for (const ep of ledger.episodes) {
-    if (ep.endTurn > targetTurn) ep.endTurn = targetTurn;
-  }
-
-  const removedFactIds = ledger.facts
-    .filter((f) => f.validFromTurn > targetTurn)
-    .map((f) => f.id);
-  ledger.facts = ledger.facts.filter((f) => f.validFromTurn <= targetTurn);
-
-  const reopenedFactIds = [];
-  for (const f of ledger.facts) {
-    if (f.validUntilTurn !== null && f.validUntilTurn > targetTurn) {
-      f.validUntilTurn = null;
-      f.supersededBy = null;
-      reopenedFactIds.push(f.id);
-    }
-  }
-
-  // Restore scene/aliases/dossiers/rpg from the earliest undo frame whose endTurn > targetTurn
-  let restoredSnapshot = null;
   let newLastTurn = Math.min(ledger.lastExtractedTurn, targetTurn);
-  while (ledger.undoLog.length > 0 && ledger.undoLog[ledger.undoLog.length - 1].endTurn > targetTurn) {
-    const popped = ledger.undoLog.pop();
-    restoredSnapshot = popped.snapshot;
-    newLastTurn = Math.min(targetTurn, popped.prevLastExtractedTurn);
+  let restoredSnapshot = null;
+  while (ledger.undoLog.length && ledger.undoLog.at(-1).endTurn > targetTurn) {
+    const frame = ledger.undoLog.pop();
+    restoredSnapshot = frame.snapshot;
+    newLastTurn = frame.prevLastExtractedTurn;
   }
-
-  if (restoredSnapshot) {
-    ledger.scene = cloneJson(restoredSnapshot.scene);
-    ledger.aliases = cloneJson(restoredSnapshot.aliases);
-    ledger.dossiers = cloneJson(restoredSnapshot.dossiers);
-    ledger.rpg = cloneJson(restoredSnapshot.rpg);
-  } else if (targetTurn < 0) {
+  const missingCheckpoint = ledger.lastExtractedTurn > targetTurn && (
+    restoredSnapshot ? newLastTurn > targetTurn : !ledger.undoLog.length
+  );
+  if (missingCheckpoint) {
+    ledger.episodes = [];
+    ledger.facts = [];
     ledger.scene = createEmptySceneState();
     ledger.aliases = {};
     ledger.dossiers = {};
     ledger.rpg = createEmptyRpgState();
+    ledger.undoLog = [];
     newLastTurn = -1;
+    restoredSnapshot = null;
   }
 
+  if (restoredSnapshot) {
+    ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= newLastTurn);
+    ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= newLastTurn);
+    ledger.scene = cloneJson(restoredSnapshot.scene);
+    ledger.aliases = cloneJson(restoredSnapshot.aliases);
+    ledger.dossiers = cloneJson(restoredSnapshot.dossiers);
+    ledger.rpg = cloneJson(restoredSnapshot.rpg);
+  } else {
+    if (missingCheckpoint || targetTurn < 0) {
+      ledger.episodes = [];
+      ledger.facts = [];
+      ledger.scene = createEmptySceneState();
+      ledger.aliases = {};
+      ledger.dossiers = {};
+      ledger.rpg = createEmptyRpgState();
+      newLastTurn = -1;
+      ledger.undoLog = [];
+    } else {
+      ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= targetTurn);
+      ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= targetTurn);
+    }
+  }
+
+  const reopenedFactIds = [];
+  for (const fact of ledger.facts) {
+    if (fact.validUntilTurn !== null && fact.validUntilTurn > targetTurn) {
+      fact.validUntilTurn = null;
+      fact.supersededBy = null;
+      reopenedFactIds.push(fact.id);
+    }
+  }
   ledger.lastExtractedTurn = newLastTurn;
   ledger.indexMeta.dirty = true;
-
+  ledger.indexMeta.rebuild = true;
   return {
     rolledBack: true,
-    removedEpisodeIds,
-    removedFactIds,
+    removedEpisodeIds: impactedEpisodes.map((ep) => ep.id),
+    removedFactIds: impactedFacts.map((fact) => fact.id),
     reopenedFactIds,
   };
 }

@@ -12,11 +12,8 @@ import { callLogisticsLlm } from './llm-client.js';
  * Strips reasoning tags (<think>...</think>) and extracts the JSON object from LLM output.
  */
 export function extractJsonObjectString(rawText) {
-  let cleaned = String(rawText ?? '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-    .replace(/<thought>[\s\S]*?<\/thought>/gi, '')
-    .trim();
+  let cleaned = String(rawText ?? '').trim()
+    .replace(/^(?:<(think|thinking|thought)>[\s\S]*?<\/\1>\s*)+/i, '');
 
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch) cleaned = fenceMatch[1].trim();
@@ -51,8 +48,8 @@ export function extractJsonObjectString(rawText) {
 
 export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
   const jsonStr = extractJsonObjectString(rawText)
-    // Tolerate trailing commas before } or ]
-    .replace(/,\s*([}\]])/g, '$1');
+    // Repair trailing commas without changing quoted dialogue.
+    .replace(/("(?:\\.|[^"\\])*")|,\s*(?=[}\]])/g, '$1');
 
   const parsed = JSON.parse(jsonStr);
   if (!parsed || typeof parsed !== 'object') {
@@ -61,7 +58,7 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
 
   // Convert 1-based #floor numbers from prompt into 0-based turn indices
   const episodes = Array.isArray(parsed.episodes)
-    ? parsed.episodes.map((ep) => {
+    ? parsed.episodes.filter((ep) => ep && typeof ep === 'object' && !Array.isArray(ep)).map((ep) => {
       const sFloor = Number(ep?.startFloor);
       const eFloor = Number(ep?.endFloor);
       const sTurn = Number.isInteger(sFloor) ? sFloor - 1 : startTurn;
@@ -106,15 +103,15 @@ export function buildExtractionMessages(ledger, chatSlice, {
 
   // Collect known entities & filter active facts to those appearing in slice or present scene
   const knownNames = new Set(Object.keys(ledger.dossiers || {}));
+  const relevantNames = new Set();
   for (const [alias, canon] of Object.entries(ledger.aliases || {})) {
     knownNames.add(canon);
-    if (sliceText.includes(alias)) knownNames.add(canon);
+    if (alias && sliceText.includes(alias)) relevantNames.add(resolveCanonicalName(ledger.aliases, canon));
   }
   for (const p of ledger.scene?.presentRoster || []) {
     if (p?.name) knownNames.add(resolveCanonicalName(ledger.aliases, p.name));
   }
 
-  const relevantNames = new Set();
   for (const name of knownNames) {
     if (sliceText.includes(name)) relevantNames.add(name);
   }
@@ -258,6 +255,14 @@ export async function extractRangeIntoLedger({
   verifyStillCurrent = () => true,
   signal,
 }) {
+  signal?.throwIfAborted();
+  if (!verifyStillCurrent()) return { abortedStale: true };
+  if (!Array.isArray(chat) || !Number.isInteger(startTurn) || !Number.isInteger(endTurn) || startTurn < 0 || endTurn < startTurn || endTurn >= chat.length) {
+    throw new Error('抽取楼层范围无效');
+  }
+  for (let turn = startTurn; turn <= endTurn; turn++) {
+    if (!chat[turn]) throw new Error('抽取范围包含未加载楼层');
+  }
   const slice = collectEligibleTurnsInRange(chat, startTurn, endTurn);
   if (slice.length === 0) {
     ledger.lastExtractedTurn = Math.max(ledger.lastExtractedTurn, endTurn);
@@ -274,18 +279,20 @@ export async function extractRangeIntoLedger({
 
   let lastErr = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
+    signal?.throwIfAborted();
+    if (!verifyStillCurrent()) return { abortedStale: true };
+    const rawReply = await callLogisticsLlm(messages, settings.logisticsApi, { signal });
+    signal?.throwIfAborted();
+    if (!verifyStillCurrent()) return { abortedStale: true };
+    let parsed;
     try {
-      const rawReply = await callLogisticsLlm(messages, settings.logisticsApi, { signal });
-      if (!verifyStillCurrent()) {
-        return { abortedStale: true };
-      }
-      const parsed = parseExtractionResponse(rawReply, { startTurn, endTurn });
-      const applied = applyExtractionBatch(ledger, parsed, { startTurn, endTurn });
-      return { skipped: false, parsed, applied };
+      parsed = parseExtractionResponse(rawReply, { startTurn, endTurn });
     } catch (err) {
       lastErr = err;
-      if (signal?.aborted) throw err;
+      continue;
     }
+    const applied = applyExtractionBatch(ledger, parsed, { startTurn, endTurn });
+    return { skipped: false, parsed, applied };
   }
   throw lastErr || new Error('后勤抽取失败');
 }

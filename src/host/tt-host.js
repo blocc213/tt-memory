@@ -78,24 +78,20 @@ export async function saveGlobalSettings(settings) {
 
 export async function getCurrentChatHandle() {
   const tt = await waitForTauriTavern();
+  if (!getStContext().chatId) return null;
   const ref = tt.api.chat.current.ref();
   if (!ref) return null;
-  return tt.api.chat.current.handle();
+  return tt.api.chat.open(ref);
 }
 
 export async function loadCurrentChatLedger(fallbackMode = 'story') {
   const handle = await getCurrentChatHandle();
   if (!handle) return { handle: null, stableId: '', ledger: null };
   const stableId = await handle.stableId();
-  let raw = null;
-  try {
-    raw = await handle.store.getJson({
-      namespace: EXT_NAMESPACE,
-      key: 'ledger',
-    });
-  } catch {
-    raw = null;
-  }
+  const keys = await handle.store.listKeys({ namespace: EXT_NAMESPACE });
+  const raw = keys.includes('ledger')
+    ? await handle.store.getJson({ namespace: EXT_NAMESPACE, key: 'ledger' })
+    : null;
   return {
     handle,
     stableId,
@@ -121,11 +117,15 @@ export class TriviumMemoryGraph {
   constructor(dbApi) {
     this.dbApi = dbApi;
     this.openHandles = new Map(); // namespace -> DatabaseHandle
+    this.syncQueue = Promise.resolve();
   }
 
   async openForLedger(stableId, ledger, embeddingConfig) {
-    const useVec = Boolean(embeddingConfig?.enabled && embeddingConfig?.dims > 0);
-    const dim = useVec ? Number(embeddingConfig.dims) : 1;
+    const useVec = Boolean(embeddingConfig?.enabled);
+    if (useVec && (!Number.isSafeInteger(embeddingConfig.dims) || embeddingConfig.dims < 1)) {
+      throw new Error('请先测试向量接口并确认有效维度');
+    }
+    const dim = useVec ? embeddingConfig.dims : 1;
     const profileKey = useVec
       ? `${embeddingConfig.format}:${embeddingConfig.baseUrl}:${embeddingConfig.model}:${dim}`
       : 'lexical';
@@ -163,11 +163,8 @@ export class TriviumMemoryGraph {
   async closeNamespace(namespace) {
     const db = this.openHandles.get(namespace);
     if (db) {
-      try {
-        await db.close();
-      } finally {
-        this.openHandles.delete(namespace);
-      }
+      await db.close();
+      this.openHandles.delete(namespace);
     }
   }
 
@@ -223,12 +220,55 @@ export class TriviumMemoryGraph {
    * Incrementally indexes newly added/modified episodes & facts, or performs a full
    * clean rebuild if embedding dimension/model changed or rollback occurred.
    */
-  async syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null) {
+  syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null) {
+    const work = this.syncQueue.then(async () => {
+      try {
+        return await this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn);
+      } catch (err) {
+        ledger.indexMeta.rebuild = true;
+        throw err;
+      }
+    });
+    this.syncQueue = work.catch(() => {});
+    return work;
+  }
+
+  async syncLedger(stableId, ledger, embeddingConfig, embedTextsFn) {
     const { db, dim, useVec, needsFullRebuild } = await this.openForLedger(
       stableId,
       ledger,
       embeddingConfig,
     );
+    const aliasesFingerprint = JSON.stringify(ledger.aliases);
+    if (ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint
+      || Object.keys(ledger.indexMeta.nodeMap).some((key) => key.startsWith('fact:')
+        && !ledger.facts.some((f) => key === `fact:${f.id}`))) {
+      ledger.indexMeta.rebuild = true;
+    }
+    if (needsFullRebuild || ledger.indexMeta.rebuild) {
+      ledger.indexMeta.rebuild = true;
+      const result = await db.query('MATCH (n) RETURN n');
+      if (result.type !== 'query') throw new Error('Unexpected database rebuild response');
+      for (const row of result.rows) {
+        for (const value of Object.values(row)) {
+          if (value.type === 'node') await db.delete(value.value.id);
+        }
+      }
+      ledger.indexMeta.nodeMap = {};
+      ledger.indexMeta.fingerprints = {};
+    }
+    const fingerprints = ledger.indexMeta.fingerprints ||= {};
+    // Payload, text and vector must all describe the same canonical version.
+    for (const [key, record] of [
+      ...ledger.episodes.map((ep) => [`ep:${ep.id}`, ep]),
+      ...ledger.facts.map((f) => [`fact:${f.id}`, f]),
+    ]) {
+      const id = ledger.indexMeta.nodeMap[key];
+      if (Number.isSafeInteger(id) && fingerprints[key] !== JSON.stringify(record)) {
+        await db.delete(id);
+        delete ledger.indexMeta.nodeMap[key];
+      }
+    }
 
     // If dirty or dimension/model changed, reconcile nodes against canonical ledger
     const desiredKeys = new Set();
@@ -238,11 +278,7 @@ export class TriviumMemoryGraph {
     // Delete nodes removed by rollback or manual deletion
     for (const [key, nodeId] of Object.entries(ledger.indexMeta.nodeMap)) {
       if ((key.startsWith('ep:') || key.startsWith('fact:')) && !desiredKeys.has(key)) {
-        try {
-          await db.delete(nodeId);
-        } catch {
-          // Node may already be absent in a fresh namespace
-        }
+        await db.delete(nodeId);
         delete ledger.indexMeta.nodeMap[key];
       }
     }
@@ -263,17 +299,6 @@ export class TriviumMemoryGraph {
       const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
       if (!present) {
         missingFacts.push(f);
-      } else {
-        // Keep bi-temporal validUntilTurn synced on existing fact nodes
-        await db.patchPayload(existingId, {
-          $set: {
-            validUntilTurn: f.validUntilTurn,
-            supersededBy: f.supersededBy,
-            pinned: Boolean(f.pinned),
-            object: f.object,
-            trend: f.trend,
-          },
-        });
       }
     }
 
@@ -284,6 +309,14 @@ export class TriviumMemoryGraph {
     let factVectors = null;
     if (useVec && embedTextsFn && missingFacts.length > 0) {
       factVectors = await embedTextsFn(missingFacts.map((f) => this.factIndexText(f)));
+    }
+    if (useVec) {
+      for (const [records, vectors] of [[missingEpisodes, epVectors], [missingFacts, factVectors]]) {
+        if (records.length && (!Array.isArray(vectors) || vectors.length !== records.length
+          || vectors.some((v) => !Array.isArray(v) || v.length !== dim || !v.every(Number.isFinite)))) {
+          throw new Error('Embedding response does not match database dimensions');
+        }
+      }
     }
 
     let indexedAnyText = false;
@@ -327,7 +360,7 @@ export class TriviumMemoryGraph {
     }
 
     // Link causal episode edges
-    for (const ep of missingEpisodes) {
+    for (const ep of ledger.episodes) {
       const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
       for (const causeId of ep.causedBy || []) {
         const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
@@ -388,6 +421,15 @@ export class TriviumMemoryGraph {
       }
       indexedAnyText = true;
     }
+    // Replacing a predecessor removes incoming edges from unchanged descendants too.
+    for (const f of ledger.facts) {
+      const id = ledger.indexMeta.nodeMap[`fact:${f.id}`];
+      const previousId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
+      if (Number.isSafeInteger(id) && Number.isSafeInteger(previousId)) {
+        await db.link(id, previousId, 'evolved_from', 0.9);
+        await db.link(previousId, id, 'evolved_into', 0.9);
+      }
+    }
 
     if (indexedAnyText) {
       await db.buildTextIndex();
@@ -395,7 +437,13 @@ export class TriviumMemoryGraph {
       await db.flush();
     }
 
+    ledger.indexMeta.fingerprints = Object.fromEntries([
+      ...ledger.episodes.map((ep) => [`ep:${ep.id}`, JSON.stringify(ep)]),
+      ...ledger.facts.map((f) => [`fact:${f.id}`, JSON.stringify(f)]),
+    ]);
+    ledger.indexMeta.rebuild = false;
     ledger.indexMeta.dirty = false;
+    ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     return db;
   }
 }
