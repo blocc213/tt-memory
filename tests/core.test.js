@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  DEFAULT_GLOBAL_SETTINGS,
+  applyExtractionBatch,
+  createEmptyLedger,
+  detectRecommendedModeFromCard,
+  getActiveFactsAtTurn,
+  getRelationTimeline,
+  registerAlias,
+  resolveCanonicalName,
+  rollbackLedgerToTurn,
+} from '../src/core/state.js';
+import {
+  OWNED_HIDE_FLAG,
+  reconcileAutoHide,
+  restoreAllAutoHidden,
+} from '../src/core/hide-manager.js';
+import { assembleMemoryInjection } from '../src/core/prompt-assembler.js';
+import { buildTriviumNamespace } from '../src/host/tt-host.js';
+
+test('bi-temporal facts preserve evolution history instead of overwriting', () => {
+  const ledger = createEmptyLedger('story');
+  registerAlias(ledger, '沈师兄', '沈清秋');
+  // Generic titles must be rejected
+  assert.equal(registerAlias(ledger, '老婆', '沈清秋'), false);
+
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '沈师兄', target: '洛冰河', isRelation: true, predicate: '态度', object: '戒备疏远', trend: '反感' },
+    ],
+    episodes: [
+      { title: '破庙借伞', summary: '暴雨夜在城外破庙将油纸伞留给对方', quotes: ['这把伞你拿着，别回头。'], entities: ['沈师兄', '洛冰河'], importance: 'milestone' },
+    ],
+  }, { startTurn: 0, endTurn: 3 });
+
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '沈清秋', target: '洛冰河', isRelation: true, predicate: '态度', object: '暗中护持、生死相托', trend: '亲密' },
+    ],
+  }, { startTurn: 4, endTurn: 7 });
+
+  assert.equal(resolveCanonicalName(ledger.aliases, '沈师兄'), '沈清秋');
+  assert.equal(ledger.facts.length, 2);
+
+  // At turn 3, relationship was still '戒备疏远'
+  const atTurn3 = getActiveFactsAtTurn(ledger, 3);
+  assert.equal(atTurn3.length, 1);
+  assert.equal(atTurn3[0].object, '戒备疏远');
+
+  // At turn 7, current relationship is '暗中护持、生死相托' while full history remains intact
+  const atTurn7 = getActiveFactsAtTurn(ledger, 7);
+  assert.equal(atTurn7.length, 1);
+  assert.equal(atTurn7[0].object, '暗中护持、生死相托');
+
+  const timeline = getRelationTimeline(ledger, '沈清秋', '洛冰河', 7);
+  assert.equal(timeline.length, 2);
+  assert.equal(timeline[0].validUntilTurn, 7);
+  assert.equal(timeline[1].validFromTurn, 7);
+});
+
+test('rollbackLedgerToTurn cleanly rewinds episodes, bi-temporal facts, scene and RPG state on swipe/delete', () => {
+  const ledger = createEmptyLedger('rpg');
+
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '第一章·青石镇客栈', presentRoster: [{ name: '艾莉亚', attire: '斗篷', status: '完好' }] },
+    facts: [{ subject: '艾莉亚', predicate: '身份', object: '流浪游侠' }],
+    episodes: [{ title: '初遇', summary: '在客栈换取情报', startTurn: 0, endTurn: 1 }],
+    rpgPatch: { worldLabel: '西幻跑团', resources: { 金币: 50 }, inventoryChanges: [{ name: '铁剑', qty: 1 }] },
+  }, { startTurn: 0, endTurn: 1 });
+
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '第二章·地下迷宫', presentRoster: [{ name: '艾莉亚', attire: '破损斗篷', status: '轻伤' }] },
+    facts: [{ subject: '艾莉亚', predicate: '身份', object: '王室遗孤' }],
+    episodes: [{ title: '身世揭晓', summary: '在祭坛发现纹章戒指', startTurn: 2, endTurn: 3 }],
+    rpgPatch: { resources: { 金币: 10 }, inventoryChanges: [{ name: '纹章戒指', qty: 1 }] },
+  }, { startTurn: 2, endTurn: 3 });
+
+  assert.equal(ledger.lastExtractedTurn, 3);
+  assert.equal(ledger.rpg.resources['金币'], 10);
+
+  // User deletes floors 2..3 -> rollback to turn 1
+  const res = rollbackLedgerToTurn(ledger, 1);
+  assert.equal(res.rolledBack, true);
+  assert.equal(ledger.lastExtractedTurn, 1);
+  assert.equal(ledger.episodes.length, 1);
+  assert.equal(ledger.scene.timeAndPlace, '第一章·青石镇客栈');
+  assert.equal(ledger.rpg.resources['金币'], 50);
+  assert.equal(ledger.rpg.inventory.some((i) => i.name === '纹章戒指'), false);
+
+  const activeFacts = getActiveFactsAtTurn(ledger, 1);
+  assert.equal(activeFacts.length, 1);
+  assert.equal(activeFacts[0].object, '流浪游侠');
+});
+
+test('reconcileAutoHide hides old floors without touching user manual /hide floors', () => {
+  const chat = Array.from({ length: 10 }, (_, idx) => ({
+    mes: `floor ${idx}`,
+    is_system: idx === 2 || idx === 8, // user manually hid floors 2 and 8!
+  }));
+
+  const res = reconcileAutoHide(chat, {
+    enabled: true,
+    lastExtractedTurn: 7,
+    keepVisibleTurns: 3, // hideThrough = 7 - 3 = 4 -> floors 0,1,3,4 auto-hidden; floor 2 untouched
+  });
+
+  assert.equal(res.hideThroughTurn, 4);
+  assert.equal(chat[0].is_system, true);
+  assert.equal(chat[0][OWNED_HIDE_FLAG], true);
+  assert.equal(chat[2].is_system, true);
+  assert.equal(chat[2][OWNED_HIDE_FLAG], undefined); // User manual hide preserved!
+  assert.equal(chat[5].is_system, false);
+
+  // Restore all auto-hidden: floors 2 and 8 must remain hidden!
+  restoreAllAutoHidden(chat);
+  assert.equal(chat[0].is_system, false);
+  assert.equal(chat[2].is_system, true);
+  assert.equal(chat[8].is_system, true);
+});
+
+test('dual-mode prompt assembly hides RPG stats in story mode without deleting RPG data', () => {
+  const ledger = createEmptyLedger('rpg');
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '长安夜雨', presentRoster: [{ name: '李星云', attire: '蓑衣', status: '持剑' }] },
+    facts: [{ subject: '李星云', target: '姬如雪', isRelation: true, predicate: '羁绊', object: '彼此信任' }],
+    episodes: [{ title: '雨夜赠剑', summary: '在桥头立下三月之约', quotes: ['三月之后，不见不散。'] }],
+    rpgPatch: { worldLabel: '江湖录', resources: { 银两: 120 }, inventoryChanges: [{ name: '龙泉剑', qty: 1 }] },
+  }, { startTurn: 0, endTurn: 2 });
+
+  const rpgPrompt = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: ledger.episodes,
+    currentTurn: 3,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+  assert.match(rpgPrompt.text, /江湖录·状态栏/);
+  assert.match(rpgPrompt.text, /银两: 120/);
+  assert.match(rpgPrompt.text, /三月之后，不见不散/);
+
+  // Switch mode to story: RPG block disappears from prompt, but ledger.rpg data stays intact!
+  ledger.mode = 'story';
+  const storyPrompt = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: ledger.episodes,
+    currentTurn: 3,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+  assert.doesNotMatch(storyPrompt.text, /江湖录·状态栏/);
+  assert.doesNotMatch(storyPrompt.text, /银两: 120/);
+  assert.equal(ledger.rpg.resources['银两'], 120);
+});
+
+test('detectRecommendedModeFromCard & TriviumDB namespace sanitization', () => {
+  assert.equal(detectRecommendedModeFromCard('这是一个都市日常恋爱故事，两人相识在咖啡馆。'), 'story');
+  assert.equal(detectRecommendedModeFromCard('【属性面板】HP: 100 | 金币: 50\n【背包】新手铁剑\n【主线任务】讨伐魔王'), 'rpg');
+
+  const ns = buildTriviumNamespace('角色:沈清秋/存档 2026-12-09.jsonl', 1024, 'openai:bge-m3');
+  assert.match(ns, /^[a-z0-9_-]{1,128}$/);
+});

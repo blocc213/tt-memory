@@ -1,0 +1,231 @@
+// Token-budgeted, mode-aware prompt assembler.
+// Story mode emits pure narrative memory cues (zero RPG/table jargon).
+// RPG mode additionally emits the world-adapted RPG status/inventory/quest panel.
+
+import {
+  getActiveFactsAtTurn,
+  getRelationTimeline,
+  resolveCanonicalName,
+} from './state.js';
+
+/**
+ * Fast, deterministic CJK + Latin token estimator (~1 CJK char ≈ 0.7–1 token, 1 English word ≈ 1.3 tokens).
+ */
+export function estimateTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk * 0.85 + other * 0.32);
+}
+
+function fitLinesWithinBudget(lines, maxTokens) {
+  const out = [];
+  let used = 0;
+  for (const line of lines) {
+    if (!line) continue;
+    const cost = estimateTokens(line) + 1;
+    if (used + cost > maxTokens && out.length > 0) break;
+    if (cost > maxTokens && out.length === 0) {
+      // Truncate single oversized line rather than emitting nothing
+      const ratio = Math.max(0.2, maxTokens / cost);
+      out.push(`${line.slice(0, Math.max(40, Math.floor(line.length * ratio)))}…`);
+      used = maxTokens;
+      break;
+    }
+    out.push(line);
+    used += cost;
+  }
+  return { lines: out, tokens: used };
+}
+
+export function formatSceneBlock(scene, maxTokens = 360) {
+  if (!scene) return '';
+  const lines = [];
+  if (scene.timeAndPlace) {
+    lines.push(`- 时空现场：${scene.timeAndPlace}${scene.atmosphere ? `（${scene.atmosphere}）` : ''}`);
+  }
+  if (Array.isArray(scene.presentRoster) && scene.presentRoster.length > 0) {
+    for (const p of scene.presentRoster) {
+      if (!p?.name) continue;
+      const details = [p.attire && `衣着/外观：${p.attire}`, p.status && `状态：${p.status}`]
+        .filter(Boolean)
+        .join('；');
+      lines.push(`- 在场【${p.name}】${details ? `：${details}` : ''}`);
+    }
+  }
+  if (Array.isArray(scene.immediateHooks) && scene.immediateHooks.length > 0) {
+    lines.push(`- 眼前悬念：${scene.immediateHooks.join('；')}`);
+  }
+  if (lines.length === 0) return '';
+  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  return `【当前现场备忘】\n${fitted.lines.join('\n')}`;
+}
+
+export function formatRpgBlock(rpg, maxTokens = 460) {
+  if (!rpg || !rpg.initialized) return '';
+  const lines = [];
+  const statEntries = Object.entries(rpg.stats || {});
+  if (statEntries.length > 0) {
+    lines.push(`- 属性/状态：${statEntries.map(([k, v]) => `${k}: ${v}`).join(' | ')}`);
+  }
+  const resEntries = Object.entries(rpg.resources || {});
+  if (resEntries.length > 0) {
+    lines.push(`- 资源/数值：${resEntries.map(([k, v]) => `${k}: ${v}`).join(' | ')}`);
+  }
+  if (Array.isArray(rpg.inventory) && rpg.inventory.length > 0) {
+    const items = rpg.inventory.map((it) => {
+      const qtyStr = it.qty !== undefined && it.qty !== 1 ? `×${it.qty}` : '';
+      return `${it.name}${qtyStr}${it.desc ? `(${it.desc})` : ''}`;
+    });
+    lines.push(`- 随身物品：${items.join('、')}`);
+  }
+  const activeQuests = (rpg.quests || []).filter((q) => q.status === 'active');
+  if (activeQuests.length > 0) {
+    lines.push(`- 进行中目标：${activeQuests.map((q) => `${q.name}${q.desc ? `（${q.desc}）` : ''}`).join('；')}`);
+  }
+  if (lines.length === 0) return '';
+  const header = rpg.worldLabel ? `【${rpg.worldLabel}·状态栏】` : '【角色状态与行囊】';
+  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  return `${header}\n${fitted.lines.join('\n')}`;
+}
+
+export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn, maxTokens = 560) {
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
+  if (activeFacts.length === 0 && Object.keys(ledger.dossiers || {}).length === 0) return '';
+
+  const focusSet = new Set(
+    (focusEntities || []).map((e) => resolveCanonicalName(ledger.aliases, e)).filter(Boolean),
+  );
+  for (const p of ledger.scene?.presentRoster || []) {
+    if (p?.name) focusSet.add(resolveCanonicalName(ledger.aliases, p.name));
+  }
+
+  // Prioritize pinned facts + focus character facts + recent facts
+  const scoredFacts = activeFacts.map((f) => {
+    const subj = resolveCanonicalName(ledger.aliases, f.subject);
+    const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
+    const isFocus = focusSet.size === 0 || focusSet.has(subj) || (tgt && focusSet.has(tgt));
+    const score = (f.pinned ? 100 : 0) + (isFocus ? 50 : 0) + (f.isRelation ? 15 : 0) + (f.validFromTurn * 0.01);
+    return { fact: f, score, subj, tgt };
+  }).sort((a, b) => b.score - a.score);
+
+  const lines = [];
+  const addedDossiers = new Set();
+  for (const name of focusSet) {
+    const d = ledger.dossiers?.[name];
+    if (d && d.summary && !addedDossiers.has(name)) {
+      addedDossiers.add(name);
+      const tagText = d.tags?.length ? ` [${d.tags.join('/')}]` : '';
+      lines.push(`- ${name}${tagText}：${d.summary}`);
+    }
+  }
+
+  for (const { fact, subj, tgt } of scoredFacts) {
+    if (fact.isRelation && tgt) {
+      // Include brief evolution breadcrumb if this relationship evolved from an older state!
+      const history = getRelationTimeline(ledger, subj, tgt, currentTurn)
+        .filter((h) => h.subject === fact.subject && h.predicate === fact.predicate && h.id !== fact.id);
+      const prevNote = history.length > 0
+        ? `（曾：${history[history.length - 1].object} → 第${fact.validFromTurn + 1}楼起变为现态）`
+        : '';
+      const trendStr = fact.trend ? `[${fact.trend}] ` : '';
+      lines.push(`- ${subj} → ${tgt}（${fact.predicate}）：${trendStr}${fact.object}${prevNote}`);
+    } else {
+      lines.push(`- ${subj}·${fact.predicate}：${fact.object}`);
+    }
+  }
+
+  if (lines.length === 0) return '';
+  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  return `【人物印象与既定事实】\n${fitted.lines.join('\n')}`;
+}
+
+export function formatEpisodesBlock(episodes, currentTurn, maxTokens = 1300) {
+  const valid = (episodes || [])
+    .filter((ep) => ep && ep.startTurn <= currentTurn);
+  if (valid.length === 0) return '';
+
+  const lines = [];
+  // Sort selected episodes chronologically so narrative causality is never scrambled!
+  const chronological = [...valid].sort((a, b) => a.startTurn - b.startTurn);
+  for (const ep of chronological) {
+    const turnLabel = ep.startTurn === ep.endTurn
+      ? `#${ep.startTurn + 1}`
+      : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
+    const pinMark = ep.pinned ? '📌 ' : (ep.importance === 'milestone' ? '⭐ ' : '');
+    const quotePart = Array.isArray(ep.quotes) && ep.quotes.length > 0
+      ? ` 原话：「${ep.quotes.join('」 / 「')}」`
+      : '';
+    const hookPart = ep.hook && !ep.hookResolved ? ` [未完伏笔：${ep.hook}]` : '';
+    lines.push(`- (${turnLabel}) ${pinMark}${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quotePart}${hookPart}`);
+  }
+
+  const fitted = fitLinesWithinBudget(lines, maxTokens);
+  return `【相关往事与原话记忆】\n${fitted.lines.join('\n')}`;
+}
+
+/**
+ * Assembles the final memory prompt block to inject into generation.
+ */
+export function assembleMemoryInjection({
+  ledger,
+  recalledEpisodes = [],
+  focusEntities = [],
+  currentTurn,
+  settings,
+}) {
+  if (!ledger || !settings?.enabled) return { text: '', tokens: 0, sections: {} };
+
+  const budget = settings.tokenBudget || {};
+  const sceneBlock = formatSceneBlock(ledger.scene, budget.scene || 360);
+  // Key mode separation: switching back to 'story' hides RPG tracker without deleting ledger.rpg!
+  const rpgBlock = ledger.mode === 'rpg'
+    ? formatRpgBlock(ledger.rpg, budget.rpg || 460)
+    : '';
+  const relationsBlock = formatRelationsAndFactsBlock(
+    ledger,
+    focusEntities,
+    currentTurn,
+    budget.relations || 560,
+  );
+
+  // Merge pinned episodes + unresolved milestone hooks + dynamically recalled episodes
+  const episodeMap = new Map();
+  for (const ep of ledger.episodes || []) {
+    if (ep.startTurn <= currentTurn && ep.pinned) {
+      episodeMap.set(ep.id, ep);
+    }
+  }
+  for (const ep of recalledEpisodes || []) {
+    if (ep && ep.startTurn <= currentTurn && !episodeMap.has(ep.id)) {
+      episodeMap.set(ep.id, ep);
+    }
+  }
+
+  const episodesBlock = formatEpisodesBlock(
+    Array.from(episodeMap.values()),
+    currentTurn,
+    budget.episodes || 1300,
+  );
+
+  const blocks = [sceneBlock, rpgBlock, relationsBlock, episodesBlock].filter(Boolean);
+  if (blocks.length === 0) return { text: '', tokens: 0, sections: {} };
+
+  const text = `<memory_context>\n以下为截至目前的真实剧情记忆与现场状态，请自然融入叙事与言行，切勿生硬复述清单：\n\n${blocks.join('\n\n')}\n</memory_context>`;
+  return {
+    text,
+    tokens: estimateTokens(text),
+    sections: {
+      scene: sceneBlock,
+      rpg: rpgBlock,
+      relations: relationsBlock,
+      episodes: episodesBlock,
+    },
+  };
+}

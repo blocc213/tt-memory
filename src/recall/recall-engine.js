@@ -1,0 +1,397 @@
+// Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
+// speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
+
+import { embedTexts } from '../ai/llm-client.js';
+import { isUserManuallyHidden } from '../core/hide-manager.js';
+import { assembleMemoryInjection } from '../core/prompt-assembler.js';
+import {
+  getEffectiveAutoHide,
+  getEffectiveKeepVisible,
+  resolveCanonicalName,
+} from '../core/state.js';
+
+export const EXTENSION_PROMPT_KEY = 'tt_memory_context';
+const IN_CHAT_POSITION = 1;
+
+/**
+ * Extracts CJK bigrams + Latin/digit tokens for fast lexical & entity matching.
+ */
+export function tokenizeForRecall(text) {
+  const clean = String(text ?? '').toLowerCase();
+  const tokens = [];
+  const latinMatches = clean.match(/[a-z0-9_]{2,}/g);
+  if (latinMatches) tokens.push(...latinMatches);
+
+  const cjkRuns = clean.match(/[\u4e00-\u9fff]{2,}/g) || [];
+  for (const run of cjkRuns) {
+    if (run.length === 2) {
+      tokens.push(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i++) {
+        tokens.push(run.slice(i, i + 2));
+      }
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Builds recall query signals from recent 3 eligible turns + current scene roster & aliases.
+ */
+export function buildRecallQuery(chat, ledger, currentTurn) {
+  const recentMessages = [];
+  const hi = Math.min((chat?.length ?? 0) - 1, currentTurn);
+  for (let i = hi; i >= 0 && recentMessages.length < 3; i--) {
+    const msg = chat[i];
+    if (!msg || isUserManuallyHidden(msg) || !String(msg.mes || '').trim()) continue;
+    recentMessages.unshift({ turn: i, text: String(msg.mes).trim(), isUser: Boolean(msg.is_user) });
+  }
+
+  const rawQueryText = recentMessages.map((m) => m.text).join('\n');
+  const focusEntities = new Set();
+
+  // 1. Present scene characters provide continuity even when dialogue uses pronouns ("她/那把伞")
+  for (const p of ledger.scene?.presentRoster || []) {
+    if (p?.name) focusEntities.add(resolveCanonicalName(ledger.aliases, p.name));
+  }
+
+  // 2. Match known canonical names & aliases mentioned in recent dialogue
+  const knownAliases = Object.entries(ledger.aliases || {});
+  for (const [alias, canon] of knownAliases) {
+    if (alias && rawQueryText.includes(alias)) {
+      focusEntities.add(canon);
+    }
+  }
+  for (const name of Object.keys(ledger.dossiers || {})) {
+    if (name && rawQueryText.includes(name)) {
+      focusEntities.add(resolveCanonicalName(ledger.aliases, name));
+    }
+  }
+  for (const ep of ledger.episodes || []) {
+    for (const ent of ep.entities || []) {
+      if (ent && rawQueryText.includes(ent)) {
+        focusEntities.add(resolveCanonicalName(ledger.aliases, ent));
+      }
+    }
+  }
+
+  const entityList = Array.from(focusEntities).filter(Boolean);
+  const augmentedQueryText = [
+    rawQueryText.slice(-900),
+    entityList.join(' '),
+    ...(ledger.scene?.immediateHooks || []),
+  ].filter(Boolean).join(' ');
+
+  return {
+    rawQueryText,
+    augmentedQueryText,
+    focusEntities: entityList,
+    queryTokens: new Set(tokenizeForRecall(augmentedQueryText)),
+  };
+}
+
+/**
+ * Fast local associative scorer (entity match + CJK bigram + 1-hop entity/concept diffusion)
+ * acting both as zero-API recall engine and RRF partner to TriviumDB's Rust searchAdvanced.
+ */
+export function scoreEpisodesLocally(ledger, queryInfo, {
+  currentTurn,
+  visibleStartTurn,
+  topK = 8,
+}) {
+  const candidates = (ledger.episodes || []).filter((ep) => {
+    if (!ep || ep.startTurn > currentTurn) return false;
+    // Skip episodes whose entire span is already sitting verbatim in visible recent chat,
+    // unless pinned or carrying an unresolved hook.
+    if (!ep.pinned && !(ep.hook && !ep.hookResolved) && ep.startTurn >= visibleStartTurn) {
+      return false;
+    }
+    return true;
+  });
+
+  if (candidates.length === 0) return [];
+
+  const focusSet = new Set(queryInfo.focusEntities);
+  const qTokens = queryInfo.queryTokens;
+
+  // Stage 1: Direct lexical + entity + hook score
+  const directScores = new Map();
+  for (const ep of candidates) {
+    let score = 0;
+    for (const ent of ep.entities || []) {
+      const canon = resolveCanonicalName(ledger.aliases, ent);
+      if (focusSet.has(canon)) score += 2.4;
+    }
+    const epTokens = tokenizeForRecall(
+      `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
+    );
+    let hits = 0;
+    for (const tok of epTokens) {
+      if (qTokens.has(tok)) hits++;
+    }
+    if (epTokens.length > 0) {
+      score += (hits / Math.sqrt(epTokens.length + 6)) * 4.2;
+    }
+    if (ep.hook && !ep.hookResolved) score += 0.9;
+    if (ep.importance === 'milestone') score += 0.75;
+    else if (ep.importance === 'high') score += 0.35;
+    if (ep.pinned) score += 10.0;
+
+    directScores.set(ep.id, score);
+  }
+
+  // Stage 2: 1-hop global associative diffusion across shared entities/concepts/causal links
+  // (No 80-floor cutoff! Distant Chekhov's guns bridge directly via shared entity/concept!)
+  const seeds = [...candidates]
+    .sort((a, b) => (directScores.get(b.id) || 0) - (directScores.get(a.id) || 0))
+    .slice(0, 4)
+    .filter((ep) => (directScores.get(ep.id) || 0) > 1.2);
+
+  const seedConceptWeights = new Map();
+  const seedCausalTargets = new Set();
+  for (const seed of seeds) {
+    const base = directScores.get(seed.id) || 0;
+    for (const c of seed.concepts || []) {
+      seedConceptWeights.set(c, Math.max(seedConceptWeights.get(c) || 0, base * 0.28));
+    }
+    for (const ent of seed.entities || []) {
+      const canon = resolveCanonicalName(ledger.aliases, ent);
+      if (!focusSet.has(canon)) {
+        seedConceptWeights.set(`ent:${canon}`, Math.max(seedConceptWeights.get(`ent:${canon}`) || 0, base * 0.22));
+      }
+    }
+    for (const causeId of seed.causedBy || []) seedCausalTargets.add(causeId);
+  }
+
+  const finalScored = candidates.map((ep) => {
+    let score = directScores.get(ep.id) || 0;
+    for (const c of ep.concepts || []) {
+      score += seedConceptWeights.get(c) || 0;
+    }
+    for (const ent of ep.entities || []) {
+      const canon = resolveCanonicalName(ledger.aliases, ent);
+      score += seedConceptWeights.get(`ent:${canon}`) || 0;
+    }
+    if (seedCausalTargets.has(ep.id)) score += 1.8;
+    return { ep, score };
+  });
+
+  return finalScored
+    .filter((x) => x.score > 0.65)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK)
+    .map((x) => x.ep);
+}
+
+/**
+ * Combines TriviumDB's native cognitive searchAdvanced (Vector + BM25 + 2-hop Graph PPR +
+ * DPP diversity + Refractory Fatigue) with local alias/hook associative scoring via RRF.
+ */
+export async function recallRelevantEpisodes({
+  db,
+  ledger,
+  chat,
+  currentTurn,
+  settings,
+  topK = 6,
+}) {
+  const autoHide = getEffectiveAutoHide(ledger, settings);
+  const keepVisible = getEffectiveKeepVisible(ledger, settings);
+  const visibleStartTurn = autoHide && ledger.lastExtractedTurn >= 0
+    ? Math.max(0, ledger.lastExtractedTurn - keepVisible + 1)
+    : Math.max(0, currentTurn - keepVisible + 1);
+
+  const queryInfo = buildRecallQuery(chat, ledger, currentTurn);
+  const localHits = scoreEpisodesLocally(ledger, queryInfo, {
+    currentTurn,
+    visibleStartTurn,
+    topK: topK * 2,
+  });
+
+  let dbEpisodeIds = [];
+  if (db && (ledger.episodes?.length || 0) > 0) {
+    try {
+      let queryVec = null;
+      if (settings.embeddingApi?.enabled && settings.embeddingApi?.dims > 0 && queryInfo.augmentedQueryText.trim()) {
+        const vecs = await embedTexts([queryInfo.augmentedQueryText], settings.embeddingApi);
+        if (vecs[0]?.length === db.dim) queryVec = vecs[0];
+      }
+
+      const adv = await db.searchAdvanced(queryVec, {
+        queryText: queryInfo.augmentedQueryText.slice(0, 600),
+        topK: topK * 3,
+        recallK: Math.max(24, topK * 6),
+        rerankK: Math.max(16, topK * 4),
+        expandDepth: 2,
+        edgeDirection: 'both',
+        enableAdvancedPipeline: true,
+        enableTextHybridSearch: true,
+        enableDpp: true,
+        enableRefractoryFatigue: true,
+        payloadFilter: {
+          kind: 'episode',
+          startTurn: { $lte: currentTurn },
+        },
+      });
+
+      dbEpisodeIds = (adv?.hits || [])
+        .map((h) => h?.payload?.epId)
+        .filter(Boolean);
+    } catch (err) {
+      console.warn('[TT-Memory] TriviumDB searchAdvanced fallback to local recall:', err?.message || err);
+    }
+  }
+
+  // Reciprocal Rank Fusion (RRF) over TriviumDB hits + local associative hits
+  const epById = new Map((ledger.episodes || []).map((ep) => [ep.id, ep]));
+  const rrfScores = new Map();
+  const K = 20;
+
+  dbEpisodeIds.forEach((id, rank) => {
+    const ep = epById.get(id);
+    if (!ep || ep.startTurn > currentTurn) return;
+    if (!ep.pinned && !(ep.hook && !ep.hookResolved) && ep.startTurn >= visibleStartTurn) return;
+    rrfScores.set(id, (rrfScores.get(id) || 0) + 1.15 / (K + rank + 1));
+  });
+
+  localHits.forEach((ep, rank) => {
+    rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 1.0 / (K + rank + 1));
+  });
+
+  const fused = Array.from(rrfScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, topK)
+    .map(([id]) => epById.get(id))
+    .filter(Boolean);
+
+  return {
+    episodes: fused,
+    focusEntities: queryInfo.focusEntities,
+    visibleStartTurn,
+    queryPreview: queryInfo.augmentedQueryText.slice(0, 200),
+  };
+}
+
+/**
+ * Computes cache-friendly IN_CHAT injection depth:
+ * Places memory right above the visible recent dialogue window (`boundary` mode)
+ * so earlier prompt prefix cache stays stable while memory remains in the recency zone.
+ */
+export function computeInjectionDepth(chat, ledger, settings) {
+  if (settings.injectionPlacement === 'tail') {
+    return Math.max(1, Math.min(20, Number(settings.tailDepth) || 2));
+  }
+  const keepVisible = getEffectiveKeepVisible(ledger, settings);
+  if (!Array.isArray(chat) || chat.length === 0) return 2;
+
+  let visibleCount = 0;
+  for (let i = chat.length - 1; i >= 0; i--) {
+    if (!chat[i]?.is_system) {
+      visibleCount++;
+      if (visibleCount >= keepVisible) break;
+    }
+  }
+  return Math.max(2, Math.min(keepVisible, visibleCount));
+}
+
+/**
+ * Stateful recall coordinator managing speculative prefetch, same-turn swipe reuse,
+ * and last-injection diagnostics for the Workbench UI preview tab.
+ */
+export class RecallCoordinator {
+  constructor() {
+    this.inflightPrefetch = null;
+    this.lastCommit = null; // { signature, text, tokens, depth, episodes, focusEntities, timestamp }
+  }
+
+  buildTurnSignature(stableId, currentTurn, ledger) {
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}`;
+  }
+
+  invalidate() {
+    this.inflightPrefetch = null;
+    this.lastCommit = null;
+  }
+
+  startPrefetch(params) {
+    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger);
+    if (this.lastCommit?.signature === sig) return;
+    this.inflightPrefetch = {
+      signature: sig,
+      promise: this.executeRecall(params, sig).finally(() => {
+        if (this.inflightPrefetch?.signature === sig) {
+          this.inflightPrefetch = null;
+        }
+      }),
+    };
+  }
+
+  async executeRecall({
+    db,
+    stableId,
+    ledger,
+    chat,
+    currentTurn,
+    settings,
+  }, signature = null) {
+    const sig = signature || this.buildTurnSignature(stableId, currentTurn, ledger);
+
+    const recalled = await recallRelevantEpisodes({
+      db,
+      ledger,
+      chat,
+      currentTurn,
+      settings,
+    });
+
+    const assembled = assembleMemoryInjection({
+      ledger,
+      recalledEpisodes: recalled.episodes,
+      focusEntities: recalled.focusEntities,
+      currentTurn,
+      settings,
+    });
+
+    const depth = computeInjectionDepth(chat, ledger, settings);
+    const result = {
+      signature: sig,
+      text: assembled.text,
+      tokens: assembled.tokens,
+      sections: assembled.sections,
+      depth,
+      episodes: recalled.episodes,
+      focusEntities: recalled.focusEntities,
+      timestamp: Date.now(),
+    };
+    this.lastCommit = result;
+    return result;
+  }
+
+  async prepareForGeneration(params, generationType = '') {
+    const { stableId, ledger, currentTurn, settings, setPromptFn } = params;
+    if (!settings?.enabled || !ledger) {
+      setPromptFn?.('');
+      return null;
+    }
+
+    const sig = this.buildTurnSignature(stableId, currentTurn, ledger);
+    const isReuseEligible = ['swipe', 'continue', 'regenerate'].includes(String(generationType || '').toLowerCase());
+
+    let result = null;
+    if ((isReuseEligible || this.lastCommit?.signature === sig) && this.lastCommit?.signature === sig) {
+      result = this.lastCommit;
+    } else if (this.inflightPrefetch?.signature === sig) {
+      result = await this.inflightPrefetch.promise;
+    } else {
+      result = await this.executeRecall(params, sig);
+    }
+
+    setPromptFn?.(
+      result.text,
+      IN_CHAT_POSITION,
+      result.depth,
+      settings.injectionRole ?? 0,
+    );
+    return result;
+  }
+}

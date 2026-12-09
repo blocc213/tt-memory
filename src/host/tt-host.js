@@ -1,0 +1,401 @@
+// TauriTavern / tt-server native host adapter:
+// Wraps window.__TAURITAVERN__.api.{extension.store, chat, db} + SillyTavern.getContext().
+
+import {
+  mergeGlobalSettings,
+  normalizeLedger,
+  resolveCanonicalName,
+} from '../core/state.js';
+
+export const EXT_NAMESPACE = 'tt-memory';
+
+/**
+ * Deterministic 64-bit FNV-1a hex digest so arbitrary UTF-8 chat IDs & vector profiles
+ * map cleanly into TriviumDB's strict `^[a-z0-9_-]{1,128}$` namespace contract.
+ */
+export function fnv1aHex(input) {
+  const str = String(input ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    h1 ^= code & 0xff;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= (code >> 8) & 0xff;
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
+  return `${hex1}${hex2}`;
+}
+
+export function buildTriviumNamespace(stableChatId, dim = 1, profileKey = 'lexical') {
+  const safeDim = Number.isInteger(dim) && dim > 0 ? dim : 1;
+  const chatDigest = fnv1aHex(stableChatId || 'default-chat');
+  const profDigest = fnv1aHex(profileKey || 'lexical').slice(0, 8);
+  return `ttmem_${chatDigest}_d${safeDim}_${profDigest}`;
+}
+
+export function getStContext() {
+  const ctx = globalThis.SillyTavern?.getContext?.();
+  if (!ctx) throw new Error('SillyTavern.getContext() is not ready');
+  return ctx;
+}
+
+export async function waitForTauriTavern() {
+  const tt = globalThis.window?.__TAURITAVERN__ ?? globalThis.__TAURITAVERN__;
+  if (!tt) {
+    throw new Error('岁时记 (TT-Memory) 需要运行在 TauriTavern / tt-server 环境中');
+  }
+  const ready = tt.ready ?? globalThis.window?.__TAURITAVERN_MAIN_READY__;
+  if (ready) await ready;
+  return tt;
+}
+
+export function getTauriTavernSync() {
+  return globalThis.window?.__TAURITAVERN__ ?? globalThis.__TAURITAVERN__ ?? null;
+}
+
+export async function loadGlobalSettings() {
+  const tt = await waitForTauriTavern();
+  const res = await tt.api.extension.store.tryGetJson({
+    namespace: EXT_NAMESPACE,
+    key: 'settings',
+  });
+  return mergeGlobalSettings(res.found ? res.value : {});
+}
+
+export async function saveGlobalSettings(settings) {
+  const tt = await waitForTauriTavern();
+  const merged = mergeGlobalSettings(settings);
+  await tt.api.extension.store.setJson({
+    namespace: EXT_NAMESPACE,
+    key: 'settings',
+    value: merged,
+  });
+  return merged;
+}
+
+export async function getCurrentChatHandle() {
+  const tt = await waitForTauriTavern();
+  const ref = tt.api.chat.current.ref();
+  if (!ref) return null;
+  return tt.api.chat.current.handle();
+}
+
+export async function loadCurrentChatLedger(fallbackMode = 'story') {
+  const handle = await getCurrentChatHandle();
+  if (!handle) return { handle: null, stableId: '', ledger: null };
+  const stableId = await handle.stableId();
+  let raw = null;
+  try {
+    raw = await handle.store.getJson({
+      namespace: EXT_NAMESPACE,
+      key: 'ledger',
+    });
+  } catch {
+    raw = null;
+  }
+  return {
+    handle,
+    stableId,
+    ledger: normalizeLedger(raw, fallbackMode),
+  };
+}
+
+export async function saveChatLedger(handle, ledger) {
+  if (!handle || !ledger) return;
+  await handle.store.setJson({
+    namespace: EXT_NAMESPACE,
+    key: 'ledger',
+    value: ledger,
+  });
+}
+
+/**
+ * Manages TriviumDB cognitive graph + BM25 + optional vector index for a chat ledger.
+ * Keeps `ledger` in `handle.store` as canonical truth so TriviumDB can be rebuilt
+ * losslessly whenever embedding dimensions or models change.
+ */
+export class TriviumMemoryGraph {
+  constructor(dbApi) {
+    this.dbApi = dbApi;
+    this.openHandles = new Map(); // namespace -> DatabaseHandle
+  }
+
+  async openForLedger(stableId, ledger, embeddingConfig) {
+    const useVec = Boolean(embeddingConfig?.enabled && embeddingConfig?.dims > 0);
+    const dim = useVec ? Number(embeddingConfig.dims) : 1;
+    const profileKey = useVec
+      ? `${embeddingConfig.format}:${embeddingConfig.baseUrl}:${embeddingConfig.model}:${dim}`
+      : 'lexical';
+    const namespace = buildTriviumNamespace(stableId, dim, profileKey);
+
+    let db = this.openHandles.get(namespace);
+    if (!db) {
+      db = await this.dbApi.open(namespace, {
+        dim,
+        storageMode: 'mmap',
+        syncMode: 'normal',
+        loadTextIndex: true,
+        autoBuildQuiver: true,
+      });
+      this.openHandles.set(namespace, db);
+    }
+
+    const profileChanged = ledger.indexMeta.namespace !== namespace
+      || ledger.indexMeta.dim !== dim
+      || ledger.indexMeta.profileHash !== profileKey;
+
+    if (profileChanged) {
+      ledger.indexMeta = {
+        namespace,
+        dim,
+        profileHash: profileKey,
+        dirty: true,
+        nodeMap: {},
+      };
+    }
+
+    return { db, namespace, dim, useVec, needsFullRebuild: profileChanged };
+  }
+
+  async closeNamespace(namespace) {
+    const db = this.openHandles.get(namespace);
+    if (db) {
+      try {
+        await db.close();
+      } finally {
+        this.openHandles.delete(namespace);
+      }
+    }
+  }
+
+  zeroOrUnitVector(dim) {
+    const v = new Array(dim).fill(0);
+    v[0] = 1;
+    return v;
+  }
+
+  async ensureEntityNode(db, ledger, canonicalName, dim) {
+    const name = resolveCanonicalName(ledger.aliases, canonicalName);
+    if (!name) return null;
+    const key = `entity:${name}`;
+    const existingId = ledger.indexMeta.nodeMap[key];
+    if (Number.isInteger(existingId)) {
+      const node = await db.get(existingId);
+      if (node) return existingId;
+    }
+    const id = await db.insert(this.zeroOrUnitVector(dim), {
+      kind: 'entity',
+      name,
+      startTurn: 0,
+    });
+    await db.indexKeyword(id, name);
+    await db.indexText(id, name);
+    ledger.indexMeta.nodeMap[key] = id;
+    return id;
+  }
+
+  episodeIndexText(ep) {
+    const parts = [
+      ep.title,
+      ep.summary,
+      ...(ep.quotes || []),
+      ...(ep.entities || []),
+      ...(ep.concepts || []),
+      ep.hook || '',
+    ].filter(Boolean);
+    return parts.join(' ');
+  }
+
+  factIndexText(fact) {
+    return [
+      fact.subject,
+      fact.predicate,
+      fact.target || '',
+      fact.object,
+      fact.trend || '',
+    ].filter(Boolean).join(' ');
+  }
+
+  /**
+   * Incrementally indexes newly added/modified episodes & facts, or performs a full
+   * clean rebuild if embedding dimension/model changed or rollback occurred.
+   */
+  async syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null) {
+    const { db, dim, useVec, needsFullRebuild } = await this.openForLedger(
+      stableId,
+      ledger,
+      embeddingConfig,
+    );
+
+    // If dirty or dimension/model changed, reconcile nodes against canonical ledger
+    const desiredKeys = new Set();
+    for (const ep of ledger.episodes) desiredKeys.add(`ep:${ep.id}`);
+    for (const f of ledger.facts) desiredKeys.add(`fact:${f.id}`);
+
+    // Delete nodes removed by rollback or manual deletion
+    for (const [key, nodeId] of Object.entries(ledger.indexMeta.nodeMap)) {
+      if ((key.startsWith('ep:') || key.startsWith('fact:')) && !desiredKeys.has(key)) {
+        try {
+          await db.delete(nodeId);
+        } catch {
+          // Node may already be absent in a fresh namespace
+        }
+        delete ledger.indexMeta.nodeMap[key];
+      }
+    }
+
+    // Collect episodes & facts missing from nodeMap (or all if full rebuild)
+    const missingEpisodes = [];
+    for (const ep of ledger.episodes) {
+      const key = `ep:${ep.id}`;
+      const existingId = ledger.indexMeta.nodeMap[key];
+      const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+      if (!present) missingEpisodes.push(ep);
+    }
+
+    const missingFacts = [];
+    for (const f of ledger.facts) {
+      const key = `fact:${f.id}`;
+      const existingId = ledger.indexMeta.nodeMap[key];
+      const present = !needsFullRebuild && Number.isInteger(existingId) && (await db.get(existingId));
+      if (!present) {
+        missingFacts.push(f);
+      } else {
+        // Keep bi-temporal validUntilTurn synced on existing fact nodes
+        await db.patchPayload(existingId, {
+          $set: {
+            validUntilTurn: f.validUntilTurn,
+            supersededBy: f.supersededBy,
+            pinned: Boolean(f.pinned),
+            object: f.object,
+            trend: f.trend,
+          },
+        });
+      }
+    }
+
+    let epVectors = null;
+    if (useVec && embedTextsFn && missingEpisodes.length > 0) {
+      epVectors = await embedTextsFn(missingEpisodes.map((ep) => this.episodeIndexText(ep)));
+    }
+    let factVectors = null;
+    if (useVec && embedTextsFn && missingFacts.length > 0) {
+      factVectors = await embedTextsFn(missingFacts.map((f) => this.factIndexText(f)));
+    }
+
+    let indexedAnyText = false;
+
+    for (let i = 0; i < missingEpisodes.length; i++) {
+      const ep = missingEpisodes[i];
+      const vec = (epVectors && Array.isArray(epVectors[i]) && epVectors[i].length === dim)
+        ? epVectors[i]
+        : this.zeroOrUnitVector(dim);
+      const id = await db.insert(vec, {
+        kind: 'episode',
+        epId: ep.id,
+        title: ep.title,
+        summary: ep.summary,
+        quotes: ep.quotes || [],
+        startTurn: ep.startTurn,
+        endTurn: ep.endTurn,
+        entities: ep.entities || [],
+        concepts: ep.concepts || [],
+        hook: ep.hook || '',
+        hookResolved: Boolean(ep.hookResolved),
+        importance: ep.importance || 'normal',
+        pinned: Boolean(ep.pinned),
+      });
+      ledger.indexMeta.nodeMap[`ep:${ep.id}`] = id;
+
+      await db.indexText(id, this.episodeIndexText(ep));
+      for (const ent of ep.entities || []) {
+        await db.indexKeyword(id, ent);
+        const entNodeId = await this.ensureEntityNode(db, ledger, ent, dim);
+        if (entNodeId !== null) {
+          const weight = ep.importance === 'milestone' ? 1.0 : (ep.importance === 'high' ? 0.85 : 0.7);
+          await db.link(entNodeId, id, 'participated', weight);
+          await db.link(id, entNodeId, 'mentions', weight);
+        }
+      }
+      for (const c of ep.concepts || []) {
+        await db.indexKeyword(id, c);
+      }
+      indexedAnyText = true;
+    }
+
+    // Link causal episode edges
+    for (const ep of missingEpisodes) {
+      const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+      for (const causeId of ep.causedBy || []) {
+        const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
+        if (Number.isInteger(epNodeId) && Number.isInteger(causeNodeId)) {
+          await db.link(epNodeId, causeNodeId, 'caused_by', 0.9);
+          await db.link(causeNodeId, epNodeId, 'leads_to', 0.85);
+        }
+      }
+    }
+
+    for (let i = 0; i < missingFacts.length; i++) {
+      const f = missingFacts[i];
+      const vec = (factVectors && Array.isArray(factVectors[i]) && factVectors[i].length === dim)
+        ? factVectors[i]
+        : this.zeroOrUnitVector(dim);
+      const id = await db.insert(vec, {
+        kind: 'fact',
+        factId: f.id,
+        subject: f.subject,
+        predicate: f.predicate,
+        object: f.object,
+        isRelation: Boolean(f.isRelation),
+        target: f.target,
+        trend: f.trend,
+        startTurn: f.validFromTurn,
+        validFromTurn: f.validFromTurn,
+        validUntilTurn: f.validUntilTurn,
+        supersededBy: f.supersededBy,
+        evolvedFrom: f.evolvedFrom,
+        pinned: Boolean(f.pinned),
+      });
+      ledger.indexMeta.nodeMap[`fact:${f.id}`] = id;
+
+      await db.indexText(id, this.factIndexText(f));
+      await db.indexKeyword(id, f.subject);
+      const subjId = await this.ensureEntityNode(db, ledger, f.subject, dim);
+      if (subjId !== null) {
+        await db.link(subjId, id, 'has_fact', 0.85);
+        await db.link(id, subjId, 'about_entity', 0.85);
+      }
+      if (f.target) {
+        await db.indexKeyword(id, f.target);
+        const targetId = await this.ensureEntityNode(db, ledger, f.target, dim);
+        if (targetId !== null) {
+          await db.link(targetId, id, 'has_fact', 0.8);
+          if (subjId !== null && subjId !== targetId) {
+            await db.link(subjId, targetId, 'relation', 0.85);
+            await db.link(targetId, subjId, 'relation', 0.85);
+          }
+        }
+      }
+      if (f.evolvedFrom) {
+        const prevNodeId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
+        if (Number.isInteger(prevNodeId)) {
+          await db.link(id, prevNodeId, 'evolved_from', 0.9);
+          await db.link(prevNodeId, id, 'evolved_into', 0.9);
+        }
+      }
+      indexedAnyText = true;
+    }
+
+    if (indexedAnyText) {
+      await db.buildTextIndex();
+    } else {
+      await db.flush();
+    }
+
+    ledger.indexMeta.dirty = false;
+    return db;
+  }
+}

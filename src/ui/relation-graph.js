@@ -1,0 +1,289 @@
+// Lightweight zero-dependency SVG force-directed character relationship graph.
+// Supports node drag, click-to-inspect person or relationship edge, and trend color coding.
+
+import { getActiveFactsAtTurn, resolveCanonicalName } from '../core/state.js';
+
+const TREND_COLORS = {
+  生死相托: '#f43f5e',
+  亲密: '#fb7185',
+  信赖: '#10b981',
+  缓和: '#38bdf8',
+  陌生: '#94a3b8',
+  戒备: '#f59e0b',
+  敌视: '#ef4444',
+  破裂: '#dc2626',
+};
+
+function colorForTrend(trend) {
+  return TREND_COLORS[trend] || '#60a5fa';
+}
+
+export function buildGraphData(ledger, protagonistName = '', currentTurn = Infinity) {
+  const nodeMap = new Map();
+  const presentSet = new Set(
+    (ledger.scene?.presentRoster || []).map((p) => resolveCanonicalName(ledger.aliases, p?.name)).filter(Boolean),
+  );
+  const protag = resolveCanonicalName(ledger.aliases, protagonistName);
+
+  const ensureNode = (rawName) => {
+    const name = resolveCanonicalName(ledger.aliases, rawName);
+    if (!name) return null;
+    if (!nodeMap.has(name)) {
+      nodeMap.set(name, {
+        id: name,
+        label: name,
+        isProtagonist: Boolean(protag && name === protag),
+        isPresent: presentSet.has(name),
+        degree: 0,
+      });
+    }
+    return nodeMap.get(name);
+  };
+
+  for (const name of Object.keys(ledger.dossiers || {})) ensureNode(name);
+  for (const p of ledger.scene?.presentRoster || []) ensureNode(p?.name);
+
+  const activeRelations = getActiveFactsAtTurn(ledger, currentTurn)
+    .filter((f) => f.isRelation && f.subject && f.target);
+
+  // Pairwise edge aggregation so A->B and B->A render cleanly
+  const pairMap = new Map();
+  for (const rel of activeRelations) {
+    const srcNode = ensureNode(rel.subject);
+    const dstNode = ensureNode(rel.target);
+    if (!srcNode || !dstNode || srcNode.id === dstNode.id) continue;
+
+    srcNode.degree++;
+    dstNode.degree++;
+
+    const pairKey = [srcNode.id, dstNode.id].sort().join('::');
+    if (!pairMap.has(pairKey)) {
+      pairMap.set(pairKey, {
+        key: pairKey,
+        a: srcNode.id,
+        b: dstNode.id,
+        relations: [],
+      });
+    }
+    pairMap.get(pairKey).relations.push({
+      ...rel,
+      subject: srcNode.id,
+      target: dstNode.id,
+    });
+  }
+
+  return {
+    nodes: Array.from(nodeMap.values()),
+    edges: Array.from(pairMap.values()),
+  };
+}
+
+export function renderRelationGraphSvg(container, ledger, {
+  protagonistName = '',
+  currentTurn = Infinity,
+  selectedKey = '',
+  onSelect = () => {},
+} = {}) {
+  container.innerHTML = '';
+  const { nodes, edges } = buildGraphData(ledger, protagonistName, currentTurn);
+
+  if (nodes.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'ttm-empty-hint';
+    empty.textContent = '暂无已归档人物关系（开始聊天触发记账或手动添加人物事实后自动生成关系网）';
+    container.appendChild(empty);
+    return;
+  }
+
+  const width = Math.max(480, container.clientWidth || 640);
+  const height = 310;
+  const cx = width / 2;
+  const cy = height / 2;
+
+  // Deterministic circular seed + 80 iterations of spring-repulsion relaxation
+  nodes.forEach((n, idx) => {
+    if (n.isProtagonist) {
+      n.x = cx;
+      n.y = cy;
+    } else {
+      const angle = (2 * Math.PI * idx) / Math.max(1, nodes.length);
+      const radius = Math.min(width, height) * 0.34;
+      n.x = cx + radius * Math.cos(angle);
+      n.y = cy + radius * Math.sin(angle);
+    }
+    n.vx = 0;
+    n.vy = 0;
+  });
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  for (let step = 0; step < 85; step++) {
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i];
+        const b = nodes[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        const distSq = Math.max(120, dx * dx + dy * dy);
+        const dist = Math.sqrt(distSq);
+        const force = 5200 / distSq;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        a.vx -= fx;
+        a.vy -= fy;
+        b.vx += fx;
+        b.vy += fy;
+      }
+    }
+    for (const edge of edges) {
+      const a = byId.get(edge.a);
+      const b = byId.get(edge.b);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+      const targetLen = 145;
+      const k = (dist - targetLen) * 0.045;
+      const fx = (dx / dist) * k;
+      const fy = (dy / dist) * k;
+      a.vx += fx;
+      a.vy += fy;
+      b.vx -= fx;
+      b.vy -= fy;
+    }
+    for (const n of nodes) {
+      n.vx += (cx - n.x) * 0.012;
+      n.vy += (cy - n.y) * 0.015;
+      n.x = Math.max(54, Math.min(width - 54, n.x + n.vx * 0.35));
+      n.y = Math.max(38, Math.min(height - 38, n.y + n.vy * 0.35));
+      n.vx *= 0.55;
+      n.vy *= 0.55;
+    }
+  }
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  svg.setAttribute('class', 'ttm-graph-svg');
+
+  const edgeLayer = document.createElementNS(NS, 'g');
+  const nodeLayer = document.createElementNS(NS, 'g');
+  svg.append(edgeLayer, nodeLayer);
+
+  const edgeEls = edges.map((edge) => {
+    const primary = edge.relations[edge.relations.length - 1];
+    const stroke = colorForTrend(primary?.trend);
+    const isSelected = selectedKey === `edge:${edge.key}`;
+
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', `ttm-graph-edge${isSelected ? ' is-selected' : ''}`);
+
+    const line = document.createElementNS(NS, 'line');
+    line.setAttribute('stroke', stroke);
+    line.setAttribute('stroke-width', isSelected ? '3.4' : '2');
+    line.setAttribute('stroke-opacity', isSelected ? '1' : '0.78');
+
+    const hitLine = document.createElementNS(NS, 'line');
+    hitLine.setAttribute('stroke', 'transparent');
+    hitLine.setAttribute('stroke-width', '14');
+
+    const label = document.createElementNS(NS, 'text');
+    label.setAttribute('class', 'ttm-graph-edge-label');
+    label.setAttribute('text-anchor', 'middle');
+    const summaryText = primary?.trend
+      ? primary.trend
+      : String(primary?.object || primary?.predicate || '').slice(0, 8);
+    label.textContent = summaryText;
+
+    g.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      onSelect({ type: 'edge', key: `edge:${edge.key}`, a: edge.a, b: edge.b, relations: edge.relations });
+    });
+
+    g.append(line, hitLine, label);
+    edgeLayer.appendChild(g);
+    return { edge, line, hitLine, label };
+  });
+
+  const nodeEls = nodes.map((node) => {
+    const isSelected = selectedKey === `node:${node.id}`;
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', `ttm-graph-node${isSelected ? ' is-selected' : ''}`);
+
+    const circle = document.createElementNS(NS, 'circle');
+    const r = node.isProtagonist ? 22 : (node.isPresent ? 19 : 16);
+    circle.setAttribute('r', String(r));
+    circle.setAttribute(
+      'fill',
+      node.isProtagonist ? '#6366f1' : (node.isPresent ? '#0ea5e9' : '#334155'),
+    );
+    circle.setAttribute('stroke', isSelected ? '#fde047' : (node.isPresent ? '#7dd3fc' : '#64748b'));
+    circle.setAttribute('stroke-width', isSelected ? '3' : '1.8');
+
+    const text = document.createElementNS(NS, 'text');
+    text.setAttribute('class', 'ttm-graph-node-label');
+    text.setAttribute('text-anchor', 'middle');
+    text.setAttribute('dy', String(r + 14));
+    text.textContent = node.label.length > 8 ? `${node.label.slice(0, 8)}…` : node.label;
+
+    const badge = document.createElementNS(NS, 'text');
+    badge.setAttribute('class', 'ttm-graph-node-inner');
+    badge.setAttribute('text-anchor', 'middle');
+    badge.setAttribute('dy', '4');
+    badge.textContent = node.label.slice(0, 2);
+
+    // Pointer drag + click distinction
+    let dragging = false;
+    let moved = false;
+    g.addEventListener('pointerdown', (ev) => {
+      dragging = true;
+      moved = false;
+      g.setPointerCapture(ev.pointerId);
+    });
+    g.addEventListener('pointermove', (ev) => {
+      if (!dragging) return;
+      const rect = svg.getBoundingClientRect();
+      const scaleX = width / Math.max(1, rect.width);
+      const scaleY = height / Math.max(1, rect.height);
+      const nx = Math.max(36, Math.min(width - 36, (ev.clientX - rect.left) * scaleX));
+      const ny = Math.max(28, Math.min(height - 34, (ev.clientY - rect.top) * scaleY));
+      if (Math.hypot(nx - node.x, ny - node.y) > 3) moved = true;
+      node.x = nx;
+      node.y = ny;
+      updatePositions();
+    });
+    g.addEventListener('pointerup', (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      g.releasePointerCapture(ev.pointerId);
+      if (!moved) {
+        onSelect({ type: 'node', key: `node:${node.id}`, name: node.id });
+      }
+    });
+
+    g.append(circle, badge, text);
+    nodeLayer.appendChild(g);
+    return { node, g };
+  });
+
+  function updatePositions() {
+    for (const { edge, line, hitLine, label } of edgeEls) {
+      const a = byId.get(edge.a);
+      const b = byId.get(edge.b);
+      if (!a || !b) continue;
+      for (const l of [line, hitLine]) {
+        l.setAttribute('x1', String(a.x));
+        l.setAttribute('y1', String(a.y));
+        l.setAttribute('x2', String(b.x));
+        l.setAttribute('y2', String(b.y));
+      }
+      label.setAttribute('x', String((a.x + b.x) / 2));
+      label.setAttribute('y', String((a.y + b.y) / 2 - 6));
+    }
+    for (const { node, g } of nodeEls) {
+      g.setAttribute('transform', `translate(${node.x},${node.y})`);
+    }
+  }
+
+  updatePositions();
+  container.appendChild(svg);
+}

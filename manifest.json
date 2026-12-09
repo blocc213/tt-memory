@@ -1,0 +1,12 @@
+{
+  "display_name": "岁时记 (TT-Memory)",
+  "loading_order": 15,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "blocc213",
+  "version": "1.0.0",
+  "homePage": "https://github.com/blocc213/tt-memory",
+  "generate_interceptor": "ttMemoryGenerateInterceptor"
+}
