@@ -73,6 +73,16 @@ export class MemoryWorkbenchUI {
     if (btnEl) btnEl.classList.toggle('has-error', hasError);
   }
 
+  updateVectorProgressDom() {
+    if (!this.overlay || this.overlay.style.display === 'none') return;
+    const vs = this.ctrl?.vectorSyncState;
+    if (!vs) return;
+    const fill = this.overlay.querySelector('#ttm-vec-prog-fill');
+    if (fill) fill.style.width = `${vs.pct || 0}%`;
+    const txt = this.overlay.querySelector('#ttm-vec-prog-text');
+    if (txt) txt.textContent = vs.text || '';
+  }
+
   mountMenuTriggers() {
     if (typeof document === 'undefined') return;
 
@@ -977,10 +987,39 @@ export class MemoryWorkbenchUI {
     const rerank = settings.rerankApi || {};
     const lastPreview = this.ctrl.recallCoordinator?.lastCommit;
 
-    const embOpen = Boolean(this.openDisclosures.emb || emb.enabled || this.fetchedModels.embedding.length);
+    const savedEmb = this.ctrl.settings?.embeddingApi || emb;
+    const embDraftDirty = Boolean(
+      this.settingsDraft
+      && ['enabled', 'format', 'baseUrl', 'apiKey', 'model'].some((k) => (emb[k] ?? '') !== (savedEmb[k] ?? '')),
+    );
+    const integrity = this.ctrl.getVectorIndexIntegrity?.() || null;
+    const vecSync = this.ctrl.vectorSyncState || { running: false, done: 0, total: 0, pct: 0, text: '' };
+    const embError = this.ctrl.syncHealth?.scope === 'embedding' && this.ctrl.syncHealth?.state === 'error'
+      ? this.ctrl.syncHealth.message
+      : '';
+
+    const embOpen = Boolean(
+      this.openDisclosures.emb
+      || emb.enabled
+      || savedEmb.enabled
+      || vecSync.running
+      || embError
+      || (integrity && savedEmb.enabled && integrity.missingTotal > 0)
+      || this.fetchedModels.embedding.length,
+    );
     const rerankOpen = Boolean(this.openDisclosures.rerank || rerank.enabled || this.fetchedModels.rerank.length);
     const previewOpen = Boolean(this.openDisclosures.preview || lastPreview);
     const dbOpen = Boolean(this.openDisclosures.db || this.dbInspection);
+
+    const embSummaryMeta = vecSync.running
+      ? `正在同步 ${vecSync.done}/${vecSync.total} (${vecSync.pct || 0}%)`
+      : savedEmb.enabled
+        ? (integrity && integrity.missingTotal > 0
+          ? `<span class="ttm-vec-warn-text">已开启 · 缺漏 ${integrity.missingTotal} 条待补齐</span>`
+          : (integrity && integrity.totalExpected > 0 && integrity.validDims
+            ? `已开启 · ${integrity.dim} 维 · 完整 ${integrity.totalIndexed}/${integrity.totalExpected}`
+            : `已开启${savedEmb.dims > 0 ? ` · ${savedEmb.dims} 维` : ''}`))
+        : '未开启';
 
     container.innerHTML = `
       <section class="ttm-section">
@@ -1055,30 +1094,23 @@ export class MemoryWorkbenchUI {
         <details class="ttm-disclosure" id="ttm-disc-emb" ${embOpen ? 'open' : ''}>
           <summary>
             <span>语义向量检索 (Embedding)</span>
-            <span class="ttm-disclosure-meta">${emb.enabled ? `已开启${emb.dims > 0 ? ` · ${emb.dims} 维` : ''}` : '未开启'}</span>
+            <span class="ttm-disclosure-meta">${embSummaryMeta}</span>
           </summary>
           <div class="ttm-disclosure-body">
-            <div style="margin-bottom:10px;">
+            <div style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
               <label class="ttm-field-inline">
                 <input type="checkbox" class="ttm-switch" id="ttm-emb-enabled" ${emb.enabled ? 'checked' : ''}>
                 <span>启用语义向量检索 ${emb.dims > 0 ? `(当前维度 ${emb.dims})` : ''}</span>
               </label>
+              <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-emb-test">测试并探测维度</button>
             </div>
-            <div class="ttm-grid-3">
+            <div class="ttm-grid-2">
               <div class="ttm-field">
                 <span>向量接口格式</span>
                 <select id="ttm-emb-format">
                   <option value="openai" ${emb.format === 'openai' ? 'selected' : ''}>OpenAI 兼容</option>
                   <option value="gemini" ${emb.format === 'gemini' ? 'selected' : ''}>Google Gemini Embedding</option>
                 </select>
-              </div>
-              <div class="ttm-field">
-                <span>向量 Base URL（留空复用后勤地址）</span>
-                <input type="text" id="ttm-emb-url" placeholder="留空复用后勤地址" value="${esc(emb.baseUrl)}">
-              </div>
-              <div class="ttm-field">
-                <span>向量 API Key（留空复用后勤密钥）</span>
-                <input type="password" id="ttm-emb-key" placeholder="留空复用后勤密钥" value="${esc(emb.apiKey)}">
               </div>
               <div class="ttm-field">
                 <span>向量模型名称</span>
@@ -1088,13 +1120,80 @@ export class MemoryWorkbenchUI {
                 </div>
                 ${this.renderModelSelectHtml('ttm-emb-model-select', this.fetchedModels.embedding, emb.model)}
               </div>
-              <div class="ttm-field" style="justify-content:flex-end;">
-                <button type="button" class="ttm-btn" id="ttm-emb-test">测试并探测维度</button>
+              <div class="ttm-field">
+                <span>向量 Base URL（留空复用后勤地址）</span>
+                <input type="text" id="ttm-emb-url" placeholder="留空复用后勤地址" value="${esc(emb.baseUrl)}">
               </div>
-              <div class="ttm-field" style="justify-content:flex-end;">
-                <button type="button" class="ttm-btn" id="ttm-emb-rebuild">重建当前存档向量索引</button>
+              <div class="ttm-field">
+                <span>向量 API Key（留空复用后勤密钥）</span>
+                <input type="password" id="ttm-emb-key" placeholder="留空复用后勤密钥" value="${esc(emb.apiKey)}">
               </div>
             </div>
+
+            ${integrity ? (() => {
+              let tone = 'muted';
+              let diagText = '';
+              if (embDraftDirty) {
+                tone = 'warn';
+                diagText = '上方向量接口配置有未保存更改，请先点击「测试并探测维度」或「保存全部接口设置」生效。';
+              } else if (embError) {
+                tone = 'danger';
+                diagText = embError;
+              } else if (!savedEmb.enabled) {
+                tone = 'muted';
+                diagText = integrity.missingTotal > 0
+                  ? `当前未开启语义向量接口；本地 BM25 与图谱索引有 ${integrity.missingTotal} 条待同步。`
+                  : '当前未开启语义向量接口；以上记录均已建立本地 BM25 与图谱关系索引（零额外 API 费用）。';
+              } else if (!integrity.validDims) {
+                tone = 'warn';
+                diagText = '已勾选启用向量检索但尚未探测维度，请先点击右上角「测试并探测维度」。';
+              } else if (integrity.totalExpected === 0) {
+                tone = 'muted';
+                diagText = '当前存档尚无已归档记忆，归档对话后将自动生成向量。';
+              } else if (integrity.missingTotal > 0) {
+                tone = 'warn';
+                diagText = `检测到缺漏 ${integrity.missingTotal} 条记录尚未生成向量（可能因接口限流波动或手动暂停），点击「补齐缺漏」仅增量计算漏项，不重复扣费。`;
+              } else {
+                tone = 'ok';
+                diagText = `向量索引完整无缺漏（模型 ${integrity.model || savedEmb.model || '当前模型'} · ${integrity.dim} 维 · 共 ${integrity.totalIndexed} 条已入库）。`;
+              }
+
+              return `
+                <div class="ttm-vec-panel" id="ttm-vec-panel">
+                  <div class="ttm-vec-head">
+                    <span class="ttm-vec-title">存档向量索引 · 此聊天</span>
+                    <span class="ttm-muted">${savedEmb.enabled && integrity.validDims ? `维度 ${integrity.dim}` : '本地检索模式'}</span>
+                  </div>
+                  <div class="ttm-vec-stats">
+                    <span>纪事向量 <strong>${integrity.episodes.indexed} / ${integrity.episodes.expected}</strong></span>
+                    <span class="ttm-vec-sep">·</span>
+                    <span>关系事实 <strong>${integrity.facts.indexed} / ${integrity.facts.expected}</strong></span>
+                    <span class="ttm-vec-sep">·</span>
+                    <span>原文切片 <strong>${integrity.rawChunksEnabled ? `${integrity.chunks.indexed} / ${integrity.chunks.expected}` : '已关闭'}</strong></span>
+                  </div>
+                  <div class="ttm-vec-status" id="ttm-vec-integrity" data-tone="${tone}">${esc(diagText)}</div>
+                  ${vecSync.running ? `
+                    <div class="ttm-vec-progress" id="ttm-vec-progress">
+                      <div class="ttm-vec-bar">
+                        <div class="ttm-vec-bar-fill" id="ttm-vec-prog-fill" style="width:${vecSync.pct || 0}%"></div>
+                      </div>
+                      <span class="ttm-vec-prog-label" id="ttm-vec-prog-text">${esc(vecSync.text || '正在同步向量...')}</span>
+                    </div>
+                  ` : ''}
+                  <div class="ttm-vec-actions">
+                    <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${vecSync.running || embDraftDirty || integrity.missingTotal === 0 || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
+                      补齐缺漏${integrity.missingTotal > 0 ? ` (${integrity.missingTotal})` : ''}
+                    </button>
+                    <button type="button" class="ttm-btn" id="ttm-emb-rebuild" ${vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>完整重建</button>
+                    ${vecSync.running ? '<button type="button" class="ttm-btn ttm-btn-danger" id="ttm-vec-cancel">取消同步</button>' : ''}
+                  </div>
+                </div>
+              `;
+            })() : `
+              <div style="margin-top:10px;display:flex;justify-content:flex-end;">
+                <button type="button" class="ttm-btn" id="ttm-emb-rebuild" disabled>完整重建（需先打开存档）</button>
+              </div>
+            `}
           </div>
         </details>
 
@@ -1477,12 +1576,32 @@ export class MemoryWorkbenchUI {
       }
     }));
 
+    container.querySelector('#ttm-vec-repair')?.addEventListener('click', async () => {
+      this.openDisclosures.emb = true;
+      this.setStatus('正在增量补齐缺失的向量索引（已有向量不重复计算）...');
+      try {
+        const res = await this.ctrl.repairVectorIndexNow?.();
+        this.setStatus(res?.missingTotal === 0
+          ? `缺漏补齐完成，当前共 ${res.totalIndexed} 条向量完整入库`
+          : '向量补齐任务已结束');
+      } catch (err) {
+        this.setStatus(`补齐缺漏失败：${err.message}`);
+      }
+      this.render();
+    });
+
+    container.querySelector('#ttm-vec-cancel')?.addEventListener('click', () => {
+      this.ctrl.cancelVectorSync?.();
+      this.setStatus('已停止向量同步，已完成批次已保留，可随时点击「补齐缺漏」继续');
+      this.render();
+    });
+
     container.querySelector('#ttm-emb-rebuild')?.addEventListener('click', async () => {
       this.openDisclosures.emb = true;
-      this.setStatus('正在从已有纪事与事实重建 TriviumDB 索引...');
+      this.setStatus('正在从已有纪事与原文切片完整重建 TriviumDB 向量索引...');
       try {
-        await this.ctrl.rebuildVectorIndexNow();
-        this.setStatus('TriviumDB 记忆图谱与向量索引重建完成');
+        const res = await this.ctrl.rebuildVectorIndexNow();
+        this.setStatus(`TriviumDB 向量索引完整重建完成（共 ${res?.totalIndexed ?? 0} 条）`);
       } catch (err) {
         this.setStatus(`重建索引失败：${err.message}`);
       }

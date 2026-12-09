@@ -120,16 +120,86 @@ export class TriviumMemoryGraph {
     this.syncQueue = Promise.resolve();
   }
 
+  resolveProfileInfo(stableId, embeddingConfig) {
+    const useVec = Boolean(embeddingConfig?.enabled);
+    const validDims = Number.isSafeInteger(embeddingConfig?.dims) && embeddingConfig.dims >= 1;
+    const dim = (useVec && validDims) ? embeddingConfig.dims : 1;
+    const profileKey = (useVec && validDims)
+      ? `${embeddingConfig.format}:${embeddingConfig.baseUrl}:${embeddingConfig.model}:${dim}`
+      : 'lexical';
+    const namespace = buildTriviumNamespace(stableId, dim, profileKey);
+    return { useVec, validDims, dim, profileKey, namespace };
+  }
+
+  getIntegritySummary(stableId, ledger, embeddingConfig, options = {}) {
+    if (!ledger || !stableId) return null;
+    const { useVec, validDims, dim, profileKey, namespace } = this.resolveProfileInfo(stableId, embeddingConfig);
+    const rawChunksEnabled = options.enableRawChunks !== false;
+    const archivedChunks = (Array.isArray(options.chat) && rawChunksEnabled && ledger.lastExtractedTurn >= 0)
+      ? buildArchivedRawChunks(options.chat, ledger.lastExtractedTurn, {
+        userName: options.userName || '玩家',
+        charName: options.charName || '角色',
+      })
+      : [];
+
+    const expectedEpisodes = (ledger.episodes || []).length;
+    const expectedFacts = (ledger.facts || []).length;
+    const expectedChunks = archivedChunks.length;
+    const totalExpected = expectedEpisodes + expectedFacts + expectedChunks;
+
+    const meta = ledger.indexMeta || {};
+    const aliasesFp = JSON.stringify(ledger.aliases || {});
+    const profileMatches = !useVec || validDims
+      ? (
+        meta.namespace === namespace
+        && meta.dim === dim
+        && meta.profileHash === profileKey
+        && meta.schemaVer === 2
+        && !meta.rebuild
+        && meta.aliasesFingerprint === aliasesFp
+      )
+      : false;
+
+    const nodeMap = profileMatches ? (meta.nodeMap || {}) : {};
+    const fps = profileMatches ? (meta.fingerprints || {}) : {};
+
+    const indexedEpisodes = profileMatches
+      ? (ledger.episodes || []).filter((ep) => Number.isSafeInteger(nodeMap[`ep:${ep.id}`]) && fps[`ep:${ep.id}`] === JSON.stringify(ep)).length
+      : 0;
+    const indexedFacts = profileMatches
+      ? (ledger.facts || []).filter((f) => Number.isSafeInteger(nodeMap[`fact:${f.id}`]) && fps[`fact:${f.id}`] === JSON.stringify(f)).length
+      : 0;
+    const indexedChunks = profileMatches
+      ? archivedChunks.filter((c) => Number.isSafeInteger(nodeMap[c.key]) && fps[c.key] === c.hash).length
+      : 0;
+
+    const totalIndexed = indexedEpisodes + indexedFacts + indexedChunks;
+    const missingTotal = Math.max(0, totalExpected - totalIndexed);
+
+    return {
+      useVec,
+      validDims,
+      dim,
+      model: useVec ? String(embeddingConfig?.model || '') : '',
+      namespace,
+      profileMatches,
+      rawChunksEnabled,
+      episodes: { indexed: indexedEpisodes, expected: expectedEpisodes },
+      facts: { indexed: indexedFacts, expected: expectedFacts },
+      chunks: { indexed: indexedChunks, expected: expectedChunks },
+      totalIndexed,
+      totalExpected,
+      missingTotal,
+      complete: (!useVec || validDims) && missingTotal === 0,
+    };
+  }
+
   async openForLedger(stableId, ledger, embeddingConfig) {
     const useVec = Boolean(embeddingConfig?.enabled);
     if (useVec && (!Number.isSafeInteger(embeddingConfig.dims) || embeddingConfig.dims < 1)) {
       throw new Error('请先测试向量接口并确认有效维度');
     }
-    const dim = useVec ? embeddingConfig.dims : 1;
-    const profileKey = useVec
-      ? `${embeddingConfig.format}:${embeddingConfig.baseUrl}:${embeddingConfig.model}:${dim}`
-      : 'lexical';
-    const namespace = buildTriviumNamespace(stableId, dim, profileKey);
+    const { dim, profileKey, namespace } = this.resolveProfileInfo(stableId, embeddingConfig);
 
     // Always acquire via dbApi.open() per Database.md contract: host shares open instances
     // in O(1) and transparently reopens namespaces closed by TT-Sync or archive imports.
@@ -151,7 +221,9 @@ export class TriviumMemoryGraph {
         dim,
         profileHash: profileKey,
         dirty: true,
+        rebuild: false,
         nodeMap: {},
+        fingerprints: {},
       };
     }
 
@@ -225,7 +297,9 @@ export class TriviumMemoryGraph {
       try {
         return await this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options);
       } catch (err) {
-        ledger.indexMeta.rebuild = true;
+        if (!err?.isEmbedFailure) {
+          ledger.indexMeta.rebuild = true;
+        }
         throw err;
       }
     });
@@ -265,6 +339,9 @@ export class TriviumMemoryGraph {
       }
       ledger.indexMeta.nodeMap = {};
       ledger.indexMeta.fingerprints = {};
+      ledger.indexMeta.rebuild = false;
+      ledger.indexMeta.schemaVer = 2;
+      ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     }
     let deletedAny = false;
     const fingerprints = ledger.indexMeta.fingerprints ||= {};
@@ -279,6 +356,7 @@ export class TriviumMemoryGraph {
       if (Number.isSafeInteger(id) && fingerprints[key] !== fp) {
         await db.delete(id);
         delete ledger.indexMeta.nodeMap[key];
+        delete fingerprints[key];
         deletedAny = true;
       }
     }
@@ -299,6 +377,7 @@ export class TriviumMemoryGraph {
       if (isManagedRecord && !desiredKeys.has(key)) {
         await db.delete(nodeId);
         delete ledger.indexMeta.nodeMap[key];
+        delete fingerprints[key];
         deletedAny = true;
       }
     }
@@ -331,197 +410,258 @@ export class TriviumMemoryGraph {
       }
     }
 
-    let epVectors = null;
-    if (useVec && embedTextsFn && missingEpisodes.length > 0) {
-      epVectors = await embedTextsFn(missingEpisodes.map((ep) => this.episodeIndexText(ep)));
+    const batchSize = Math.max(1, Math.floor(Number(options.batchSize) || 32));
+    const totalToEmbed = (useVec && embedTextsFn)
+      ? (missingEpisodes.length + missingFacts.length + missingChunks.length)
+      : 0;
+    let embeddedDone = 0;
+    if (totalToEmbed > 0) {
+      options.onProgress?.({ done: 0, total: totalToEmbed });
     }
-    let factVectors = null;
-    if (useVec && embedTextsFn && missingFacts.length > 0) {
-      factVectors = await embedTextsFn(missingFacts.map((f) => this.factIndexText(f)));
-    }
-    let chunkVectors = null;
-    if (useVec && embedTextsFn && missingChunks.length > 0) {
-      chunkVectors = await embedTextsFn(missingChunks.map((c) => `${c.speaker}: ${c.text}`));
-    }
-    if (useVec) {
-      for (const [records, vectors] of [
-        [missingEpisodes, epVectors],
-        [missingFacts, factVectors],
-        [missingChunks, chunkVectors],
-      ]) {
-        if (records.length && (!Array.isArray(vectors) || vectors.length !== records.length
-          || vectors.some((v) => !Array.isArray(v) || v.length !== dim || !v.every(Number.isFinite)))) {
-          throw new Error('Embedding response does not match database dimensions');
-        }
+
+    const embedBatchChecked = async (texts) => {
+      let vectors;
+      try {
+        options.signal?.throwIfAborted();
+        vectors = await embedTextsFn(texts, { signal: options.signal });
+      } catch (rawErr) {
+        const err = rawErr instanceof Error ? rawErr : new Error(String(rawErr));
+        err.isEmbedFailure = true;
+        throw err;
       }
-    }
+      if (!Array.isArray(vectors) || vectors.length !== texts.length
+        || vectors.some((v) => !Array.isArray(v) || v.length !== dim || !v.every(Number.isFinite))) {
+        const dimErr = new Error('Embedding response does not match database dimensions');
+        dimErr.isEmbedFailure = true;
+        throw dimErr;
+      }
+      return vectors;
+    };
 
     let indexedAnyText = false;
+    const insertedEpisodeIds = new Set();
+    const insertedChunkKeys = new Set();
 
-    for (let i = 0; i < missingEpisodes.length; i++) {
-      const ep = missingEpisodes[i];
-      const vec = (epVectors && Array.isArray(epVectors[i]) && epVectors[i].length === dim)
-        ? epVectors[i]
-        : this.zeroOrUnitVector(dim);
-      const id = await db.insert(vec, {
-        kind: 'episode',
-        recallable: true,
-        epId: ep.id,
-        title: ep.title,
-        summary: ep.summary,
-        quotes: ep.quotes || [],
-        startTurn: ep.startTurn,
-        endTurn: ep.endTurn,
-        entities: ep.entities || [],
-        concepts: ep.concepts || [],
-        hook: ep.hook || '',
-        hookResolved: Boolean(ep.hookResolved),
-        importance: ep.importance || 'normal',
-        pinned: Boolean(ep.pinned),
-      });
-      ledger.indexMeta.nodeMap[`ep:${ep.id}`] = id;
-
-      await db.indexText(id, this.episodeIndexText(ep));
-      for (const ent of ep.entities || []) {
-        await db.indexKeyword(id, ent);
-        const entNodeId = await this.ensureEntityNode(db, ledger, ent, dim);
-        if (entNodeId !== null) {
-          const weight = ep.importance === 'milestone' ? 1.0 : (ep.importance === 'high' ? 0.85 : 0.7);
-          await db.link(entNodeId, id, 'participated', weight);
-          await db.link(id, entNodeId, 'mentions', weight);
-        }
-      }
-      for (const c of ep.concepts || []) {
-        await db.indexKeyword(id, c);
-      }
-      indexedAnyText = true;
-    }
-
-    // Link causal episode edges
-    for (const ep of ledger.episodes) {
-      const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
-      for (const causeId of ep.causedBy || []) {
-        const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
-        if (Number.isInteger(epNodeId) && Number.isInteger(causeNodeId)) {
-          await db.link(epNodeId, causeNodeId, 'caused_by', 0.9);
-          await db.link(causeNodeId, epNodeId, 'leads_to', 0.85);
-        }
-      }
-    }
-
-    for (let i = 0; i < missingFacts.length; i++) {
-      const f = missingFacts[i];
-      const vec = (factVectors && Array.isArray(factVectors[i]) && factVectors[i].length === dim)
-        ? factVectors[i]
-        : this.zeroOrUnitVector(dim);
-      const id = await db.insert(vec, {
-        kind: 'fact',
-        factId: f.id,
-        subject: f.subject,
-        predicate: f.predicate,
-        object: f.object,
-        isRelation: Boolean(f.isRelation),
-        target: f.target,
-        trend: f.trend,
-        startTurn: f.validFromTurn,
-        validFromTurn: f.validFromTurn,
-        validUntilTurn: f.validUntilTurn,
-        supersededBy: f.supersededBy,
-        evolvedFrom: f.evolvedFrom,
-        pinned: Boolean(f.pinned),
-      });
-      ledger.indexMeta.nodeMap[`fact:${f.id}`] = id;
-
-      await db.indexText(id, this.factIndexText(f));
-      await db.indexKeyword(id, f.subject);
-      const subjId = await this.ensureEntityNode(db, ledger, f.subject, dim);
-      if (subjId !== null) {
-        await db.link(subjId, id, 'has_fact', 0.85);
-        await db.link(id, subjId, 'about_entity', 0.85);
-      }
-      if (f.target) {
-        await db.indexKeyword(id, f.target);
-        const targetId = await this.ensureEntityNode(db, ledger, f.target, dim);
-        if (targetId !== null) {
-          await db.link(targetId, id, 'has_fact', 0.8);
-          if (subjId !== null && subjId !== targetId) {
-            await db.link(subjId, targetId, 'relation', 0.85);
-            await db.link(targetId, subjId, 'relation', 0.85);
+    const finalizeEdgesAndTextIndex = async () => {
+      // Link causal episode edges
+      for (const ep of ledger.episodes) {
+        const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+        for (const causeId of ep.causedBy || []) {
+          if (!insertedEpisodeIds.has(ep.id) && !insertedEpisodeIds.has(causeId)) continue;
+          const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
+          if (Number.isInteger(epNodeId) && Number.isInteger(causeNodeId)) {
+            await db.link(epNodeId, causeNodeId, 'caused_by', 0.9);
+            await db.link(causeNodeId, epNodeId, 'leads_to', 0.85);
           }
         }
       }
-      if (f.evolvedFrom) {
-        const prevNodeId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
-        if (Number.isInteger(prevNodeId)) {
-          await db.link(id, prevNodeId, 'evolved_from', 0.9);
-          await db.link(prevNodeId, id, 'evolved_into', 0.9);
+
+      // Replacing a predecessor removes incoming edges from unchanged descendants too.
+      for (const f of ledger.facts) {
+        const id = ledger.indexMeta.nodeMap[`fact:${f.id}`];
+        const previousId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
+        if (Number.isSafeInteger(id) && Number.isSafeInteger(previousId)) {
+          await db.link(id, previousId, 'evolved_from', 0.9);
+          await db.link(previousId, id, 'evolved_into', 0.9);
         }
       }
-      indexedAnyText = true;
-    }
-    // Replacing a predecessor removes incoming edges from unchanged descendants too.
-    for (const f of ledger.facts) {
-      const id = ledger.indexMeta.nodeMap[`fact:${f.id}`];
-      const previousId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
-      if (Number.isSafeInteger(id) && Number.isSafeInteger(previousId)) {
-        await db.link(id, previousId, 'evolved_from', 0.9);
-        await db.link(previousId, id, 'evolved_into', 0.9);
-      }
-    }
 
-    for (let i = 0; i < missingChunks.length; i++) {
-      const c = missingChunks[i];
-      const vec = (chunkVectors && Array.isArray(chunkVectors[i]) && chunkVectors[i].length === dim)
-        ? chunkVectors[i]
-        : this.zeroOrUnitVector(dim);
-      const id = await db.insert(vec, {
-        kind: 'raw_chunk',
-        recallable: true,
-        chunkKey: c.key,
-        startTurn: c.turn,
-        turn: c.turn,
-        partIdx: c.partIdx,
-        speaker: c.speaker,
-        text: c.text,
-      });
-      ledger.indexMeta.nodeMap[c.key] = id;
-      await db.indexText(id, `${c.speaker} ${c.text}`);
-      await db.indexKeyword(id, c.speaker);
+      // Reconnect episode <-> raw_chunk evidence edges whenever either side was inserted/recreated
+      if (insertedEpisodeIds.size > 0 || insertedChunkKeys.size > 0) {
+        const chunkEntries = Object.entries(ledger.indexMeta.nodeMap)
+          .filter(([k, id]) => k.startsWith('chk:') && Number.isSafeInteger(id))
+          .map(([key, id]) => ({ key, id, turn: Number(key.split(':')[1]) }))
+          .filter((c) => Number.isInteger(c.turn));
 
-      const speakerNodeId = await this.ensureEntityNode(db, ledger, c.speaker, dim);
-      if (speakerNodeId !== null) {
-        await db.link(speakerNodeId, id, 'spoke_in', 0.65);
-        await db.link(id, speakerNodeId, 'speaker', 0.65);
-      }
-      indexedAnyText = true;
-    }
-
-    // Reconnect episode <-> raw_chunk evidence edges whenever either side was inserted/recreated
-    const newEpisodeIds = new Set(missingEpisodes.map((ep) => ep.id));
-    const newChunkKeys = new Set(missingChunks.map((c) => c.key));
-    if (newEpisodeIds.size > 0 || newChunkKeys.size > 0) {
-      const chunkEntries = Object.entries(ledger.indexMeta.nodeMap)
-        .filter(([k, id]) => k.startsWith('chk:') && Number.isSafeInteger(id))
-        .map(([key, id]) => ({ key, id, turn: Number(key.split(':')[1]) }))
-        .filter((c) => Number.isInteger(c.turn));
-
-      for (const ep of ledger.episodes) {
-        const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
-        if (!Number.isSafeInteger(epNodeId)) continue;
-        const epIsNew = newEpisodeIds.has(ep.id);
-        for (const c of chunkEntries) {
-          if (c.turn < ep.startTurn || c.turn > ep.endTurn) continue;
-          if (!epIsNew && !newChunkKeys.has(c.key)) continue;
-          await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
-          await db.link(c.id, epNodeId, 'in_episode', 0.8);
+        for (const ep of ledger.episodes) {
+          const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
+          if (!Number.isSafeInteger(epNodeId)) continue;
+          const epIsNew = insertedEpisodeIds.has(ep.id);
+          for (const c of chunkEntries) {
+            if (c.turn < ep.startTurn || c.turn > ep.endTurn) continue;
+            if (!epIsNew && !insertedChunkKeys.has(c.key)) continue;
+            await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
+            await db.link(c.id, epNodeId, 'in_episode', 0.8);
+          }
         }
       }
-    }
 
-    if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
-      await db.buildTextIndex();
-    } else {
-      await db.flush();
+      if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
+        await db.buildTextIndex();
+      } else {
+        await db.flush();
+      }
+    };
+
+    try {
+      for (let start = 0; start < missingEpisodes.length; start += batchSize) {
+        const slice = missingEpisodes.slice(start, start + batchSize);
+        const epVectors = (useVec && embedTextsFn)
+          ? await embedBatchChecked(slice.map((ep) => this.episodeIndexText(ep)))
+          : null;
+
+        for (let i = 0; i < slice.length; i++) {
+          const ep = slice[i];
+          const vec = (epVectors && Array.isArray(epVectors[i]) && epVectors[i].length === dim)
+            ? epVectors[i]
+            : this.zeroOrUnitVector(dim);
+          const id = await db.insert(vec, {
+            kind: 'episode',
+            recallable: true,
+            epId: ep.id,
+            title: ep.title,
+            summary: ep.summary,
+            quotes: ep.quotes || [],
+            startTurn: ep.startTurn,
+            endTurn: ep.endTurn,
+            entities: ep.entities || [],
+            concepts: ep.concepts || [],
+            hook: ep.hook || '',
+            hookResolved: Boolean(ep.hookResolved),
+            importance: ep.importance || 'normal',
+            pinned: Boolean(ep.pinned),
+          });
+          ledger.indexMeta.nodeMap[`ep:${ep.id}`] = id;
+          fingerprints[`ep:${ep.id}`] = JSON.stringify(ep);
+          insertedEpisodeIds.add(ep.id);
+
+          await db.indexText(id, this.episodeIndexText(ep));
+          for (const ent of ep.entities || []) {
+            await db.indexKeyword(id, ent);
+            const entNodeId = await this.ensureEntityNode(db, ledger, ent, dim);
+            if (entNodeId !== null) {
+              const weight = ep.importance === 'milestone' ? 1.0 : (ep.importance === 'high' ? 0.85 : 0.7);
+              await db.link(entNodeId, id, 'participated', weight);
+              await db.link(id, entNodeId, 'mentions', weight);
+            }
+          }
+          for (const c of ep.concepts || []) {
+            await db.indexKeyword(id, c);
+          }
+          indexedAnyText = true;
+        }
+        if (totalToEmbed > 0) {
+          embeddedDone += slice.length;
+          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
+        }
+      }
+
+      for (let start = 0; start < missingFacts.length; start += batchSize) {
+        const slice = missingFacts.slice(start, start + batchSize);
+        const factVectors = (useVec && embedTextsFn)
+          ? await embedBatchChecked(slice.map((f) => this.factIndexText(f)))
+          : null;
+
+        for (let i = 0; i < slice.length; i++) {
+          const f = slice[i];
+          const vec = (factVectors && Array.isArray(factVectors[i]) && factVectors[i].length === dim)
+            ? factVectors[i]
+            : this.zeroOrUnitVector(dim);
+          const id = await db.insert(vec, {
+            kind: 'fact',
+            factId: f.id,
+            subject: f.subject,
+            predicate: f.predicate,
+            object: f.object,
+            isRelation: Boolean(f.isRelation),
+            target: f.target,
+            trend: f.trend,
+            startTurn: f.validFromTurn,
+            validFromTurn: f.validFromTurn,
+            validUntilTurn: f.validUntilTurn,
+            supersededBy: f.supersededBy,
+            evolvedFrom: f.evolvedFrom,
+            pinned: Boolean(f.pinned),
+          });
+          ledger.indexMeta.nodeMap[`fact:${f.id}`] = id;
+          fingerprints[`fact:${f.id}`] = JSON.stringify(f);
+
+          await db.indexText(id, this.factIndexText(f));
+          await db.indexKeyword(id, f.subject);
+          const subjId = await this.ensureEntityNode(db, ledger, f.subject, dim);
+          if (subjId !== null) {
+            await db.link(subjId, id, 'has_fact', 0.85);
+            await db.link(id, subjId, 'about_entity', 0.85);
+          }
+          if (f.target) {
+            await db.indexKeyword(id, f.target);
+            const targetId = await this.ensureEntityNode(db, ledger, f.target, dim);
+            if (targetId !== null) {
+              await db.link(targetId, id, 'has_fact', 0.8);
+              if (subjId !== null && subjId !== targetId) {
+                await db.link(subjId, targetId, 'relation', 0.85);
+                await db.link(targetId, subjId, 'relation', 0.85);
+              }
+            }
+          }
+          if (f.evolvedFrom) {
+            const prevNodeId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
+            if (Number.isInteger(prevNodeId)) {
+              await db.link(id, prevNodeId, 'evolved_from', 0.9);
+              await db.link(prevNodeId, id, 'evolved_into', 0.9);
+            }
+          }
+          indexedAnyText = true;
+        }
+        if (totalToEmbed > 0) {
+          embeddedDone += slice.length;
+          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
+        }
+      }
+
+      for (let start = 0; start < missingChunks.length; start += batchSize) {
+        const slice = missingChunks.slice(start, start + batchSize);
+        const chunkVectors = (useVec && embedTextsFn)
+          ? await embedBatchChecked(slice.map((c) => `${c.speaker}: ${c.text}`))
+          : null;
+
+        for (let i = 0; i < slice.length; i++) {
+          const c = slice[i];
+          const vec = (chunkVectors && Array.isArray(chunkVectors[i]) && chunkVectors[i].length === dim)
+            ? chunkVectors[i]
+            : this.zeroOrUnitVector(dim);
+          const id = await db.insert(vec, {
+            kind: 'raw_chunk',
+            recallable: true,
+            chunkKey: c.key,
+            startTurn: c.turn,
+            turn: c.turn,
+            partIdx: c.partIdx,
+            speaker: c.speaker,
+            text: c.text,
+          });
+          ledger.indexMeta.nodeMap[c.key] = id;
+          fingerprints[c.key] = c.hash;
+          insertedChunkKeys.add(c.key);
+          await db.indexText(id, `${c.speaker} ${c.text}`);
+          await db.indexKeyword(id, c.speaker);
+
+          const speakerNodeId = await this.ensureEntityNode(db, ledger, c.speaker, dim);
+          if (speakerNodeId !== null) {
+            await db.link(speakerNodeId, id, 'spoke_in', 0.65);
+            await db.link(id, speakerNodeId, 'speaker', 0.65);
+          }
+          indexedAnyText = true;
+        }
+        if (totalToEmbed > 0) {
+          embeddedDone += slice.length;
+          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
+        }
+      }
+
+      await finalizeEdgesAndTextIndex();
+    } catch (err) {
+      if (err?.isEmbedFailure) {
+        // Persist completed batches cleanly so incremental "补齐缺漏" never re-bills already embedded records!
+        ledger.indexMeta.dirty = true;
+        ledger.indexMeta.rebuild = false;
+        ledger.indexMeta.schemaVer = 2;
+        ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
+        await finalizeEdgesAndTextIndex();
+        err.partialIndexMeta = ledger.indexMeta;
+        err.partialDb = db;
+      }
+      throw err;
     }
 
     const preservedChunkFps = rawChunks === null

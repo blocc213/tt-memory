@@ -63,8 +63,20 @@ class TtMemoryController {
     this.autoExtractRunning = false;
     this.autoExtractPending = false;
     this.syncHealth = this.createIdleHealth();
+    this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+    this.vectorSyncAbort = null;
+    this.vectorSyncCancelGen = 0;
     this.lastToastKey = '';
     this.lastToastAt = 0;
+  }
+
+  cancelVectorSync() {
+    this.vectorSyncCancelGen++;
+    if (this.vectorSyncAbort) {
+      this.vectorSyncAbort.abort(new Error('用户已取消向量同步'));
+      this.vectorSyncAbort = null;
+    }
+    this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
   }
 
   createIdleHealth() {
@@ -219,6 +231,8 @@ class TtMemoryController {
   async hydrateCurrentChat() {
     const epoch = ++this.chatEpoch;
     this.stopLegacyBackfill();
+    this.cancelVectorSync();
+    this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
     this.chatHandle = null;
     this.ledger = null;
     this.stableId = '';
@@ -325,28 +339,66 @@ class TtMemoryController {
   syncGraphQuietly() {
     const { graph, stableId, ledger, chatHandle, settings, chatEpoch } = this;
     if (!graph || !stableId || !ledger) return Promise.resolve(null);
+    const queuedCancelGen = this.vectorSyncCancelGen;
     const work = this.graphQueue.then(async () => {
+      if (this.vectorSyncCancelGen !== queuedCancelGen) return null;
+      const abortCtrl = new AbortController();
+      this.vectorSyncAbort = abortCtrl;
+      let wasRebuildBefore = false;
+      let prevNamespace = '';
       try {
         if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
         const original = JSON.stringify(ledger);
+        wasRebuildBefore = Boolean(ledger.indexMeta?.rebuild);
+        prevNamespace = ledger.indexMeta?.namespace || '';
         const snapshot = JSON.parse(original);
         const db = await graph.syncLedgerToDb(
           stableId,
           snapshot,
           settings.embeddingApi,
-          settings.embeddingApi?.enabled ? (texts) => embedTexts(texts, settings.embeddingApi) : null,
+          settings.embeddingApi?.enabled
+            ? (texts, opts = {}) => embedTexts(texts, settings.embeddingApi, { signal: opts.signal || abortCtrl.signal })
+            : null,
           {
             chat: this.getChatArray(),
             userName: this.getUserName(),
             charName: this.getCharName(),
             enableRawChunks: settings.enableRawChunkFallback !== false,
+            signal: abortCtrl.signal,
+            onProgress: ({ done, total }) => {
+              if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.vectorSyncCancelGen !== queuedCancelGen) return;
+              const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+              const wasRunning = this.vectorSyncState.running;
+              this.vectorSyncState = {
+                running: true,
+                done,
+                total,
+                pct,
+                text: `正在生成向量 ${done} / ${total} (${pct}%)`,
+              };
+              if (!wasRunning) {
+                this.ui.refreshIfOpen();
+              } else {
+                this.ui.updateVectorProgressDom?.();
+              }
+            },
           },
         );
         if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
-        if (JSON.stringify(ledger) !== original) {
+        const structuralReset = (Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)
+          || (ledger.indexMeta?.namespace || '') !== prevNamespace;
+        if (structuralReset) {
+          // Explicit rollback/full-rebuild invalidated indexMeta mid-flight; let next queued sync rebuild cleanly
           ledger.indexMeta.rebuild = true;
           if (this.ledger === ledger) this.db = null;
           return null;
+        }
+        if (JSON.stringify(ledger) !== original) {
+          // New turns or harmless dirty flag changed while syncing; preserve completed vectors so next sync only embeds delta!
+          ledger.indexMeta = { ...snapshot.indexMeta, dirty: true, rebuild: false };
+          await saveChatLedger(chatHandle, ledger);
+          if (this.ledger === ledger && this.settings === settings) this.db = db;
+          return db;
         }
         ledger.indexMeta = snapshot.indexMeta;
         await saveChatLedger(chatHandle, ledger);
@@ -356,20 +408,42 @@ class TtMemoryController {
         }
         return db;
       } catch (err) {
-        ledger.indexMeta.rebuild = true;
-        if (this.ledger === ledger) this.db = null;
-        console.warn('[TT-Memory] Graph sync warning:', err?.message || err);
+        const isCancelled = Boolean(
+          abortCtrl.signal.aborted
+          || this.vectorSyncCancelGen !== queuedCancelGen
+          || err?.isUserAbort
+          || /已取消/.test(String(err?.message || err)),
+        );
         if (this.ledger === ledger && this.chatEpoch === chatEpoch) {
-          const label = settings.embeddingApi?.enabled ? '语义向量索引同步' : '本地检索库同步';
-          this.setSyncHealth({
-            state: 'error',
-            scope: 'embedding',
-            message: explainApiError(err, label),
-            rawError: String(err?.message || err),
-            failedRange: null,
-          }, { epoch: chatEpoch, stableId, toastLevel: 'warning' });
+          const structuralReset = (Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)
+            || (ledger.indexMeta?.namespace || '') !== prevNamespace;
+          if (err?.partialIndexMeta && !structuralReset) {
+            ledger.indexMeta = err.partialIndexMeta;
+            if (this.settings === settings) this.db = err.partialDb || null;
+            try { await saveChatLedger(chatHandle, ledger); } catch { /* ignore */ }
+          } else {
+            ledger.indexMeta.rebuild = true;
+            this.db = null;
+          }
+          if (!isCancelled) {
+            console.warn('[TT-Memory] Graph sync warning:', err?.message || err);
+            const label = settings.embeddingApi?.enabled ? '语义向量索引同步' : '本地检索库同步';
+            this.setSyncHealth({
+              state: 'error',
+              scope: 'embedding',
+              message: explainApiError(err, label),
+              rawError: String(err?.message || err),
+              failedRange: null,
+            }, { epoch: chatEpoch, stableId, toastLevel: 'warning' });
+          }
         }
         return null;
+      } finally {
+        if (this.vectorSyncAbort === abortCtrl) this.vectorSyncAbort = null;
+        if (this.chatEpoch === chatEpoch && this.vectorSyncCancelGen === queuedCancelGen && this.vectorSyncState.running) {
+          this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
+          this.ui.refreshIfOpen();
+        }
       }
     });
     this.graphQueue = work;
@@ -811,6 +885,8 @@ class TtMemoryController {
       throw new Error('当前没有打开的聊天存档');
     }
     this.stopLegacyBackfill();
+    this.cancelVectorSync();
+    this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
     this.chatEpoch++;
     this.recallCoordinator.invalidate();
     this.setHostExtensionPrompt('');
@@ -860,18 +936,39 @@ class TtMemoryController {
     }
   }
 
+  getVectorIndexIntegrity() {
+    if (!this.ledger || !this.stableId || !this.graph) return null;
+    return this.graph.getIntegritySummary?.(this.stableId, this.ledger, this.settings.embeddingApi, {
+      chat: this.getChatArray(),
+      userName: this.getUserName(),
+      charName: this.getCharName(),
+      enableRawChunks: this.settings.enableRawChunkFallback !== false,
+    }) || null;
+  }
+
+  async repairVectorIndexNow() {
+    if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
+    const db = await this.syncGraphQuietly();
+    const integrity = this.getVectorIndexIntegrity();
+    if (!db && integrity && integrity.missingTotal > 0) {
+      throw new Error(this.syncHealth.message || `仍有 ${integrity.missingTotal} 条向量未入库`);
+    }
+    return integrity;
+  }
+
   async rebuildVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     this.ledger.indexMeta.rebuild = true;
     const db = await this.syncGraphQuietly();
     if (!db) throw new Error(this.syncHealth.message || '索引重建失败，请检查向量 API 配置');
+    return this.getVectorIndexIntegrity();
   }
 
   async retryFailedExtraction() {
     if (!this.ledger || !this.stableId) throw new Error('当前未打开聊天存档');
     if (this.syncHealth.scope === 'embedding') {
-      await this.rebuildVectorIndexNow();
-      return { message: '向量与检索库索引已重新同步成功' };
+      await this.repairVectorIndexNow();
+      return { message: '已增量补齐缺失的向量索引' };
     }
     return this.manualExtractNow();
   }

@@ -989,6 +989,104 @@
   padding: 4px 0 18px 18px;
 }
 
+/* Archive Vector Index Integrity & Progress Panel */
+.ttm-modal .ttm-vec-panel {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ttm-line);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ttm-modal .ttm-vec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ttm-modal .ttm-vec-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ttm-fg);
+}
+
+.ttm-modal .ttm-vec-stats {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 12.5px;
+  color: var(--ttm-fg-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ttm-modal .ttm-vec-stats strong {
+  color: var(--ttm-fg);
+  font-weight: 600;
+  margin-left: 4px;
+}
+
+.ttm-modal .ttm-vec-sep {
+  color: var(--ttm-fg-3);
+}
+
+.ttm-modal .ttm-vec-status {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ttm-fg-3);
+}
+
+.ttm-modal .ttm-vec-status[data-tone="ok"] {
+  color: var(--ttm-accent);
+}
+
+.ttm-modal .ttm-vec-status[data-tone="warn"],
+.ttm-modal .ttm-vec-warn-text {
+  color: var(--ttm-amber);
+}
+
+.ttm-modal .ttm-vec-status[data-tone="danger"] {
+  color: var(--ttm-danger);
+}
+
+.ttm-modal .ttm-vec-progress {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ttm-modal .ttm-vec-bar {
+  flex: 1;
+  height: 4px;
+  background: var(--ttm-line-2);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.ttm-modal .ttm-vec-bar-fill {
+  height: 100%;
+  background: var(--ttm-accent);
+  border-radius: 999px;
+  transition: width 0.2s ease;
+}
+
+.ttm-modal .ttm-vec-prog-label {
+  font-size: 11.5px;
+  color: var(--ttm-fg-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ttm-modal .ttm-vec-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Backup & maintenance rows */
 .ttm-modal .ttm-backup-row {
   display: flex;

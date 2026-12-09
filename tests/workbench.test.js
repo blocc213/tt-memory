@@ -175,3 +175,47 @@ test('embedding and reranker test buttons never hang waiting on background full-
   assert.equal(backgroundSyncFinished, false);
   assert.match(ui.statusMessage, /重排接口连接成功.*0\.93/);
 });
+
+test('cancelVectorSync halts queued follow-up syncs immediately and mid-sync dirty mutations do not trigger full rebuild', async () => {
+  const { controller } = await import('../index.js');
+  let syncInvocations = 0;
+  let releaseFirst;
+  controller.chatEpoch = 30;
+  controller.stableId = 'chat-vec-cancel';
+  controller.ledger = {
+    mode: 'story',
+    lastExtractedTurn: 0,
+    nextSeq: 2,
+    episodes: [{ id: 'ep-1', summary: '初遇', startTurn: 0, endTurn: 0 }],
+    facts: [],
+    aliases: {},
+    dossiers: {},
+    scene: {},
+    rpg: {},
+    undoLog: [],
+    indexMeta: { namespace: 'ns1', dim: 2, profileHash: 'p1', dirty: false, rebuild: false, nodeMap: { 'ep:ep-1': 1 }, fingerprints: {} },
+  };
+  controller.chatHandle = { store: { async setJson() {} } };
+  controller.graph = {
+    async syncLedgerToDb(_sid, snap, _cfg, _embFn, opts) {
+      syncInvocations++;
+      opts?.onProgress?.({ done: 1, total: 2 });
+      await new Promise((r) => { releaseFirst = r; });
+      return { namespace: snap.indexMeta.namespace };
+    },
+  };
+
+  // Enqueue two back-to-back syncs and mutate `dirty = true` mid-flight
+  const first = controller.syncGraphQuietly();
+  const second = controller.syncGraphQuietly();
+  await Promise.resolve();
+  assert.equal(controller.vectorSyncState.running, true);
+  controller.ledger.indexMeta.dirty = true;
+
+  // Cancel must synchronously clear `running` and prevent `second` from ever invoking `syncLedgerToDb`
+  controller.cancelVectorSync();
+  assert.equal(controller.vectorSyncState.running, false);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.equal(syncInvocations, 1);
+});

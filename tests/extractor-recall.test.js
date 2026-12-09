@@ -986,3 +986,92 @@ test('testEmbeddingConnection & testRerankConnection fail fast on blank endpoint
   onTimeout();
   await assert.rejects(pending, /请求超时/);
 });
+
+test('archive vector integrity summary & incremental batch checkpointing preserve completed batches on 429 failure so repair only embeds missing items', async () => {
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '夜宿荒村', summary: '在荒村古祠借宿一宿', entities: ['沈清秋'], startTurn: 0, endTurn: 3 }],
+    facts: [{ subject: '沈清秋', predicate: '状态', object: '佩剑微损' }],
+  }, { startTurn: 0, endTurn: 3 });
+
+  const chat = [
+    { is_user: true, mes: '第一楼对话内容：推开古祠斑驳的木门。' },
+    { is_user: false, name: '沈清秋', mes: '第二楼对话内容：生起一堆篝火取暖。' },
+    { is_user: true, mes: '第三楼对话内容：检查窗外的脚印痕迹。' },
+    { is_user: false, name: '沈清秋', mes: '第四楼对话内容：将佩剑横在膝前守夜。' },
+  ];
+  const vecCfg = { enabled: true, format: 'openai', baseUrl: 'https://api.example.test/v1', model: 'bge-m3', dims: 2 };
+
+  // Before syncing under vector profile: 0/6 indexed, 6 missing
+  const before = graph.getIntegritySummary('chat-vec-inc', ledger, vecCfg, { chat });
+  assert.equal(before.totalExpected, 6);
+  assert.equal(before.totalIndexed, 0);
+  assert.equal(before.missingTotal, 6);
+  assert.equal(before.complete, false);
+
+  // Run 1 (batchSize = 2): embed 1 ep (call 1) + 1 fact (call 2) + 2 chunks (call 3), then fail with 429 on last 2 chunks (call 4)!
+  let embedCalls = 0;
+  let embeddedTextsCount = 0;
+  const progressLog1 = [];
+  let caughtErr = null;
+  try {
+    await graph.syncLedgerToDb(
+      'chat-vec-inc',
+      ledger,
+      vecCfg,
+      async (texts) => {
+        embedCalls++;
+        if (embedCalls === 4) throw new Error('HTTP 429: rate limit');
+        embeddedTextsCount += texts.length;
+        return texts.map(() => [1, 0]);
+      },
+      {
+        chat,
+        batchSize: 2,
+        onProgress: ({ done, total }) => progressLog1.push(`${done}/${total}`),
+      },
+    );
+  } catch (err) {
+    caughtErr = err;
+  }
+
+  assert.ok(caughtErr?.partialIndexMeta, 'partialIndexMeta checkpoint must be preserved on mid-run API failure');
+  assert.equal(ledger.indexMeta.rebuild, false);
+  assert.equal(embeddedTextsCount, 4);
+  assert.deepEqual(progressLog1, ['0/6', '1/6', '2/6', '4/6']);
+
+  // Integrity now accurately shows 1/1 ep, 1/1 fact, 2/4 chunks (missingTotal = 2)
+  const mid = graph.getIntegritySummary('chat-vec-inc', ledger, vecCfg, { chat });
+  assert.deepEqual(mid.episodes, { indexed: 1, expected: 1 });
+  assert.deepEqual(mid.facts, { indexed: 1, expected: 1 });
+  assert.deepEqual(mid.chunks, { indexed: 2, expected: 4 });
+  assert.equal(mid.missingTotal, 2);
+  assert.equal(mid.complete, false);
+
+  // Run 2 ("补齐缺漏"): embeds ONLY the remaining 2 chunks without re-billing the first 4 items!
+  let repairEmbeddedCount = 0;
+  const progressLog2 = [];
+  await graph.syncLedgerToDb(
+    'chat-vec-inc',
+    ledger,
+    vecCfg,
+    async (texts) => {
+      repairEmbeddedCount += texts.length;
+      return texts.map(() => [0, 1]);
+    },
+    {
+      chat,
+      batchSize: 2,
+      onProgress: ({ done, total }) => progressLog2.push(`${done}/${total}`),
+    },
+  );
+  assert.equal(repairEmbeddedCount, 2);
+  assert.deepEqual(progressLog2, ['0/2', '2/2']);
+
+  const after = graph.getIntegritySummary('chat-vec-inc', ledger, vecCfg, { chat });
+  assert.equal(after.missingTotal, 0);
+  assert.equal(after.totalIndexed, 6);
+  assert.equal(after.complete, true);
+});
