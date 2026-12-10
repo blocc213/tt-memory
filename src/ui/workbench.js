@@ -1208,7 +1208,7 @@ export class MemoryWorkbenchUI {
         return;
       }
       try {
-        await this.ctrl.persistLedger();
+        await this.ctrl.persistAndSyncGraph();
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus(`已将「${from}」归并至「${to}」`);
         this.render();
@@ -1222,7 +1222,7 @@ export class MemoryWorkbenchUI {
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         try {
           delete ledger.aliases[btn.dataset.alias];
-          await this.ctrl.persistLedger();
+          await this.ctrl.persistAndSyncGraph();
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           this.render();
         } catch (err) {
@@ -1645,11 +1645,13 @@ export class MemoryWorkbenchUI {
     const embSummaryMeta = vecSync.running
       ? `正在同步 ${vecSync.done}/${vecSync.total} (${vecSync.pct || 0}%)`
       : savedEmb.enabled
-        ? (integrity && integrity.missingTotal > 0
-          ? `<span class="ttm-vec-warn-text">已开启 · 缺漏 ${integrity.missingTotal} 条待补齐</span>`
-          : (integrity && integrity.totalExpected > 0 && integrity.validDims
-            ? `已开启 · ${integrity.dim} 维 · 完整 ${integrity.totalIndexed}/${integrity.totalExpected}`
-            : `已开启${savedEmb.dims > 0 ? ` · ${savedEmb.dims} 维` : ''}`))
+        ? (integrity && integrity.vectorMissing > 0
+          ? `<span class="ttm-vec-warn-text">已开启 · 缺漏 ${integrity.vectorMissing} 条待补齐</span>`
+          : (integrity && integrity.missingTotal > 0
+            ? `已开启 · 待本地同步 ${integrity.missingTotal} 条`
+            : (integrity && integrity.totalExpected > 0 && integrity.validDims
+              ? `已开启 · ${integrity.dim} 维 · 完整 ${integrity.totalIndexed}/${integrity.totalExpected}`
+              : `已开启${savedEmb.dims > 0 ? ` · ${savedEmb.dims} 维` : ''}`)))
         : '未开启';
 
     container.innerHTML = `
@@ -1784,15 +1786,32 @@ export class MemoryWorkbenchUI {
               } else if (!integrity.validDims) {
                 tone = 'warn';
                 diagText = '已勾选启用向量检索但尚未探测维度，请先点击右上角「测试并探测维度」。';
+              } else if (vecSync.running) {
+                tone = 'muted';
+                diagText = vecSync.text || '正在后台核验并同步已有索引...';
               } else if (integrity.totalExpected === 0) {
                 tone = 'muted';
                 diagText = '当前存档尚无已归档记忆，归档对话后将自动生成向量。';
               } else if (integrity.missingTotal > 0) {
-                tone = 'warn';
-                diagText = `检测到缺漏 ${integrity.missingTotal} 条记录尚未生成向量（可能因接口限流波动或手动暂停），点击「补齐缺漏」仅增量计算漏项，不重复扣费。`;
+                if (integrity.vectorMissing === 0 && integrity.migratingCount > 0) {
+                  tone = 'muted';
+                  diagText = `检测到 ${integrity.migratingCount} 条旧版索引待本地格式迁移（复用已有向量，不重复扣费），点击「补齐缺漏」或等待同步完成。`;
+                } else if (integrity.vectorMissing === 0 && !integrity.embedRawChunks) {
+                  tone = 'muted';
+                  diagText = `当前语义向量均已完整；另有 ${integrity.missingTotal} 条本地原文切片待建立本地 BM25 索引（不消耗向量额度）。`;
+                } else {
+                  tone = 'warn';
+                  diagText = `检测到 ${integrity.vectorMissing || integrity.missingTotal} 条记录待生成向量（可能因接口限流波动或手动暂停），点击「补齐缺漏」仅增量计算漏项。`;
+                }
+              } else if (integrity.unloadedCount > 0) {
+                tone = 'muted';
+                diagText = `已有 ${integrity.totalIndexed} 条入库；另有 ${integrity.unloadedCount} 条来源楼层尚未加载，待聊天加载完整后自动补齐。`;
+              } else if (integrity.needsVerify) {
+                tone = 'muted';
+                diagText = '上次索引同步未完成核验标记，可点击「核验并同步」快速校验（复用已有向量，不重复扣费）。';
               } else {
                 tone = 'ok';
-                diagText = `向量索引完整无缺漏（模型 ${integrity.model || savedEmb.model || '当前模型'} · ${integrity.dim} 维 · 共 ${integrity.totalIndexed} 条已入库）。`;
+                diagText = `索引完整无缺漏（模型 ${integrity.model || savedEmb.model || '当前模型'} · ${integrity.dim} 维 · 共 ${integrity.totalIndexed} 条已入库${integrity.embedRawChunks ? '' : '，原文切片走本地索引免扣费'}）。`;
               }
 
               return `
@@ -1806,7 +1825,7 @@ export class MemoryWorkbenchUI {
                     <span class="ttm-vec-sep">·</span>
                     <span>关系事实 <strong>${integrity.facts.indexed} / ${integrity.facts.expected}</strong></span>
                     <span class="ttm-vec-sep">·</span>
-                    <span>原文切片 <strong>${integrity.rawChunksEnabled ? `${integrity.chunks.indexed} / ${integrity.chunks.expected}` : '已关闭'}</strong></span>
+                    <span>原文切片${integrity.embedRawChunks ? '向量' : '(本地)'} <strong>${integrity.rawChunksEnabled ? `${integrity.chunks.indexed} / ${integrity.chunks.expected}` : '已关闭'}</strong></span>
                   </div>
                   <div class="ttm-vec-status" id="ttm-vec-integrity" data-tone="${tone}">${esc(diagText)}</div>
                   ${vecSync.running ? `
@@ -1818,8 +1837,8 @@ export class MemoryWorkbenchUI {
                     </div>
                   ` : ''}
                   <div class="ttm-vec-actions">
-                    <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${vecSync.running || embDraftDirty || integrity.missingTotal === 0 || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
-                      补齐缺漏${integrity.missingTotal > 0 ? ` (${integrity.missingTotal})` : ''}
+                    <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${vecSync.running || embDraftDirty || (integrity.missingTotal === 0 && !integrity.needsVerify) || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
+                      ${integrity.missingTotal > 0 ? `补齐缺漏 (${integrity.missingTotal})` : (integrity.needsVerify ? '核验并同步' : '补齐缺漏')}
                     </button>
                     <button type="button" class="ttm-btn" id="ttm-emb-rebuild" ${vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>完整重建</button>
                     ${vecSync.running ? '<button type="button" class="ttm-btn ttm-btn-danger" id="ttm-vec-cancel">取消同步</button>' : ''}
@@ -2234,8 +2253,8 @@ export class MemoryWorkbenchUI {
       try {
         const res = await this.ctrl.repairVectorIndexNow?.();
         this.setStatus(res?.missingTotal === 0
-          ? `缺漏补齐完成，当前共 ${res.totalIndexed} 条向量完整入库`
-          : '向量补齐任务已结束');
+          ? `缺漏补齐完成，当前共 ${res.totalIndexed} 条索引完整入库`
+          : '索引补齐任务已结束');
       } catch (err) {
         this.setStatus(`补齐缺漏失败：${err.message}`);
       }

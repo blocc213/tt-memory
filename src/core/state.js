@@ -242,10 +242,10 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       id,
       subject,
       isRelation: Boolean(rawF.isRelation && rawF.target),
-      target: rawF.target ? String(rawF.target).trim() : null,
+      target: rawF.target ? (String(rawF.target).trim() || null) : null,
       predicate,
       object,
-      trend: rawF.trend ? String(rawF.trend).trim() : null,
+      trend: rawF.trend ? (String(rawF.trend).trim() || null) : null,
       validFromTurn: vFrom,
       sourceStartTurn: Number.isInteger(rawF.sourceStartTurn) && rawF.sourceStartTurn >= 0 ? Math.min(rawF.sourceStartTurn, vFrom) : null,
       validUntilTurn: vUntil,
@@ -430,7 +430,7 @@ function allocId(ledger, prefix) {
 }
 
 export function normalizePredicate(predicate, target = null, aliases = null) {
-  const p = cleanName(predicate).replace(/^(?:当前|目前|现行)/, '');
+  const p = cleanName(predicate).replace(/^(?:当前|目前|现行)/, '').trim();
   if (!p) return target ? '态度' : '状态';
   if (target) {
     const cleanTarget = aliases ? resolveCanonicalName(aliases, target) : cleanName(target);
@@ -462,11 +462,11 @@ export function normalizePredicate(predicate, target = null, aliases = null) {
 export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null } = {}) {
   if (!rawFact || !Number.isInteger(turn) || turn < 0) return null;
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
-  const target = rawFact.target ? resolveCanonicalName(ledger.aliases, rawFact.target) : null;
-  const isRelation = Boolean(rawFact.isRelation || target);
+  const target = rawFact.target ? (resolveCanonicalName(ledger.aliases, rawFact.target) || null) : null;
+  const isRelation = Boolean(target);
   const predicate = normalizePredicate(rawFact.predicate, target, ledger.aliases);
   const object = String(rawFact.object ?? '').trim();
-  const trend = rawFact.trend ? cleanName(rawFact.trend) : null;
+  const trend = rawFact.trend ? (cleanName(rawFact.trend) || null) : null;
 
   if (!subject || !predicate || (!object && !rawFact.retract)) return null;
 
@@ -511,10 +511,10 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null 
   const created = {
     id: newId,
     subject,
-    predicate,
-    object,
     isRelation,
     target,
+    predicate,
+    object,
     trend,
     validFromTurn: turn,
     sourceStartTurn: resolvedSourceStart,
@@ -748,7 +748,7 @@ export function applyExtractionBatch(ledger, extraction, {
 
       const ep = {
         id: allocId(ledger, 'ep'),
-        title: cleanName(rawEp.title) || summary.slice(0, 18),
+        title: (cleanName(rawEp.title) || summary.slice(0, 18)).trim(),
         summary,
         quotes,
         startTurn: epStart,

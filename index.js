@@ -77,6 +77,7 @@ class TtMemoryController {
     this.vectorSyncAbort = null;
     this.vectorSyncCancelGen = 0;
     this.chatAbortController = new AbortController();
+    this.ledgerMutationSeq = 0;
     this.lastToastKey = '';
     this.lastToastAt = 0;
   }
@@ -445,8 +446,12 @@ class TtMemoryController {
       this.ledger.mode = detectRecommendedModeFromCard(cardText);
     }
 
-    await this.reconcileTimelineBounds();
+    const rbState = await this.reconcileTimelineBounds(null, { fromHydrate: true });
     if (epoch !== this.chatEpoch) return;
+    if (rbState?.deferredHydrate) {
+      this.ui.refreshIfOpen({ force: true });
+      return;
+    }
     if (this.settings.enabled) {
       await this.syncGraphQuietly();
       if (epoch !== this.chatEpoch) return;
@@ -460,14 +465,19 @@ class TtMemoryController {
     return fnv1aHex(`${msg.swipe_id ?? 0}|${msg.is_user ? 1 : 0}|${String(msg.mes ?? '')}`);
   }
 
-  async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true, explicitDelete = false } = {}) {
-    if (!this.ledger || !this.chatHandle) return;
+  async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true, explicitDelete = false, fromHydrate = false } = {}) {
+    if (!this.ledger || !this.chatHandle) return { deferredHydrate: false };
     const chatState = this.getChatState();
     // Never destructively roll back an existing ledger when host chat is unavailable or transiently empty during hydrate
-    if (!chatState.ready) return;
-    if (!explicitDelete && !this.isChatLoadedForLedger(chatState, this.ledger)) return;
+    if (!chatState.ready) return { deferredHydrate: false };
+    if (!explicitDelete && !this.isChatLoadedForLedger(chatState, this.ledger)) return { deferredHydrate: fromHydrate };
     const chat = chatState.chat;
     const liveMax = chat.length - 1;
+    // During initial hydrate/F5, a transiently truncated non-empty chat array (>=100 floors shorter than ledger)
+    // must not destructively wipe archived memories before host finishes loading or user confirms via send/delete.
+    if (fromHydrate && !explicitDelete && this.ledger.lastExtractedTurn >= 0 && (this.ledger.lastExtractedTurn - liveMax) >= 100) {
+      return { deferredHydrate: true };
+    }
     let maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
     // Detect mid-chat single-message deletion or replacement by scanning persisted per-turn content hashes
     const hashes = this.ledger.turnHashes;
@@ -562,6 +572,7 @@ class TtMemoryController {
 
   async persistLedger() {
     if (!this.chatHandle || !this.ledger) return;
+    this.ledgerMutationSeq++;
     await saveChatLedger(this.chatHandle, this.ledger);
     this.recallCoordinator.invalidate();
   }
@@ -570,6 +581,7 @@ class TtMemoryController {
     if (!this.chatHandle || this.chatEpoch !== expectedEpoch || this.ledger !== expectedLedger) {
       throw new Error('聊天已切换，已取消本次保存');
     }
+    this.ledgerMutationSeq++;
     await saveChatLedger(this.chatHandle, candidate);
     this.recallCoordinator.invalidate();
   }
@@ -680,11 +692,14 @@ class TtMemoryController {
           const structuralReset = (Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)
             || (ledger.indexMeta?.namespace || '') !== prevNamespace;
           if (err?.partialIndexMeta && !structuralReset) {
+            if (isCancelled) err.partialIndexMeta.rebuild = false;
             ledger.indexMeta = err.partialIndexMeta;
             if (this.settings === settings) this.db = err.partialDb || null;
             try { await saveChatLedger(chatHandle, ledger); } catch { /* ignore */ }
-          } else {
-            ledger.indexMeta.rebuild = true;
+          } else if (!isCancelled) {
+            // Avoid escalating ordinary sync errors to nuclear full-delete rebuild; clear commitId so next sync runs scan-and-reuse
+            ledger.indexMeta.commitId = '';
+            ledger.indexMeta.dirty = true;
             this.db = null;
           }
           if (!isCancelled) {
@@ -1225,6 +1240,7 @@ class TtMemoryController {
       try {
         if (isFullTailReplay) {
           // Replay tail onto a PRIVATE candidate ledger so live `this.ledger`, disk, and DB stay untouched if any batch fails or concurrent edits/imports occur!
+          const initialLedgerSeq = this.ledgerMutationSeq;
           const workingLedger = JSON.parse(JSON.stringify(targetLedger));
           rollbackLedgerToTurn(workingLedger, rangeStart - 1, { preservePinned: true });
           const replayStart = Math.max(0, workingLedger.lastExtractedTurn + 1);
@@ -1257,6 +1273,7 @@ class TtMemoryController {
                   && this.chatEpoch === epoch
                   && this.stableId === expectedId
                   && this.ledger === targetLedger
+                  && this.ledgerMutationSeq === initialLedgerSeq
                   && timelineFingerprint() === initialTimelineFp
                 );
                 let res;
@@ -1308,14 +1325,15 @@ class TtMemoryController {
                 this.chatEpoch !== epoch
                 || this.stableId !== expectedId
                 || this.ledger !== targetLedger
+                || this.ledgerMutationSeq !== initialLedgerSeq
                 || timelineFingerprint() !== initialTimelineFp
               ) {
                 throw new Error('聊天已切换或发生变动');
               }
               // Atomic commit: persist candidate ledger FIRST, then publish live reference & sync graph
               await saveChatLedger(handle, workingLedger);
-              if (this.chatEpoch !== epoch || this.stableId !== expectedId || this.ledger !== targetLedger) {
-                throw new Error('聊天已切换');
+              if (this.chatEpoch !== epoch || this.stableId !== expectedId || this.ledger !== targetLedger || this.ledgerMutationSeq !== initialLedgerSeq) {
+                throw new Error('聊天已切换或发生变动');
               }
               this.ledger = workingLedger;
               this.recallCoordinator.invalidate();
@@ -1512,6 +1530,8 @@ class TtMemoryController {
     this.settings = await saveGlobalSettings(nextSettings);
     const nextEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
     if (prevEmbKey !== nextEmbKey) {
+      // Cancel any queued/in-flight sync for the old embedding profile immediately so old provider quota is never burned
+      this.cancelVectorSync();
       // Detach old DB handle immediately so recall never queries a mismatched embedding space
       this.db = null;
     }

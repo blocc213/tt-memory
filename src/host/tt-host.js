@@ -132,6 +132,22 @@ export class TriviumMemoryGraph {
     return { useVec, validDims, dim, profileKey, namespace };
   }
 
+  canonicalAliasesFingerprint(aliases) {
+    const entries = Object.entries(aliases || {}).sort(([a], [b]) => (a < b ? -1 : (a > b ? 1 : 0)));
+    return JSON.stringify(Object.fromEntries(entries));
+  }
+
+  aliasesFingerprintMatches(savedFp, aliases) {
+    const canon = this.canonicalAliasesFingerprint(aliases);
+    if (savedFp === canon) return true;
+    if (typeof savedFp !== 'string' || !savedFp) return false;
+    try {
+      return this.canonicalAliasesFingerprint(JSON.parse(savedFp)) === canon;
+    } catch {
+      return false;
+    }
+  }
+
   getIntegritySummary(stableId, ledger, embeddingConfig, options = {}) {
     if (!ledger || !stableId) return null;
     const { useVec, validDims, dim, profileKey, namespace } = this.resolveProfileInfo(stableId, embeddingConfig);
@@ -156,8 +172,17 @@ export class TriviumMemoryGraph {
     const expectedChunks = archivedChunks.length;
     const totalExpected = expectedEpisodes + expectedFacts + expectedChunks;
 
+    const spansUnloadedFloor = (lo, hi) => {
+      if (!hasChat) return false;
+      const s = Math.max(0, lo ?? 0);
+      const e = Math.min(options.chat.length - 1, hi ?? s);
+      for (let t = s; t <= e; t++) {
+        if (options.chat[t] == null) return true;
+      }
+      return false;
+    };
+
     const meta = ledger.indexMeta || {};
-    const aliasesFp = JSON.stringify(ledger.aliases || {});
     const profileMatches = !useVec || validDims
       ? (
         meta.namespace === namespace
@@ -165,25 +190,94 @@ export class TriviumMemoryGraph {
         && meta.profileHash === profileKey
         && meta.schemaVer === 2
         && !meta.rebuild
-        && meta.aliasesFingerprint === aliasesFp
       )
       : false;
+
+    const aliasesChanged = Boolean(
+      profileMatches
+      && meta.aliasesFingerprint
+      && !this.aliasesFingerprintMatches(meta.aliasesFingerprint, ledger.aliases),
+    );
+    let prevAliases = null;
+    if (aliasesChanged) {
+      try { prevAliases = JSON.parse(meta.aliasesFingerprint); } catch { prevAliases = {}; }
+    }
+    const aliasChangedForName = (name) => {
+      if (!aliasesChanged || !name) return false;
+      return resolveCanonicalName(prevAliases, name) !== resolveCanonicalName(ledger.aliases, name);
+    };
 
     const nodeMap = profileMatches ? (meta.nodeMap || {}) : {};
     const fps = profileMatches ? (meta.fingerprints || {}) : {};
 
-    const indexedEpisodes = profileMatches
-      ? activeEpisodes.filter((ep) => Number.isSafeInteger(nodeMap[`ep:${ep.id}`]) && fps[`ep:${ep.id}`] === this.episodeCompositeFp(ep)).length
-      : 0;
-    const indexedFacts = profileMatches
-      ? activeFacts.filter((f) => Number.isSafeInteger(nodeMap[`fact:${f.id}`]) && fps[`fact:${f.id}`] === this.factCompositeFp(f)).length
-      : 0;
-    const indexedChunks = profileMatches
-      ? archivedChunks.filter((c) => Number.isSafeInteger(nodeMap[c.key]) && fps[c.key] === this.chunkCompositeFp(c, embedRawChunks)).length
-      : 0;
+    let indexedEpisodes = 0;
+    let migratingEpisodes = 0;
+    let unloadedEpisodes = 0;
+    if (profileMatches) {
+      for (const ep of activeEpisodes) {
+        const key = `ep:${ep.id}`;
+        const hasNode = Number.isSafeInteger(nodeMap[key]);
+        if (hasNode && fps[key] === this.episodeCompositeFp(ep)) {
+          if ((ep.entities || []).some(aliasChangedForName)) migratingEpisodes++;
+          else indexedEpisodes++;
+        } else if (hasNode && this.extractEmbedFp(fps[key], 'episode') === this.episodeEmbedFp(ep)) {
+          migratingEpisodes++;
+        } else if (spansUnloadedFloor(ep.startTurn, ep.endTurn)) {
+          unloadedEpisodes++;
+        }
+      }
+    } else {
+      for (const ep of activeEpisodes) {
+        if (spansUnloadedFloor(ep.startTurn, ep.endTurn)) unloadedEpisodes++;
+      }
+    }
+
+    let indexedFacts = 0;
+    let migratingFacts = 0;
+    let unloadedFacts = 0;
+    if (profileMatches) {
+      for (const f of activeFacts) {
+        const key = `fact:${f.id}`;
+        const hasNode = Number.isSafeInteger(nodeMap[key]);
+        if (hasNode && fps[key] === this.factCompositeFp(f)) {
+          if (aliasChangedForName(f.subject) || (f.target && aliasChangedForName(f.target))) migratingFacts++;
+          else indexedFacts++;
+        } else if (hasNode && this.extractEmbedFp(fps[key], 'fact') === this.factEmbedFp(f)) {
+          migratingFacts++;
+        } else if (spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) {
+          unloadedFacts++;
+        }
+      }
+    } else {
+      for (const f of activeFacts) {
+        if (spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) unloadedFacts++;
+      }
+    }
+
+    let indexedChunks = 0;
+    let migratingChunks = 0;
+    if (profileMatches) {
+      for (const c of archivedChunks) {
+        if (!Number.isSafeInteger(nodeMap[c.key])) continue;
+        if (fps[c.key] === this.chunkCompositeFp(c, embedRawChunks)) {
+          indexedChunks++;
+        } else if (!embedRawChunks && fps[c.key] === c.hash) {
+          migratingChunks++;
+        }
+      }
+    }
 
     const totalIndexed = indexedEpisodes + indexedFacts + indexedChunks;
-    const missingTotal = Math.max(0, totalExpected - totalIndexed);
+    const unloadedCount = unloadedEpisodes + unloadedFacts;
+    const missingTotal = Math.max(0, totalExpected - totalIndexed - unloadedCount);
+    const migratingCount = migratingEpisodes + migratingFacts + migratingChunks;
+    const missingEpisodes = Math.max(0, expectedEpisodes - indexedEpisodes - migratingEpisodes - unloadedEpisodes);
+    const missingFacts = Math.max(0, expectedFacts - indexedFacts - migratingFacts - unloadedFacts);
+    const missingChunks = Math.max(0, expectedChunks - indexedChunks - migratingChunks);
+    const vectorMissing = useVec
+      ? (missingEpisodes + missingFacts + (embedRawChunks ? missingChunks : 0))
+      : 0;
+    const needsVerify = Boolean(profileMatches && (meta.dirty || !meta.commitId));
 
     return {
       useVec,
@@ -200,7 +294,11 @@ export class TriviumMemoryGraph {
       totalIndexed,
       totalExpected,
       missingTotal,
-      complete: profileMatches && (!useVec || validDims) && missingTotal === 0,
+      migratingCount,
+      unloadedCount,
+      vectorMissing,
+      needsVerify,
+      complete: profileMatches && (!useVec || validDims) && missingTotal === 0 && unloadedCount === 0,
     };
   }
 
@@ -237,6 +335,9 @@ export class TriviumMemoryGraph {
         namespace,
         dim,
         profileHash: profileKey,
+        schemaVer: 2,
+        commitId: '',
+        aliasesFingerprint: this.canonicalAliasesFingerprint(ledger.aliases),
         knownNamespaces,
         dirty: true,
         rebuild: false,
@@ -464,7 +565,7 @@ export class TriviumMemoryGraph {
       try {
         return await this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options);
       } catch (err) {
-        if (!err?.isEmbedFailure) {
+        if (!err?.isEmbedFailure && !err?.partialIndexMeta && !options.signal?.aborted && err?.name !== 'AbortError') {
           ledger.indexMeta.rebuild = true;
         }
         throw err;
@@ -496,24 +597,32 @@ export class TriviumMemoryGraph {
           charName: options.charName || '角色',
         })
         : []);
-    const aliasesFingerprint = JSON.stringify(ledger.aliases);
+    const aliasesFingerprint = this.canonicalAliasesFingerprint(ledger.aliases);
     if (ledger.indexMeta.schemaVer !== 2) {
       ledger.indexMeta.rebuild = true;
-    } else if (ledger.indexMeta.aliasesFingerprint && ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint) {
-      // Incrementally invalidate only episodes/facts referencing changed alias keys (no full-archive re-embed!)
+    } else if (ledger.indexMeta.aliasesFingerprint && !this.aliasesFingerprintMatches(ledger.indexMeta.aliasesFingerprint, ledger.aliases)) {
+      // Incrementally invalidate only entity-edge metadata on episodes/facts referencing changed alias keys
+      // while preserving oldEmbedFp so unchanged text reuses its existing vector with ZERO re-embedding!
       let prevAliases = {};
       try { prevAliases = JSON.parse(ledger.indexMeta.aliasesFingerprint); } catch { prevAliases = {}; }
-      const changedKeys = new Set([
-        ...Object.keys(prevAliases),
-        ...Object.keys(ledger.aliases || {}),
-      ].filter((k) => prevAliases[k] !== ledger.aliases?.[k]));
-      if (changedKeys.size > 0) {
-        const fps = ledger.indexMeta.fingerprints ||= {};
-        for (const ep of ledger.episodes) {
-          if ((ep.entities || []).some((e) => changedKeys.has(e))) delete fps[`ep:${ep.id}`];
+      const aliasTargetChanged = (name) => Boolean(
+        name && resolveCanonicalName(prevAliases, name) !== resolveCanonicalName(ledger.aliases, name),
+      );
+      const fps = ledger.indexMeta.fingerprints ||= {};
+      for (const ep of ledger.episodes) {
+        if ((ep.entities || []).some(aliasTargetChanged)) {
+          const key = `ep:${ep.id}`;
+          const oldEmbed = this.extractEmbedFp(fps[key], 'episode');
+          if (oldEmbed) fps[key] = `${oldEmbed}:__alias__`;
+          else delete fps[key];
         }
-        for (const f of ledger.facts) {
-          if (changedKeys.has(f.subject) || (f.target && changedKeys.has(f.target))) delete fps[`fact:${f.id}`];
+      }
+      for (const f of ledger.facts) {
+        if (aliasTargetChanged(f.subject) || (f.target && aliasTargetChanged(f.target))) {
+          const key = `fact:${f.id}`;
+          const oldEmbed = this.extractEmbedFp(fps[key], 'fact');
+          if (oldEmbed) fps[key] = `${oldEmbed}:__alias__`;
+          else delete fps[key];
         }
       }
       ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
@@ -533,7 +642,10 @@ export class TriviumMemoryGraph {
       }
     }
 
-    const didFullRebuild = Boolean(needsFullRebuild || ledger.indexMeta.rebuild);
+    // Switching to an already-populated profile namespace uses scan-and-reuse (commitId='' -> trustMarker=false)
+    // so mid-sync F5 or toggling vector OFF->ON reuses existing vectors with 0 re-embedding!
+    // Only explicit rebuild (user full-rebuild, schema upgrade, or rollback/corrupt recovery) wipes the DB.
+    const didFullRebuild = Boolean(ledger.indexMeta.rebuild);
     if (didFullRebuild) {
       options.signal?.throwIfAborted();
       ledger.indexMeta.rebuild = true;
@@ -636,8 +748,8 @@ export class TriviumMemoryGraph {
     };
 
     // Helper: update node metadata/payload WITHOUT calling embedTextsFn when input text is byte-identical (#23)!
-    const updateNodePayloadPreservingVector = async (key, oldNode, nextPayload, kind, record) => {
-      if (typeof db.updatePayload === 'function' && this.isPurePayloadMetadataChange(oldNode.payload, nextPayload, kind)) {
+    const updateNodePayloadPreservingVector = async (key, oldNode, nextPayload, kind, record, { forceRelink = false } = {}) => {
+      if (!forceRelink && typeof db.updatePayload === 'function' && this.isPurePayloadMetadataChange(oldNode.payload, nextPayload, kind)) {
         await db.updatePayload(oldNode.id, nextPayload);
         updatedMetaAny = true;
         return oldNode.id;
@@ -708,13 +820,15 @@ export class TriviumMemoryGraph {
       const rebuiltNodeMap = {};
       const keptIds = new Set();
 
-      // Keep valid entity nodes so edge links reuse them cleanly
+      // Keep valid entity nodes so edge links reuse them cleanly; bind nodeMap immediately so
+      // ensureEntityNode & updateNodePayloadPreservingVector persist newly created entities into rebuiltNodeMap.
       for (const [k, n] of dbByBizKey.entries()) {
         if (k.startsWith('entity:')) {
           rebuiltNodeMap[k] = n.id;
           keptIds.add(n.id);
         }
       }
+      ledger.indexMeta.nodeMap = rebuiltNodeMap;
 
       for (const ep of activeEpisodes) {
         const key = `ep:${ep.id}`;
@@ -724,19 +838,24 @@ export class TriviumMemoryGraph {
           rebuiltNodeMap[key] = existing.id;
           keptIds.add(existing.id);
           const nextPayload = this.buildEpisodePayload(ep);
-          if (existing.payload?.fp !== nextPayload.fp) {
-            const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'episode', ep);
+          const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+          let auxIndexed = false;
+          if (forceRelink || existing.payload?.fp !== nextPayload.fp) {
+            const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'episode', ep, { forceRelink });
             if (finalId !== null) {
               rebuiltNodeMap[key] = finalId;
               keptIds.add(finalId);
+              auxIndexed = finalId !== existing.id;
             } else {
+              keptIds.delete(existing.id);
+              delete rebuiltNodeMap[key];
               duplicateOrStaleIds.push(existing.id);
               if (!visibilityUnknown) missingEpisodes.push(ep);
               continue;
             }
           }
           fingerprints[key] = this.episodeCompositeFp(ep);
-          await reindexEpisodeAux(rebuiltNodeMap[key], ep);
+          if (!auxIndexed) await reindexEpisodeAux(rebuiltNodeMap[key], ep);
         } else {
           if (existing) duplicateOrStaleIds.push(existing.id);
           // Do not newly embed records whose source floor is unloaded null (manual-hide visibility unknown!)
@@ -752,19 +871,24 @@ export class TriviumMemoryGraph {
           rebuiltNodeMap[key] = existing.id;
           keptIds.add(existing.id);
           const nextPayload = this.buildFactPayload(f);
-          if (existing.payload?.fp !== nextPayload.fp) {
-            const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'fact', f);
+          const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+          let auxIndexed = false;
+          if (forceRelink || existing.payload?.fp !== nextPayload.fp) {
+            const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'fact', f, { forceRelink });
             if (finalId !== null) {
               rebuiltNodeMap[key] = finalId;
               keptIds.add(finalId);
+              auxIndexed = finalId !== existing.id;
             } else {
+              keptIds.delete(existing.id);
+              delete rebuiltNodeMap[key];
               duplicateOrStaleIds.push(existing.id);
               if (!visibilityUnknown) missingFacts.push(f);
               continue;
             }
           }
           fingerprints[key] = this.factCompositeFp(f);
-          await reindexFactAux(rebuiltNodeMap[key], f);
+          if (!auxIndexed) await reindexFactAux(rebuiltNodeMap[key], f);
         } else {
           if (existing) duplicateOrStaleIds.push(existing.id);
           if (!visibilityUnknown) missingFacts.push(f);
@@ -852,7 +976,8 @@ export class TriviumMemoryGraph {
             const oldNode = await db.get(existingId);
             if (oldNode && oldNode.payload?.kind === 'episode' && oldNode.payload?.epId === ep.id) {
               if (ledger.indexMeta.commitId) await invalidateCommitMarker();
-              const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildEpisodePayload(ep), 'episode', ep);
+              const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+              const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildEpisodePayload(ep), 'episode', ep, { forceRelink });
               if (updatedId !== null) {
                 fingerprints[key] = nextCompFp;
                 continue;
@@ -882,7 +1007,8 @@ export class TriviumMemoryGraph {
             const oldNode = await db.get(existingId);
             if (oldNode && oldNode.payload?.kind === 'fact' && oldNode.payload?.factId === f.id) {
               if (ledger.indexMeta.commitId) await invalidateCommitMarker();
-              const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildFactPayload(f), 'fact', f);
+              const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+              const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildFactPayload(f), 'fact', f, { forceRelink });
               if (updatedId !== null) {
                 fingerprints[key] = nextCompFp;
                 continue;

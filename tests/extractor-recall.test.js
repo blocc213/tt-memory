@@ -1612,3 +1612,125 @@ test('v1.2.1 cost & resilience hardening: default L1 zero-embed, interrupted-syn
   stTimeout.noAutoRetry = true;
   assert.equal(isTransientApiError(stTimeout), false);
 });
+
+test('v1.2.2 update/reload & cross-audit hardening: parity, 0-reembed alias chains, profile reuse, real cancel Error, legacy L1 honesty & unloaded floors', async () => {
+  const { normalizeLedger } = await import('../src/core/state.js');
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+
+  // Extract BEFORE adding aliases so ep.entities / fact.subject literally store '青衣客'
+  // Include untitled episode with space at index 17 and '当前 身份' predicate to test F5 normalization parity
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '', summary: '12345678901234567 竹林指点青衣客剑法', entities: ['青衣客'], startTurn: 0, endTurn: 1 },
+      { title: '月下对弈', summary: '青衣客在凉亭对弈', entities: ['青衣客'], startTurn: 1, endTurn: 1 },
+    ],
+    facts: [
+      { subject: '青衣客', isRelation: true, predicate: '当前 身份', target: '', object: '外门弟子', trend: '  ' },
+    ],
+  }, { startTurn: 0, endTurn: 1 });
+
+  const chat = [
+    { is_user: true, mes: '第一楼：请指点剑法。' },
+    { is_user: false, name: '沈清秋', mes: '第二楼：且看这一招。' },
+  ];
+  const vecCfg = { enabled: true, format: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gemini-embedding-2', dims: 2 };
+
+  // 1. Mid-batch production cancel using plain Error (NOT DOMException AbortError) preserves partial progress & rebuild===false!
+  const ac = new AbortController();
+  let batchCalls = 0;
+  let cancelErr = null;
+  try {
+    await graph.syncLedgerToDb('chat-v122', ledger, vecCfg, async (texts) => {
+      batchCalls++;
+      // After batch 1 completes, abort with plain Error just like controller.cancelVectorSync()!
+      if (batchCalls === 1) ac.abort(new Error('用户已取消向量同步'));
+      return texts.map(() => [1, 0]);
+    }, { chat, batchSize: 1, signal: ac.signal });
+  } catch (err) {
+    cancelErr = err;
+  }
+  assert.ok(cancelErr, 'mid-batch cancel must reject');
+  assert.equal(ledger.indexMeta.rebuild, false, 'plain Error cancel must NEVER set rebuild=true');
+  assert.equal(cancelErr.partialIndexMeta?.rebuild, false, 'partialIndexMeta.rebuild must remain false on cancel');
+
+  // Resume embeds ONLY remaining 2 L2 items (not the 1 already embedded!)
+  let resumeEmbeds = 0;
+  await graph.syncLedgerToDb('chat-v122', ledger, vecCfg, async (texts) => {
+    resumeEmbeds += texts.length;
+    return texts.map(() => [1, 0]);
+  }, { chat, batchSize: 2 });
+  assert.equal(resumeEmbeds, 2);
+
+  // 2. Simulate F5 reload (JSON roundtrip + normalizeLedger): title trailing space, '当前 身份', empty target/trend, key order MUST all match 100%!
+  const reloaded = normalizeLedger(JSON.parse(JSON.stringify(ledger)));
+  const afterReload = graph.getIntegritySummary('chat-v122', reloaded, vecCfg, { chat });
+  assert.equal(afterReload.complete, true);
+  assert.equal(afterReload.facts.indexed, 1);
+  assert.equal(afterReload.episodes.indexed, 2);
+  assert.equal(afterReload.missingTotal, 0);
+
+  // 3. Unrelated alias change keeps unaffected records indexed (vectorMissing===0, NOT 0/N!)
+  reloaded.aliases = { 路人甲: '路人乙' };
+  const afterUnrelatedAlias = graph.getIntegritySummary('chat-v122', reloaded, vecCfg, { chat });
+  assert.equal(afterUnrelatedAlias.episodes.indexed, 2);
+  assert.equal(afterUnrelatedAlias.facts.indexed, 1);
+  assert.equal(afterUnrelatedAlias.vectorMissing, 0);
+
+  // 4. Multi-hop alias chain (青衣客 -> 沈先生 -> 沈清秋) relinks entity edges with 0 re-embeds & no duplicate entity nodes even under scan-and-reuse!
+  reloaded.aliases = { 路人甲: '路人乙', 青衣客: '沈先生' };
+  let aliasReEmbeds = 0;
+  await graph.syncLedgerToDb('chat-v122', reloaded, vecCfg, async (texts) => {
+    aliasReEmbeds += texts.length;
+    return texts.map(() => [0, 1]);
+  }, { chat });
+  assert.equal(aliasReEmbeds, 0);
+
+  // Force scan-and-reuse (commitId='') + second hop of alias chain (沈先生 -> 沈清秋)
+  reloaded.indexMeta.commitId = '';
+  reloaded.aliases = { 路人甲: '路人乙', 青衣客: '沈先生', 沈先生: '沈清秋' };
+  await graph.syncLedgerToDb('chat-v122', reloaded, vecCfg, async (texts) => {
+    aliasReEmbeds += texts.length;
+    return texts.map(() => [0, 1]);
+  }, { chat });
+  assert.equal(aliasReEmbeds, 0);
+  const nsNodes = fixture.databases.get(reloaded.indexMeta.namespace);
+  const targetEntNodes = [...nsNodes.values()].filter((n) => n.payload?.kind === 'entity' && n.payload?.name === '沈清秋');
+  assert.equal(targetEntNodes.length, 1, 'scan-and-reuse must not create duplicate entity nodes');
+  const ep0Node = nsNodes.get(reloaded.indexMeta.nodeMap[`ep:${reloaded.episodes[0].id}`]);
+  assert.equal(ep0Node.edges.some((e) => e.label === 'mentions' && e.targetId === targetEntNodes[0].id), true);
+
+  // 5. Toggling vector OFF -> ON reuses existing vector namespace with 0 re-embedding!
+  await graph.syncLedgerToDb('chat-v122', reloaded, { enabled: false }, null, { chat });
+  let toggleBackEmbeds = 0;
+  await graph.syncLedgerToDb('chat-v122', reloaded, vecCfg, async (texts) => {
+    toggleBackEmbeds += texts.length;
+    return texts.map(() => [0, 1]);
+  }, { chat });
+  assert.equal(toggleBackEmbeds, 0);
+
+  // 6. Legacy v1.2.0 L1 bare hash is counted in vectorMissing (NOT migratingCount) when embedRawChunks=true!
+  const vecRawCfg = { ...vecCfg, embedRawChunks: true };
+  const chunkKey = Object.keys(reloaded.indexMeta.fingerprints).find((k) => k.startsWith('chk:'));
+  const savedChunkFp = reloaded.indexMeta.fingerprints[chunkKey];
+  const bareHash = savedChunkFp.split(':')[0];
+  reloaded.indexMeta.fingerprints[chunkKey] = bareHash;
+  const legacyRawTrue = graph.getIntegritySummary('chat-v122', reloaded, vecRawCfg, { chat });
+  assert.equal(legacyRawTrue.vectorMissing, 2);
+  assert.equal(legacyRawTrue.migratingCount, 0);
+  const legacyRawFalse = graph.getIntegritySummary('chat-v122', reloaded, vecCfg, { chat });
+  assert.equal(legacyRawFalse.vectorMissing, 0);
+  assert.equal(legacyRawFalse.migratingCount, 1);
+  reloaded.indexMeta.fingerprints[chunkKey] = savedChunkFp;
+
+  // 7. Unloaded null floor episodes are reported in unloadedCount instead of repairable vectorMissing
+  applyExtractionBatch(reloaded, {
+    episodes: [{ title: '未加载楼层事件', summary: '来源楼尚未加载', startTurn: 2, endTurn: 2 }],
+  }, { startTurn: 2, endTurn: 2 });
+  const partialChat = [...chat, null];
+  const unloadedSum = graph.getIntegritySummary('chat-v122', reloaded, vecCfg, { chat: partialChat });
+  assert.equal(unloadedSum.unloadedCount, 1);
+  assert.equal(unloadedSum.vectorMissing, 0);
+  assert.equal(unloadedSum.missingTotal, 0);
+});
