@@ -1,50 +1,9 @@
-// Apple-HIG inspired zero-dependency SVG relationship graph.
-// Deterministic concentric orbit layout, curved quadratic edges, collision-free pill labels,
-// hover/focus/selection emphasis, in-place selection updates, and smooth touch/pointer dragging.
+// Ultra-minimalist Obsidian Orbital Dot Graph for TT-Memory ("岁时记").
+// Focuses calmly on the selected character + direct connections (sky-blue dots, whisper-thin lines,
+// two-color directional midpoint arrows, zero text clutter on edges), with unconnected characters
+// arranged cleanly on a quiet outer ring.
 
 import { getActiveFactsAtTurn, resolveCanonicalName } from '../core/state.js';
-
-const TREND_COLORS = {
-  生死相托: '#e5bd82',
-  亲密: '#eb9b90',
-  信赖: '#9bc7ff',
-  缓和: '#8fd1b5',
-  陌生: '#8d96a5',
-  戒备: '#d9b166',
-  敌视: '#f39893',
-  破裂: '#b87676',
-};
-
-function colorForTrend(trend) {
-  return TREND_COLORS[trend] || '#7c8594';
-}
-
-function stableHashSign(str) {
-  let h = 2166136261;
-  const s = String(str ?? '');
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h & 1) === 0 ? 1 : -1;
-}
-
-function estimateTextWidth(text, fontSize = 10.5) {
-  let w = 0;
-  for (const ch of String(text ?? '')) {
-    w += ch.charCodeAt(0) > 255 ? fontSize : fontSize * 0.6;
-  }
-  return w;
-}
-
-function rectsOverlap(a, b, pad = 3) {
-  return !(
-    a.x + a.w + pad <= b.x
-    || b.x + b.w + pad <= a.x
-    || a.y + a.h + pad <= b.y
-    || b.y + b.h + pad <= a.y
-  );
-}
 
 export function buildGraphData(ledger, protagonistName = '', currentTurn = Infinity) {
   const nodeMap = new Map();
@@ -74,7 +33,7 @@ export function buildGraphData(ledger, protagonistName = '', currentTurn = Infin
   const activeRelations = getActiveFactsAtTurn(ledger, currentTurn)
     .filter((f) => f.isRelation && f.subject && f.target);
 
-  // Pairwise edge aggregation so A->B and B->A render cleanly on one curve
+  // Pairwise edge aggregation preserving exact directional relations (A->B and B->A)
   const pairMap = new Map();
   for (const rel of activeRelations) {
     const srcNode = ensureNode(rel.subject);
@@ -100,102 +59,96 @@ export function buildGraphData(ledger, protagonistName = '', currentTurn = Infin
     });
   }
 
-  return {
-    nodes: Array.from(nodeMap.values()),
-    edges: Array.from(pairMap.values()),
-  };
-}
-
-/**
- * Computes clean deterministic concentric orbit positions centered on the protagonist
- * (or highest-degree character), overflowing into calm lower bands on narrow/dense graphs
- * instead of tangling nodes or shrinking text to illegibility.
- */
-function layoutOrbitNodes(nodes, width) {
-  const minHeight = 310;
-  const cx = width / 2;
-  const maxRx = Math.max(64, cx - 48);
-
-  const sorted = [...nodes].sort((a, b) => {
+  // Sort nodes deterministically: protagonist first, then highest degree, then locale order
+  const nodes = Array.from(nodeMap.values()).sort((a, b) => {
     if (a.isProtagonist !== b.isProtagonist) return a.isProtagonist ? -1 : 1;
     if (b.degree !== a.degree) return b.degree - a.degree;
     return a.id.localeCompare(b.id, 'zh-Hans-CN');
   });
 
-  const centerNode = sorted[0];
-  const rest = sorted.slice(1);
+  return {
+    nodes,
+    edges: Array.from(pairMap.values()),
+  };
+}
 
-  if (rest.length === 0) {
-    centerNode.x = cx;
-    centerNode.y = minHeight / 2;
-    return minHeight;
+/**
+ * Lays out nodes calmly around the focused character:
+ * - Focused node sits slightly left of center `(0.46w, 0.5h)` so right-side labels breathe
+ * - Directly connected neighbors sit on an inner ring (`min(w, h) * 0.25`)
+ * - Unconnected characters float quietly on a spacious outer ring (`min(w, h) * 0.43`)
+ * Grows SVG height smoothly if outer ring is crowded so labels never overlap.
+ */
+function layoutFocusOrbit(nodes, edges, focusId, width) {
+  const neighborIds = new Set();
+  for (const e of edges) {
+    if (e.a === focusId) neighborIds.add(e.b);
+    else if (e.b === focusId) neighborIds.add(e.a);
   }
 
-  // First determine rings that fit comfortably without crowding
-  const rings = [];
-  let cursor = 0;
-  let rx = Math.min(maxRx, 132);
-  let ry = 88;
-  let maxRy = 0;
+  const focusNode = nodes.find((n) => n.id === focusId) || nodes[0];
+  const linked = nodes.filter((n) => n.id !== focusNode.id && neighborIds.has(n.id));
+  const outer = nodes.filter((n) => n.id !== focusNode.id && !neighborIds.has(n.id));
 
-  while (cursor < rest.length) {
-    const remaining = rest.length - cursor;
-    const minRadius = Math.min(rx, ry);
-    let capacity = 1;
-    for (let k = 2; k <= remaining; k++) {
-      if (2 * minRadius * Math.sin(Math.PI / k) >= 84) {
-        capacity = k;
-      } else {
-        break;
-      }
-    }
-    const slice = rest.slice(cursor, cursor + capacity);
-    rings.push({ nodes: slice, rx, ry });
-    maxRy = ry;
-    cursor += slice.length;
+  const cx = width * 0.48;
+  const maxRx = Math.max(84, width * 0.42 - 40);
+  const innerRx = Math.min(maxRx * 0.62, Math.max(66, width * 0.22));
+  const innerRy = Math.max(70, Math.min(115, innerRx));
+  const innerCap = Math.max(4, Math.floor((2 * Math.PI * Math.min(innerRx, innerRy)) / 54));
+  const linkedRing = linked.slice(0, innerCap);
+  const linkedOverflow = linked.slice(innerCap);
 
-    // Once horizontal radius is capped, place any remaining overflow in clean bands below
-    if (rx >= maxRx && cursor < rest.length) break;
-    rx = Math.min(maxRx, rx + 100);
-    ry += 96;
-  }
+  // Place outer + overflow nodes on a roomy outer ring; if still crowded, spill into clean lower rows
+  const outerRx = Math.min(maxRx, Math.max(innerRx + 58, width * 0.38));
+  const outerRy = Math.max(innerRy + 62, outerRx * 0.92);
+  const outerCap = Math.max(6, Math.floor((2 * Math.PI * Math.min(outerRx, outerRy)) / 62));
+  const ring2Pool = [...linkedOverflow, ...outer];
+  const outerRing = ring2Pool.slice(0, outerCap);
+  const overflowRows = ring2Pool.slice(outerCap);
 
-  const cy = Math.max(minHeight / 2, maxRy + 52);
-  centerNode.x = cx;
-  centerNode.y = cy;
+  const baseHeight = Math.max(360, Math.min(540, Math.round(width * 0.72)));
+  const orbitHeight = Math.max(baseHeight, Math.ceil(outerRy * 2 + 84));
+  const cy = orbitHeight * 0.5;
 
-  for (const ring of rings) {
-    const k = ring.nodes.length;
-    for (let i = 0; i < k; i++) {
-      const theta = -Math.PI / 2 + (2 * Math.PI * i) / k;
-      ring.nodes[i].x = Math.max(46, Math.min(width - 46, cx + ring.rx * Math.cos(theta)));
-      ring.nodes[i].y = cy + ring.ry * Math.sin(theta);
-    }
-  }
+  focusNode.x = cx;
+  focusNode.y = cy;
 
-  let bottomY = cy + maxRy + 52;
-  if (cursor < rest.length) {
-    const overflow = rest.slice(cursor);
-    const cols = Math.max(2, Math.floor((width - 48) / 96));
-    let bandY = bottomY + 18;
-    for (let i = 0; i < overflow.length; i += cols) {
-      const row = overflow.slice(i, i + cols);
-      const step = (width - 96) / Math.max(1, row.length - 1);
+  linkedRing.forEach((n, i) => {
+    const theta = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, linkedRing.length) + (linkedRing.length === 3 ? Math.PI / 6 : 0);
+    n.x = Math.max(48, Math.min(width - 74, cx + innerRx * Math.cos(theta)));
+    n.y = Math.max(34, Math.min(orbitHeight - 34, cy + innerRy * Math.sin(theta)));
+  });
+
+  const halfStep = outerRing.length > 0 ? Math.PI / outerRing.length : 0;
+  outerRing.forEach((n, i) => {
+    const theta = -Math.PI / 2 + halfStep + (2 * Math.PI * i) / Math.max(1, outerRing.length);
+    n.x = Math.max(54, Math.min(width - 74, cx + outerRx * Math.cos(theta)));
+    n.y = Math.max(28, Math.min(orbitHeight - 28, cy + outerRy * Math.sin(theta)));
+  });
+
+  let totalHeight = orbitHeight;
+  if (overflowRows.length > 0) {
+    const cols = Math.max(2, Math.floor((width - 40) / 96));
+    let bandY = orbitHeight + 24;
+    for (let i = 0; i < overflowRows.length; i += cols) {
+      const row = overflowRows.slice(i, i + cols);
+      const step = (width - 110) / Math.max(1, row.length - 1);
       row.forEach((n, idx) => {
-        n.x = row.length === 1 ? cx : Math.round(48 + idx * step);
+        n.x = row.length === 1 ? cx : Math.round(42 + idx * step);
         n.y = bandY;
       });
-      bandY += 86;
+      bandY += 54;
     }
-    bottomY = bandY - 34;
+    totalHeight = bandY + 12;
   }
 
-  return Math.max(minHeight, Math.ceil(bottomY));
+  return { height: totalHeight, focusNode, neighborIds };
 }
 
 export function renderRelationGraphSvg(container, ledger, {
   protagonistName = '',
   currentTurn = Infinity,
+  selectedPersonName = '',
   selectedKey = '',
   onSelect = () => {},
   onDragStateChange = () => {},
@@ -209,14 +162,21 @@ export function renderRelationGraphSvg(container, ledger, {
 
   if (nodes.length === 0) {
     const empty = document.createElement('div');
-    empty.className = 'ttm-empty-hint';
-    empty.textContent = '暂无已归档人物关系（开始聊天触发记账或展开下方补充事实后自动生成）';
+    empty.className = 'ttm-empty';
+    empty.textContent = '暂无已归档人物关系（开始聊天触发记账或点右上角「编辑关系」手动添加）';
     container.appendChild(empty);
     return null;
   }
 
-  let width = Math.max(260, Math.floor(container.clientWidth || 640));
-  let height = layoutOrbitNodes(nodes, width);
+  let focusId = selectedPersonName && nodes.some((n) => n.id === selectedPersonName)
+    ? selectedPersonName
+    : (selectedKey.startsWith('node:') && nodes.some((n) => n.id === selectedKey.slice(5))
+      ? selectedKey.slice(5)
+      : nodes[0].id);
+
+  let width = Math.max(280, Math.floor(container.clientWidth || 560));
+  let layout = layoutFocusOrbit(nodes, edges, focusId, width);
+  let height = layout.height;
   const byId = new Map(nodes.map((n) => [n.id, n]));
 
   const NS = 'http://www.w3.org/2000/svg';
@@ -225,176 +185,90 @@ export function renderRelationGraphSvg(container, ledger, {
   svg.setAttribute('class', 'ttm-graph-svg');
   svg.style.height = `${height}px`;
 
-  // Shared Apple frosted node gradient (single <defs>, zero per-node blur filters)
-  const defs = document.createElementNS(NS, 'defs');
-  const gradId = `ttm-node-grad-${Math.random().toString(36).slice(2, 8)}`;
-  const grad = document.createElementNS(NS, 'linearGradient');
-  grad.setAttribute('id', gradId);
-  grad.setAttribute('x1', '0%');
-  grad.setAttribute('y1', '0%');
-  grad.setAttribute('x2', '0%');
-  grad.setAttribute('y2', '100%');
-  const s1 = document.createElementNS(NS, 'stop');
-  s1.setAttribute('offset', '0%');
-  s1.setAttribute('stop-color', '#414b59');
-  const s2 = document.createElementNS(NS, 'stop');
-  s2.setAttribute('offset', '100%');
-  s2.setAttribute('stop-color', '#252c36');
-  grad.append(s1, s2);
-  defs.appendChild(grad);
-  svg.appendChild(defs);
-
   const edgeLayer = document.createElementNS(NS, 'g');
   const nodeLayer = document.createElementNS(NS, 'g');
-  const pillLayer = document.createElementNS(NS, 'g');
-  svg.append(edgeLayer, nodeLayer, pillLayer);
+  svg.append(edgeLayer, nodeLayer);
 
   const isCoarsePointer = Boolean(typeof window !== 'undefined' && window.matchMedia?.('(any-pointer: coarse)')?.matches);
-  const isFineHover = Boolean(typeof window !== 'undefined' && window.matchMedia?.('(hover: hover) and (pointer: fine)')?.matches);
-
-  let currentSelectedKey = selectedKey || '';
-  let focusedKey = '';
-  let hoveredKey = '';
   let activeGraphPointerId = null;
-  let layoutRaf = 0;
+  let rafId = 0;
 
-  const edgeEntries = edges
-    .map((edge) => {
-      const primary = edge.relations[edge.relations.length - 1];
-      const stroke = colorForTrend(primary?.trend);
-      const key = `edge:${edge.key}`;
-      const summaryText = primary?.trend
-        ? primary.trend
-        : String(primary?.object || primary?.predicate || '').slice(0, 6);
+  // Build edges (whisper-thin straight lines + tiny midpoint directional arrows, zero text clutter)
+  const edgeEntries = edges.map((edge) => {
+    const key = `edge:${edge.key}`;
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', 'ttm-g-edge-group');
+    g.setAttribute('data-graph-key', key);
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    g.setAttribute('aria-label', `${edge.a} 与 ${edge.b} 的关系`);
 
-      const g = document.createElementNS(NS, 'g');
-      g.setAttribute('class', 'ttm-graph-edge');
-      g.setAttribute('data-graph-key', key);
-      g.setAttribute('tabindex', '0');
-      g.setAttribute('role', 'button');
-      g.setAttribute('aria-pressed', 'false');
-      g.setAttribute('aria-label', `${edge.a} 与 ${edge.b} 的关系${summaryText ? `：${summaryText}` : ''}`);
+    const line = document.createElementNS(NS, 'line');
+    line.setAttribute('class', 'ttm-g-edge');
 
-      const path = document.createElementNS(NS, 'path');
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', stroke);
-      path.setAttribute('stroke-linecap', 'round');
+    const hitLine = document.createElementNS(NS, 'line');
+    hitLine.setAttribute('class', 'ttm-g-edge-hit');
+    hitLine.setAttribute('stroke-width', isCoarsePointer ? '24' : '14');
 
-      const hitPath = document.createElementNS(NS, 'path');
-      hitPath.setAttribute('fill', 'none');
-      hitPath.setAttribute('stroke', 'transparent');
-      hitPath.setAttribute('stroke-width', isCoarsePointer ? '24' : '14');
-      hitPath.setAttribute('pointer-events', 'stroke');
+    const arrow1 = document.createElementNS(NS, 'path');
+    arrow1.setAttribute('d', 'M-4,-3.1 L4.2,0 L-4,3.1 Z');
+    arrow1.setAttribute('class', 'ttm-g-arrow');
 
-      // Pill badge rendered in top pillLayer so labels never clip under edges
-      const pillGroup = document.createElementNS(NS, 'g');
-      pillGroup.setAttribute('class', 'ttm-graph-pill');
-      pillGroup.style.pointerEvents = 'none';
-      const pillRect = document.createElementNS(NS, 'rect');
-      pillRect.setAttribute('rx', '9');
-      pillRect.setAttribute('ry', '9');
-      pillRect.setAttribute('height', '18');
-      pillRect.setAttribute('class', 'ttm-graph-pill-bg');
-      const pillText = document.createElementNS(NS, 'text');
-      pillText.setAttribute('class', 'ttm-graph-pill-text');
-      pillText.setAttribute('text-anchor', 'middle');
-      pillText.setAttribute('dominant-baseline', 'central');
-      pillText.setAttribute('fill', stroke);
-      pillText.textContent = summaryText;
-      pillGroup.append(pillRect, pillText);
-      pillLayer.appendChild(pillGroup);
+    const arrow2 = document.createElementNS(NS, 'path');
+    arrow2.setAttribute('d', 'M-4,-3.1 L4.2,0 L-4,3.1 Z');
+    arrow2.setAttribute('class', 'ttm-g-arrow');
+    arrow2.style.display = 'none';
 
-      const selectEdge = () => {
-        setSelectedKey(key);
-        onSelect({ type: 'edge', key, a: edge.a, b: edge.b, relations: edge.relations });
-      };
-      g.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        selectEdge();
-      });
-      g.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          selectEdge();
-        }
-      });
-      g.addEventListener('focus', () => { focusedKey = key; applyEmphasis(); });
-      g.addEventListener('blur', () => { if (focusedKey === key) { focusedKey = ''; applyEmphasis(); } });
-      if (isFineHover) {
-        g.addEventListener('pointerenter', () => { hoveredKey = key; applyEmphasis(); });
-        g.addEventListener('pointerleave', () => { if (hoveredKey === key) { hoveredKey = ''; applyEmphasis(); } });
+    const selectEdgeTarget = () => {
+      // Clicking a connected edge focuses the other person on that bond for seamless exploration
+      const targetName = edge.a === focusId ? edge.b : edge.a;
+      setFocusPerson(targetName, { relayout: false });
+      onSelect({ type: 'node', key: `node:${targetName}`, name: targetName });
+    };
+
+    g.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      selectEdgeTarget();
+    });
+    g.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectEdgeTarget();
       }
+    });
 
-      g.append(path, hitPath);
-      edgeLayer.appendChild(g);
-      return {
-        edge,
-        key,
-        stroke,
-        summaryText,
-        sign: stableHashSign(edge.key),
-        g,
-        path,
-        hitPath,
-        pillGroup,
-        pillRect,
-        pillText,
-        curve: null,
-      };
-    })
-    .sort((a, b) => a.key.localeCompare(b.key));
+    g.append(line, hitLine, arrow1, arrow2);
+    edgeLayer.appendChild(g);
+    return { edge, key, g, line, hitLine, arrow1, arrow2 };
+  });
 
+  // Build clean matte dots + side labels (matching reference screenshot)
   const nodeEntries = nodes.map((node) => {
     const key = `node:${node.id}`;
-    const r = node.isProtagonist ? 21 : (node.isPresent ? 18 : 15);
-    node.r = r;
-
     const g = document.createElementNS(NS, 'g');
-    g.setAttribute('class', 'ttm-graph-node');
+    g.setAttribute('class', 'ttm-g-node');
     g.setAttribute('data-graph-key', key);
     g.setAttribute('tabindex', '0');
     g.setAttribute('role', 'button');
     g.setAttribute('aria-pressed', 'false');
-    g.setAttribute('aria-label', `人物档案：${node.label}${node.isProtagonist ? '（主角）' : ''}${node.isPresent ? '（在场）' : ''}`);
+    g.setAttribute('aria-label', `人物档案：${node.label}`);
 
-    const hitCircle = document.createElementNS(NS, 'circle');
-    hitCircle.setAttribute('r', String(Math.max(22, r + 4)));
-    hitCircle.setAttribute('fill', 'transparent');
+    const hit = document.createElementNS(NS, 'circle');
+    hit.setAttribute('r', isCoarsePointer ? '22' : '18');
+    hit.setAttribute('fill', 'transparent');
 
     const halo = document.createElementNS(NS, 'circle');
-    halo.setAttribute('r', String(r + 5));
-    halo.setAttribute('fill', 'none');
-    halo.setAttribute('stroke', '#9bc7ff');
-    halo.setAttribute('stroke-opacity', '0.42');
-    halo.setAttribute('stroke-width', '2.5');
+    halo.setAttribute('class', 'halo');
+    halo.setAttribute('r', '16');
     halo.style.display = 'none';
 
-    const circle = document.createElementNS(NS, 'circle');
-    circle.setAttribute('r', String(r));
-    circle.setAttribute('fill', `url(#${gradId})`);
-    circle.setAttribute('stroke', node.isPresent ? '#8fd1b5' : 'rgba(255,255,255,0.2)');
-    circle.setAttribute('stroke-width', node.isPresent || node.isProtagonist ? '1.5' : '1');
+    const dot = document.createElementNS(NS, 'circle');
+    dot.setAttribute('class', 'dot');
+    dot.setAttribute('r', '10');
 
-    // Subtle Apple top specular highlight
-    const spec = document.createElementNS(NS, 'path');
-    const sr = r - 2;
-    spec.setAttribute('d', `M ${(-sr * 0.65).toFixed(1)} ${(-sr * 0.55).toFixed(1)} A ${sr} ${sr} 0 0 1 ${(sr * 0.65).toFixed(1)} ${(-sr * 0.55).toFixed(1)}`);
-    spec.setAttribute('fill', 'none');
-    spec.setAttribute('stroke', 'rgba(255,255,255,0.24)');
-    spec.setAttribute('stroke-width', '1');
-    spec.setAttribute('stroke-linecap', 'round');
-
-    const badge = document.createElementNS(NS, 'text');
-    badge.setAttribute('class', 'ttm-graph-node-inner');
-    badge.setAttribute('text-anchor', 'middle');
-    badge.setAttribute('dominant-baseline', 'central');
-    badge.textContent = node.label.slice(0, 2);
-
-    const text = document.createElementNS(NS, 'text');
-    text.setAttribute('class', 'ttm-graph-node-label');
-    text.setAttribute('text-anchor', 'middle');
-    text.setAttribute('dy', String(r + 15));
-    text.textContent = node.label.length > 7 ? `${node.label.slice(0, 7)}…` : node.label;
+    const label = document.createElementNS(NS, 'text');
+    label.setAttribute('class', 'ttm-g-label');
+    label.textContent = node.label.length > 8 ? `${node.label.slice(0, 8)}…` : node.label;
 
     let downClientX = 0;
     let downClientY = 0;
@@ -423,29 +297,21 @@ export function renderRelationGraphSvg(container, ledger, {
       activeGraphPointerId = null;
       try {
         if (g.hasPointerCapture?.(pointerId)) g.releasePointerCapture(pointerId);
-      } catch {
-        // Ignore already-released capture
-      }
+      } catch { /* ignore */ }
       onDragStateChange(false);
     };
 
-    const selectNode = () => {
-      setSelectedKey(key);
+    const activateNode = () => {
+      setFocusPerson(node.id, { relayout: false });
       onSelect({ type: 'node', key, name: node.id });
     };
 
     g.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
-        selectNode();
+        activateNode();
       }
     });
-    g.addEventListener('focus', () => { focusedKey = key; applyEmphasis(); });
-    g.addEventListener('blur', () => { if (focusedKey === key) { focusedKey = ''; applyEmphasis(); } });
-    if (isFineHover) {
-      g.addEventListener('pointerenter', () => { hoveredKey = key; applyEmphasis(); });
-      g.addEventListener('pointerleave', () => { if (hoveredKey === key) { hoveredKey = ''; applyEmphasis(); } });
-    }
 
     g.addEventListener('pointerdown', (ev) => {
       if (activeGraphPointerId !== null) return;
@@ -460,6 +326,7 @@ export function renderRelationGraphSvg(container, ledger, {
       onDragStateChange(true);
       try { g.setPointerCapture?.(ev.pointerId); } catch { /* ignore */ }
     });
+
     g.addEventListener('pointermove', (ev) => {
       if (activeGraphPointerId !== ev.pointerId) return;
       if (!moved) {
@@ -467,207 +334,176 @@ export function renderRelationGraphSvg(container, ledger, {
         moved = true;
       }
       const pt = toSvgPoint(ev.clientX, ev.clientY);
-      node.x = Math.max(36, Math.min(width - 36, pt.x + grabOffsetX));
-      node.y = Math.max(28, Math.min(height - 34, pt.y + grabOffsetY));
+      node.x = Math.max(24, Math.min(width - 24, pt.x + grabOffsetX));
+      node.y = Math.max(24, Math.min(height - 24, pt.y + grabOffsetY));
       node.userDragged = true;
-      schedulePositionUpdate();
+      scheduleDraw();
     });
+
     g.addEventListener('pointerup', (ev) => {
       if (activeGraphPointerId !== ev.pointerId) return;
       const wasClick = !moved;
-      if (wasClick) selectNode();
+      if (wasClick) activateNode();
       endDrag(ev.pointerId);
     });
     g.addEventListener('pointercancel', (ev) => endDrag(ev.pointerId));
     g.addEventListener('lostpointercapture', (ev) => endDrag(ev.pointerId));
 
-    g.append(hitCircle, halo, circle, spec, badge, text);
+    g.append(hit, halo, dot, label);
     nodeLayer.appendChild(g);
-    return { node, key, g, halo, circle };
+    return { node, key, g, halo, dot, label };
   });
 
-  function applyEmphasis() {
-    const activeKey = focusedKey || hoveredKey || currentSelectedKey;
-    const isNodeFocus = activeKey.startsWith('node:');
-    const focusNodeId = isNodeFocus ? activeKey.slice(5) : '';
-
-    for (const entry of nodeEntries) {
-      const isSelected = currentSelectedKey === entry.key;
-      entry.g.classList.toggle('is-selected', isSelected);
-      entry.g.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
-      entry.halo.style.display = isSelected ? '' : 'none';
-      entry.circle.setAttribute(
-        'stroke',
-        isSelected ? '#9bc7ff' : (entry.node.isPresent ? '#8fd1b5' : 'rgba(255,255,255,0.2)'),
-      );
-      entry.circle.setAttribute('stroke-width', isSelected ? '2' : (entry.node.isPresent || entry.node.isProtagonist ? '1.5' : '1'));
+  function drawAll() {
+    const neighborIds = new Set();
+    for (const { edge } of edgeEntries) {
+      if (edge.a === focusId) neighborIds.add(edge.b);
+      else if (edge.b === focusId) neighborIds.add(edge.a);
     }
 
+    // Update edges: show ONLY incident edges prominently with directional arrows (hide unrelated web clutter like reference screenshot!)
     for (const entry of edgeEntries) {
-      const isSelected = currentSelectedKey === entry.key;
-      entry.g.classList.toggle('is-selected', isSelected);
-      entry.g.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      const { edge, g, line, hitLine, arrow1, arrow2 } = entry;
+      const a = byId.get(edge.a);
+      const b = byId.get(edge.b);
+      const isIncident = edge.a === focusId || edge.b === focusId;
 
-      let emphasized = false;
-      if (!activeKey) {
-        entry.path.setAttribute('stroke-width', '1.4');
-        entry.path.setAttribute('stroke-opacity', '0.46');
-        entry.pillGroup.setAttribute('opacity', '0.92');
-      } else {
-        emphasized = activeKey === entry.key
-          || (isNodeFocus && (entry.edge.a === focusNodeId || entry.edge.b === focusNodeId));
-        entry.path.setAttribute('stroke-width', emphasized ? (isSelected ? '2.5' : '2') : '1.2');
-        entry.path.setAttribute('stroke-opacity', emphasized ? '0.95' : '0.16');
-        entry.pillGroup.setAttribute('opacity', emphasized ? '1' : '0.16');
-      }
-    }
-  }
-
-  function placePillsCollisionFree() {
-    const reserved = [];
-    for (const { node } of nodeEntries) {
-      const r = node.r || 18;
-      reserved.push({ x: node.x - r - 2, y: node.y - r - 2, w: (r + 2) * 2, h: (r + 2) * 2 });
-      reserved.push({ x: node.x - 40, y: node.y + r + 3, w: 80, h: 18 });
-    }
-
-    // Prioritize selected edge pill first, then stable edge order
-    const ordered = [...edgeEntries].sort((a, b) => {
-      const as = a.key === currentSelectedKey ? 0 : 1;
-      const bs = b.key === currentSelectedKey ? 0 : 1;
-      return as !== bs ? as - bs : a.key.localeCompare(b.key);
-    });
-
-    const tCandidates = [0.5, 0.35, 0.65, 0.22, 0.78];
-    const normalOffsets = [13, -13];
-
-    for (const entry of ordered) {
-      if (!entry.summaryText || !entry.curve) {
-        entry.pillGroup.style.display = 'none';
+      if (!a || !b || !isIncident) {
+        g.style.display = 'none';
         continue;
       }
-      const { ax, ay, cx: qx, cy: qy, bx, by } = entry.curve;
-      const measuredW = typeof entry.pillText.getComputedTextLength === 'function'
-        ? (entry.pillText.getComputedTextLength() || estimateTextWidth(entry.summaryText))
-        : estimateTextWidth(entry.summaryText);
-      const pw = Math.ceil(measuredW + 12);
-      const ph = 18;
-      let placed = null;
-
-      outer:
-      for (const t of tCandidates) {
-        const mt = 1 - t;
-        const px = mt * mt * ax + 2 * mt * t * qx + t * t * bx;
-        const py = mt * mt * ay + 2 * mt * t * qy + t * t * by;
-        const tx = 2 * mt * (qx - ax) + 2 * t * (bx - qx);
-        const ty = 2 * mt * (qy - ay) + 2 * t * (by - qy);
-        const tLen = Math.hypot(tx, ty) || 1;
-        const nx = -ty / tLen;
-        const ny = tx / tLen;
-
-        for (const off of normalOffsets) {
-          const candX = px + nx * off - pw / 2;
-          const candY = py + ny * off - ph / 2;
-          if (candX < 6 || candY < 6 || candX + pw > width - 6 || candY + ph > height - 6) continue;
-          const rect = { x: candX, y: candY, w: pw, h: ph };
-          if (!reserved.some((box) => rectsOverlap(rect, box, 3))) {
-            placed = rect;
-            break outer;
-          }
-        }
-      }
-
-      if (!placed) {
-        entry.pillGroup.style.display = 'none';
-      } else {
-        reserved.push(placed);
-        entry.pillGroup.style.display = '';
-        entry.pillRect.setAttribute('x', String(placed.x.toFixed(1)));
-        entry.pillRect.setAttribute('y', String(placed.y.toFixed(1)));
-        entry.pillRect.setAttribute('width', String(placed.w));
-        entry.pillText.setAttribute('x', String((placed.x + placed.w / 2).toFixed(1)));
-        entry.pillText.setAttribute('y', String((placed.y + placed.h / 2).toFixed(1)));
-      }
-    }
-  }
-
-  function updatePositions() {
-    for (const entry of edgeEntries) {
-      const a = byId.get(entry.edge.a);
-      const b = byId.get(entry.edge.b);
-      if (!a || !b) continue;
       const dx = b.x - a.x;
       const dy = b.y - a.y;
-      const d = Math.hypot(dx, dy);
-      if (d < 1) {
-        entry.curve = null;
-        entry.path.setAttribute('d', '');
-        entry.hitPath.setAttribute('d', '');
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2) {
+        g.style.display = 'none';
         continue;
       }
-      const nx = -dy / d;
-      const ny = dx / d;
-      const bow = entry.sign * Math.min(24, 0.12 * d);
-      const qx = (a.x + b.x) / 2 + bow * nx;
-      const qy = (a.y + b.y) / 2 + bow * ny;
-      const pathD = `M ${a.x.toFixed(1)} ${a.y.toFixed(1)} Q ${qx.toFixed(1)} ${qy.toFixed(1)} ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
-      entry.curve = { ax: a.x, ay: a.y, cx: qx, cy: qy, bx: b.x, by: b.y };
-      entry.path.setAttribute('d', pathD);
-      entry.hitPath.setAttribute('d', pathD);
+
+      g.style.display = '';
+      line.setAttribute('x1', a.x.toFixed(1));
+      line.setAttribute('y1', a.y.toFixed(1));
+      line.setAttribute('x2', b.x.toFixed(1));
+      line.setAttribute('y2', b.y.toFixed(1));
+      hitLine.setAttribute('x1', a.x.toFixed(1));
+      hitLine.setAttribute('y1', a.y.toFixed(1));
+      hitLine.setAttribute('x2', b.x.toFixed(1));
+      hitLine.setAttribute('y2', b.y.toFixed(1));
+
+      const hasOut = edge.relations.some((r) => r.subject === focusId);
+      const hasIn = edge.relations.some((r) => r.target === focusId);
+      const other = edge.a === focusId ? b : a;
+      const focus = byId.get(focusId);
+      const fdx = other.x - focus.x;
+      const fdy = other.y - focus.y;
+      const outDeg = (Math.atan2(fdy, fdx) * 180) / Math.PI;
+      const inDeg = outDeg + 180;
+
+      const placeArrow = (el, t, deg, cls) => {
+        const px = focus.x + fdx * t;
+        const py = focus.y + fdy * t;
+        el.style.display = '';
+        el.setAttribute('class', `ttm-g-arrow ${cls}`);
+        el.setAttribute('transform', `translate(${px.toFixed(1)},${py.toFixed(1)}) rotate(${deg.toFixed(1)})`);
+      };
+
+      if (hasOut && hasIn) {
+        placeArrow(arrow1, 0.42, outDeg, 'out');
+        placeArrow(arrow2, 0.58, inDeg, 'in');
+      } else if (hasOut) {
+        placeArrow(arrow1, 0.5, outDeg, 'out');
+        arrow2.style.display = 'none';
+      } else if (hasIn) {
+        placeArrow(arrow1, 0.5, inDeg, 'in');
+        arrow2.style.display = 'none';
+      } else {
+        arrow1.style.display = 'none';
+        arrow2.style.display = 'none';
+      }
     }
-    for (const { node, g } of nodeEntries) {
+
+    // Update nodes: selected = r12 + soft halo, connected = r11 sky-blue, outer = r10 matte gray
+    for (const { node, g, halo, dot, label } of nodeEntries) {
+      const isSelected = node.id === focusId;
+      const isLinked = !isSelected && neighborIds.has(node.id);
+      const r = isSelected ? 12 : (isLinked ? 11 : 10);
+
+      g.classList.toggle('is-selected', isSelected);
+      g.classList.toggle('is-linked', isLinked);
+      g.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
       g.setAttribute('transform', `translate(${node.x.toFixed(1)},${node.y.toFixed(1)})`);
+
+      dot.setAttribute('r', String(r));
+      halo.style.display = isSelected ? '' : 'none';
+      halo.setAttribute('r', String(r + 4));
+
+      // Place labels cleanly to the right, flipping left on far-right edge so text never clips
+      const flipLeft = node.x > width - 82;
+      label.setAttribute('x', String(flipLeft ? -(r + 8) : (r + 8)));
+      label.setAttribute('y', '0');
+      label.setAttribute('text-anchor', flipLeft ? 'end' : 'start');
     }
-    placePillsCollisionFree();
   }
 
-  function schedulePositionUpdate() {
+  function scheduleDraw() {
     if (typeof requestAnimationFrame !== 'function') {
-      updatePositions();
+      drawAll();
       return;
     }
-    if (layoutRaf) return;
-    layoutRaf = requestAnimationFrame(() => {
-      layoutRaf = 0;
-      updatePositions();
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = 0;
+      drawAll();
     });
   }
 
-  function setSelectedKey(nextKey) {
-    currentSelectedKey = nextKey || '';
-    applyEmphasis();
-    placePillsCollisionFree();
+  function setFocusPerson(nextId, { relayout = true } = {}) {
+    if (!nextId || !byId.has(nextId)) return;
+    focusId = nextId;
+    if (relayout) {
+      nodes.forEach((n) => { n.userDragged = false; });
+      layout = layoutFocusOrbit(nodes, edges, focusId, width);
+      height = layout.height;
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      svg.style.height = `${height}px`;
+    }
+    drawAll();
   }
 
   container.appendChild(svg);
-  updatePositions();
-  applyEmphasis();
+  drawAll();
 
-  // Adapt graph smoothly across phone rotation, iPad split-view, and desktop resize
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => {
-      const nextWidth = Math.max(260, Math.floor(container.clientWidth || 0));
+      const nextWidth = Math.max(280, Math.floor(container.clientWidth || 0));
       if (!nextWidth || Math.abs(nextWidth - width) < 4) return;
       const ratio = nextWidth / width;
       const savedDragged = new Map(
         nodes.filter((n) => n.userDragged).map((n) => [n.id, { x: n.x * ratio, y: n.y }]),
       );
       width = nextWidth;
-      height = layoutOrbitNodes(nodes, width);
+      layout = layoutFocusOrbit(nodes, edges, focusId, width);
+      height = layout.height;
       for (const n of nodes) {
         const pos = savedDragged.get(n.id);
         if (pos) {
-          n.x = Math.max(36, Math.min(width - 36, pos.x));
-          n.y = Math.max(28, Math.min(height - 34, pos.y));
+          n.x = Math.max(24, Math.min(width - 24, pos.x));
+          n.y = Math.max(24, Math.min(height - 24, pos.y));
         }
       }
       svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
       svg.style.height = `${height}px`;
-      schedulePositionUpdate();
+      scheduleDraw();
     });
     ro.observe(container);
     container._ttmGraphResizeObserver = ro;
   }
 
-  return { setSelectedKey };
+  return {
+    setSelectedKey: (k) => {
+      if (k && k.startsWith('node:')) setFocusPerson(k.slice(5), { relayout: false });
+    },
+    setFocusPerson,
+    getFocusPerson: () => focusId,
+  };
 }

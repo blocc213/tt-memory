@@ -15,7 +15,7 @@ import {
   registerAlias,
   resolveCanonicalName,
 } from '../core/state.js';
-import { renderRelationGraphSvg } from './relation-graph.js';
+import { buildGraphData, renderRelationGraphSvg } from './relation-graph.js';
 
 const ICON_CLOSE = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>';
 const ICON_SEARCH = '<svg class="ttm-svg-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>';
@@ -68,6 +68,9 @@ export class MemoryWorkbenchUI {
     this.invokerEl = null;
     this.isDraggingGraph = false;
     this.relationGraphHandle = null;
+    this.isFullscreen = false;
+    this.relEditDrawerOpen = false;
+    this.dossierEditing = false;
     this.viewportSyncHandler = null;
     this.modalKeyHandler = null;
   }
@@ -381,7 +384,7 @@ export class MemoryWorkbenchUI {
     const showHealth = Boolean(health && (health.state === 'error' || health.state === 'retrying'));
 
     this.overlay.innerHTML = `
-      <div class="ttm-modal" role="dialog" aria-modal="true" aria-label="岁时记记忆工作台">
+      <div class="ttm-modal ${this.isFullscreen ? 'is-fullscreen' : ''}" role="dialog" aria-modal="true" aria-label="岁时记记忆工作台">
         <header class="ttm-header">
           <div class="ttm-title-wrap">
             <span class="ttm-logo">岁时记</span>
@@ -393,8 +396,9 @@ export class MemoryWorkbenchUI {
                 <button type="button" class="ttm-mode-btn ${mode === 'story' ? 'active' : ''}" data-mode="story">沉浸剧情</button>
                 <button type="button" class="ttm-mode-btn ${mode === 'rpg' ? 'active' : ''}" data-mode="rpg">RPG 养成</button>
               </div>
-              <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-hdr-extract">立即归档</button>
+              <button type="button" class="ttm-tbtn" id="ttm-hdr-extract">立即归档</button>
             ` : ''}
+            <button type="button" class="ttm-tbtn" id="ttm-hdr-fullscreen" aria-pressed="${this.isFullscreen ? 'true' : 'false'}">${this.isFullscreen ? '退出全屏' : '全屏'}</button>
             <button type="button" class="ttm-icon-close" id="ttm-hdr-close" aria-label="关闭">${ICON_CLOSE}</button>
           </div>
         </header>
@@ -423,6 +427,10 @@ export class MemoryWorkbenchUI {
     `;
 
     this.overlay.querySelector('#ttm-hdr-close')?.addEventListener('click', () => this.close());
+
+    this.overlay.querySelector('#ttm-hdr-fullscreen')?.addEventListener('click', () => {
+      this.toggleFullscreen();
+    });
 
     this.overlay.querySelector('#ttm-hdr-extract')?.addEventListener('click', async () => {
       this.setStatus('正在调用后勤模型提炼最新对话...');
@@ -765,110 +773,129 @@ export class MemoryWorkbenchUI {
     });
   }
 
+  toggleFullscreen() {
+    this.isFullscreen = !this.isFullscreen;
+    const modal = this.overlay?.querySelector('.ttm-modal');
+    modal?.classList?.toggle?.('is-fullscreen', this.isFullscreen);
+    const hdrBtn = this.overlay?.querySelector('#ttm-hdr-fullscreen');
+    if (hdrBtn) {
+      hdrBtn.setAttribute('aria-pressed', this.isFullscreen ? 'true' : 'false');
+      hdrBtn.textContent = this.isFullscreen ? '退出全屏' : '全屏';
+    }
+    const relBtn = this.overlay?.querySelector('#ttm-rel-fullscreen');
+    if (relBtn) {
+      relBtn.setAttribute('aria-pressed', this.isFullscreen ? 'true' : 'false');
+      relBtn.textContent = this.isFullscreen ? '退出全屏' : '全屏查看';
+    }
+    this.syncOverlayViewport();
+  }
+
   renderRelationsTab(container) {
     const ledger = this.ctrl.ledger;
     const currentTurn = this.ctrl.getCurrentTurnIndex();
     const protag = this.ctrl.getUserName();
-    const aliasEntries = Object.entries(ledger.aliases || {});
-    const maintOpen = Boolean(this.openDisclosures.relMaint);
+    const graphData = buildGraphData(ledger, protag, currentTurn);
+    const people = graphData.nodes.map((n) => n.id);
+
+    // Default selection to protagonist or first character so the 2-column dossier view is immediately populated
+    let activePerson = this.selectedGraphItem?.name || '';
+    if (!activePerson || !people.includes(activePerson)) {
+      activePerson = people[0] || '';
+      this.selectedGraphItem = activePerson ? { type: 'node', key: `node:${activePerson}`, name: activePerson } : null;
+    }
 
     container.innerHTML = `
-      <section class="ttm-section ttm-section-graph">
-        <div class="ttm-section-head">
-          <div>
-            <h3>人物关系图谱</h3>
-            <p class="ttm-section-desc">点选人物或连线查看详情</p>
+      <div class="ttm-rel">
+        <div class="ttm-rel-left">
+          <div class="ttm-sec-h">
+            <span>人物关系</span>
+            <div class="ttm-rel-actions">
+              <button type="button" class="ttm-tbtn" id="ttm-rel-fullscreen" aria-pressed="${this.isFullscreen ? 'true' : 'false'}">${this.isFullscreen ? '退出全屏' : '全屏查看'}</button>
+              <button type="button" class="ttm-tbtn" id="ttm-rel-toggle-edit" aria-pressed="${this.relEditDrawerOpen ? 'true' : 'false'}">${this.relEditDrawerOpen ? '收起编辑' : '编辑关系'}</button>
+            </div>
           </div>
+
+          <div class="ttm-edit-drawer" id="ttm-rel-edit-drawer" ${this.relEditDrawerOpen ? '' : 'hidden'}>
+            <div class="ttm-field">
+              <label for="ttm-nf-subj">主体人名</label>
+              <input type="text" id="ttm-nf-subj" placeholder="如：华仔" value="${esc(activePerson)}">
+            </div>
+            <div class="ttm-field">
+              <label for="ttm-nf-target">对象（个人设定可留空）</label>
+              <input type="text" id="ttm-nf-target" placeholder="对方人名">
+            </div>
+            <div class="ttm-field">
+              <label for="ttm-nf-trend">关系温度</label>
+              <select id="ttm-nf-trend">
+                <option value="">不指定</option>
+                <option value="生死相托">生死相托</option>
+                <option value="亲密">亲密</option>
+                <option value="信赖">信赖</option>
+                <option value="缓和">缓和</option>
+                <option value="陌生">陌生</option>
+                <option value="戒备">戒备</option>
+                <option value="敌视">敌视</option>
+                <option value="破裂">破裂</option>
+              </select>
+            </div>
+            <div class="ttm-field">
+              <label for="ttm-nf-pred">属性 / 谓词</label>
+              <input type="text" id="ttm-nf-pred" placeholder="态度 / 身份">
+            </div>
+            <div class="ttm-field" style="grid-column:1 / -1;">
+              <label for="ttm-nf-obj">关系描述 / 事实内容</label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <input type="text" id="ttm-nf-obj" style="flex:1 1 200px;" placeholder="如：表面仗义实则另有图谋">
+                <button type="button" class="ttm-btn primary" id="ttm-nf-add">写入关系</button>
+              </div>
+            </div>
+          </div>
+
+          ${people.length > 0 ? `
+            <div class="ttm-chips" id="ttm-rel-chips">
+              ${people.map((name) => `
+                <button type="button" class="ttm-chip" data-rel-person="${esc(name)}" aria-pressed="${name === activePerson ? 'true' : 'false'}">
+                  <span class="ttm-chip-av" aria-hidden="true">${esc(name.slice(0, 1))}</span>
+                  <span>${esc(name)}</span>
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+
+          <div id="ttm-svg-graph-wrap"></div>
         </div>
-        <div id="ttm-svg-graph-wrap" class="ttm-graph-box"></div>
-      </section>
 
-      <section class="ttm-section" id="ttm-graph-inspector"></section>
-
-      <section class="ttm-section">
-        <details class="ttm-disclosure" id="ttm-disc-rel-maint" ${maintOpen ? 'open' : ''}>
-          <summary>
-            <span>补充事实与别名</span>
-            <span class="ttm-disclosure-meta">${aliasEntries.length > 0 ? `${aliasEntries.length} 条别名` : '手动维护'}</span>
-          </summary>
-          <div class="ttm-disclosure-body">
-            <div class="ttm-group-box">
-              <div class="ttm-group-title">新增事实</div>
-              <div class="ttm-grid-3">
-                <div class="ttm-field">
-                  <label for="ttm-nf-subj">主体人名</label>
-                  <input type="text" id="ttm-nf-subj" placeholder="如：沈清秋">
-                </div>
-                <div class="ttm-field">
-                  <label for="ttm-nf-target">对象人名（个人设定可留空）</label>
-                  <input type="text" id="ttm-nf-target" placeholder="如：主角名">
-                </div>
-                <div class="ttm-field">
-                  <label for="ttm-nf-trend">关系温度（可选）</label>
-                  <select id="ttm-nf-trend">
-                    <option value="">不指定</option>
-                    <option value="生死相托">生死相托</option>
-                    <option value="亲密">亲密</option>
-                    <option value="信赖">信赖</option>
-                    <option value="缓和">缓和</option>
-                    <option value="陌生">陌生</option>
-                    <option value="戒备">戒备</option>
-                    <option value="敌视">敌视</option>
-                    <option value="破裂">破裂</option>
-                  </select>
-                </div>
-                <div class="ttm-field">
-                  <label for="ttm-nf-pred">属性 / 谓词</label>
-                  <input type="text" id="ttm-nf-pred" placeholder="如：态度 / 身份">
-                </div>
-                <div class="ttm-field">
-                  <label for="ttm-nf-obj">具体内容</label>
-                  <input type="text" id="ttm-nf-obj" placeholder="如：表面冷淡实则护短">
-                </div>
-                <div class="ttm-field" style="justify-content:flex-end;">
-                  <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-nf-add">写入双时序事实</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="ttm-group-box" style="margin-top:12px;">
-              <div class="ttm-group-title">别名归并</div>
-              <div class="ttm-grid-3">
-                <div class="ttm-field">
-                  <label for="ttm-al-from">别称 / 外号</label>
-                  <input type="text" id="ttm-al-from" placeholder="如：沈仙师">
-                </div>
-                <div class="ttm-field">
-                  <label for="ttm-al-to">归并标准名</label>
-                  <input type="text" id="ttm-al-to" placeholder="如：沈清秋">
-                </div>
-                <div class="ttm-field" style="justify-content:flex-end;">
-                  <button type="button" class="ttm-btn" id="ttm-al-add">绑定别名归并</button>
-                </div>
-              </div>
-              ${aliasEntries.length > 0 ? `
-                <div class="ttm-chip-list" style="margin-top:12px;">
-                  ${aliasEntries.map(([a, c]) => `
-                    <span class="ttm-chip">${esc(a)} → <b>${esc(c)}</b> <button type="button" class="ttm-chip-del" data-alias="${esc(a)}" aria-label="移除别名">×</button></span>
-                  `).join('')}
-                </div>
-              ` : ''}
-            </div>
-          </div>
-        </details>
-      </section>
+        <aside class="ttm-rel-right" id="ttm-graph-inspector"></aside>
+      </div>
     `;
-
-    const maintDisc = container.querySelector('#ttm-disc-rel-maint');
-    maintDisc?.addEventListener?.('toggle', () => {
-      this.openDisclosures.relMaint = Boolean(maintDisc.open);
-    });
 
     const inspectorBox = container.querySelector('#ttm-graph-inspector');
     const graphBox = container.querySelector('#ttm-svg-graph-wrap');
+    const chipsWrap = container.querySelector('#ttm-rel-chips');
+    const subjInput = container.querySelector('#ttm-nf-subj');
+    let subjTouched = false;
+    subjInput?.addEventListener('input', () => {
+      subjTouched = Boolean(subjInput.value.trim());
+    });
+
+    const syncSelectedPerson = (personName, { relayoutGraph = false } = {}) => {
+      if (!personName) return;
+      this.selectedGraphItem = { type: 'node', key: `node:${personName}`, name: personName };
+      this.dossierEditing = false;
+      chipsWrap?.querySelectorAll?.('[data-rel-person]')?.forEach((btn) => {
+        btn.setAttribute('aria-pressed', btn.dataset.relPerson === personName ? 'true' : 'false');
+      });
+      if (subjInput && !subjTouched) subjInput.value = personName;
+      if (relayoutGraph) {
+        this.relationGraphHandle?.setFocusPerson?.(personName, { relayout: true });
+      }
+      this.renderGraphInspector(inspectorBox, this.ctrl.getCurrentTurnIndex(), people, syncSelectedPerson);
+    };
+
     this.relationGraphHandle = renderRelationGraphSvg(graphBox, ledger, {
       protagonistName: protag,
       currentTurn,
+      selectedPersonName: activePerson,
       selectedKey: this.selectedGraphItem?.key || '',
       onDragStateChange: (dragging) => {
         this.isDraggingGraph = Boolean(dragging);
@@ -881,13 +908,32 @@ export class MemoryWorkbenchUI {
         }
       },
       onSelect: (sel) => {
-        // Update inspector in place without rebuilding the SVG graph or losing form drafts / dragged positions
-        this.selectedGraphItem = sel;
-        this.renderGraphInspector(inspectorBox, this.ctrl.getCurrentTurnIndex());
+        if (sel?.name) syncSelectedPerson(sel.name, { relayoutGraph: false });
       },
     });
 
-    this.renderGraphInspector(inspectorBox, currentTurn);
+    this.renderGraphInspector(inspectorBox, currentTurn, people, syncSelectedPerson);
+
+    chipsWrap?.querySelectorAll?.('[data-rel-person]')?.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        syncSelectedPerson(btn.dataset.relPerson, { relayoutGraph: true });
+      });
+    });
+
+    container.querySelector('#ttm-rel-fullscreen')?.addEventListener('click', () => {
+      this.toggleFullscreen();
+    });
+
+    container.querySelector('#ttm-rel-toggle-edit')?.addEventListener('click', () => {
+      this.relEditDrawerOpen = !this.relEditDrawerOpen;
+      const drawer = container.querySelector('#ttm-rel-edit-drawer');
+      const btn = container.querySelector('#ttm-rel-toggle-edit');
+      if (drawer) drawer.hidden = !this.relEditDrawerOpen;
+      if (btn) {
+        btn.setAttribute('aria-pressed', this.relEditDrawerOpen ? 'true' : 'false');
+        btn.textContent = this.relEditDrawerOpen ? '收起编辑' : '编辑关系';
+      }
+    });
 
     const renderedEpoch = this.ctrl.chatEpoch;
     container.querySelector('#ttm-nf-add')?.addEventListener('click', async () => {
@@ -898,7 +944,7 @@ export class MemoryWorkbenchUI {
       const predicate = container.querySelector('#ttm-nf-pred').value.trim() || (target ? '态度' : '设定');
       const object = container.querySelector('#ttm-nf-obj').value.trim();
       if (!subject || !object) {
-        this.setStatus('请至少填写「主体人名」和「具体内容」');
+        this.setStatus('请至少填写「主体人名」和「关系描述 / 事实内容」');
         return;
       }
       try {
@@ -914,19 +960,218 @@ export class MemoryWorkbenchUI {
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         const canon = resolveCanonicalName(ledger.aliases, subject);
         this.selectedGraphItem = { type: 'node', key: `node:${canon}`, name: canon };
+        this.relEditDrawerOpen = false;
         this.setStatus(syncRes?.synced === false
           ? '已写入事实到本地，但检索库同步未完成（可稍后重试）'
-          : '已写入事实，旧状态已归入历史演变轴');
+          : '已写入关系事实，旧状态已自动归入历史记录');
         this.render();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`写入事实失败：${err.message}`);
       }
     });
+  }
 
-    container.querySelector('#ttm-al-add')?.addEventListener('click', async () => {
+  renderBondRowHtml(f, labelName, { showPin = true, showTurns = false } = {}) {
+    const desc = f.predicate && f.predicate !== '态度' && f.predicate !== '关系' && f.target
+      ? `${f.object}（${f.predicate}）`
+      : f.object;
+    const turnBadge = showTurns
+      ? `<span class="ttm-muted" style="margin-right:6px;font-variant-numeric:tabular-nums;">[${f.validUntilTurn !== null ? `#${f.validFromTurn + 1}–#${f.validUntilTurn}` : `#${f.validFromTurn + 1}起`}]</span>`
+      : '';
+    return `
+      <div class="ttm-bond">
+        <span class="ttm-bond-who">${esc(labelName)}：</span>
+        <span class="ttm-bond-desc">${turnBadge}${esc(desc)}</span>
+        <span class="ttm-bond-end">
+          ${f.trend ? `<span class="ttm-trend" data-trend="${esc(f.trend)}">${esc(f.trend)}</span>` : ''}
+          ${showPin ? `<button type="button" class="ttm-act ${f.pinned ? 'is-pinned' : ''}" data-pin-fact="${esc(f.id)}" title="${f.pinned ? '取消钉住' : '钉住此事实'}" aria-label="${f.pinned ? '取消钉住' : '钉住'}">${f.pinned ? '★' : '☆'}</button>` : ''}
+          <button type="button" class="ttm-act" data-del-fact="${esc(f.id)}" title="删除此条记录" aria-label="删除">×</button>
+        </span>
+      </div>
+    `;
+  }
+
+  renderGraphInspector(box, currentTurn, peopleList = null, onPickPerson = null) {
+    if (!box) return;
+    const ledger = this.ctrl.ledger;
+    const protag = this.ctrl.getUserName();
+    const people = Array.isArray(peopleList) ? peopleList : buildGraphData(ledger, protag, currentTurn).nodes.map((n) => n.id);
+    const name = this.selectedGraphItem?.name && people.includes(this.selectedGraphItem.name)
+      ? this.selectedGraphItem.name
+      : (people[0] || '');
+
+    if (!name) {
+      box.innerHTML = `
+        <div class="ttm-sec-h"><span>人物档案</span></div>
+        <div class="ttm-empty">暂无人物档案，对话归档或手动录入事实后将在此呈现。</div>
+      `;
+      return;
+    }
+
+    const dossier = ledger.dossiers?.[name] || { name, summary: '', tags: [] };
+    const isFactActiveAt = (f) => f.validFromTurn <= currentTurn && (f.validUntilTurn === null || f.validUntilTurn > currentTurn);
+
+    const relatedFacts = (ledger.facts || [])
+      .filter((f) => f.validFromTurn <= currentTurn && (
+        resolveCanonicalName(ledger.aliases, f.subject) === name
+        || (f.target && resolveCanonicalName(ledger.aliases, f.target) === name)
+      ))
+      .sort((a, b) => b.validFromTurn - a.validFromTurn);
+
+    const activeRelated = relatedFacts.filter(isFactActiveAt);
+    const historicalRelated = relatedFacts.filter((f) => !isFactActiveAt(f));
+
+    const outbound = activeRelated.filter((f) => f.isRelation && f.target && resolveCanonicalName(ledger.aliases, f.subject) === name);
+    const inbound = activeRelated.filter((f) => f.isRelation && f.target && resolveCanonicalName(ledger.aliases, f.target) === name);
+    const selfTraits = activeRelated.filter((f) => !f.isRelation || !f.target);
+
+    const keyMoments = (ledger.episodes || [])
+      .filter((ep) => (ep.endTurn ?? ep.startTurn) <= currentTurn && (ep.entities || []).some((e) => resolveCanonicalName(ledger.aliases, e) === name))
+      .slice(-4)
+      .reverse();
+
+    const personAliases = Object.entries(ledger.aliases || {})
+      .filter(([, canon]) => canon === name);
+    const allAliases = Object.entries(ledger.aliases || {});
+
+    box.innerHTML = `
+      <div class="ttm-sec-h">
+        <span>人物档案</span>
+        <button type="button" class="ttm-tbtn" id="ttm-dos-toggle-edit" aria-pressed="${this.dossierEditing ? 'true' : 'false'}">${this.dossierEditing ? '取消' : '编辑'}</button>
+      </div>
+
+      <select class="ttm-dos-select" id="ttm-dos-picker" aria-label="选择人物档案">
+        ${people.map((p) => `<option value="${esc(p)}" ${p === name ? 'selected' : ''}>${esc(p)}</option>`).join('')}
+      </select>
+
+      <h2 class="ttm-dos-name">${esc(name)}</h2>
+
+      ${this.dossierEditing ? `
+        <div class="ttm-dos-edit-box">
+          <div class="ttm-field">
+            <label for="ttm-dos-sum">一句话画像 / 当前处境</label>
+            <input type="text" id="ttm-dos-sum" value="${esc(dossier.summary)}" placeholder="如：主动守护母亲的边界">
+          </div>
+          <div class="ttm-field" style="margin-top:8px;">
+            <label for="ttm-dos-tags">标签（逗号分隔）</label>
+            <div style="display:flex;gap:8px;">
+              <input type="text" id="ttm-dos-tags" style="flex:1;" value="${esc((dossier.tags || []).join(', '))}" placeholder="性格、身份标签">
+              <button type="button" class="ttm-btn primary" id="ttm-dos-save">保存档案</button>
+            </div>
+          </div>
+        </div>
+      ` : `
+        <p class="ttm-dos-sum">${esc(dossier.summary || (dossier.tags?.length ? dossier.tags.join(' · ') : '暂无人物核心画像'))}</p>
+      `}
+
+      ${keyMoments.length > 0 ? `
+        <div class="ttm-moments-head">关键时刻</div>
+        <ul class="ttm-moments">
+          ${keyMoments.map((ep) => `
+            <li><span class="t">#${ep.startTurn + 1}</span>${esc(ep.title || ep.summary.slice(0, 28))}</li>
+          `).join('')}
+        </ul>
+      ` : ''}
+
+      <div class="ttm-bond-h">${esc(name)}对别人的羁绊:</div>
+      ${outbound.length > 0 ? `
+        <div class="ttm-bonds">
+          ${outbound.map((f) => this.renderBondRowHtml(f, resolveCanonicalName(ledger.aliases, f.target))).join('')}
+        </div>
+      ` : '<div class="ttm-empty">暂无关系记录</div>'}
+
+      <div class="ttm-bond-h">别人对${esc(name)}的羁绊:</div>
+      ${inbound.length > 0 ? `
+        <div class="ttm-bonds">
+          ${inbound.map((f) => this.renderBondRowHtml(f, resolveCanonicalName(ledger.aliases, f.subject))).join('')}
+        </div>
+      ` : '<div class="ttm-empty">暂无关系记录</div>'}
+
+      ${selfTraits.length > 0 ? `
+        <div class="ttm-bond-h">个人设定与状态:</div>
+        <div class="ttm-bonds">
+          ${selfTraits.map((f) => this.renderBondRowHtml(f, f.predicate)).join('')}
+        </div>
+      ` : ''}
+
+      <details class="ttm-disc" id="ttm-disc-rel-maint" ${this.openDisclosures.relMaint ? 'open' : ''}>
+        <summary>称呼与别名${personAliases.length > 0 ? ` <span class="ttm-count">(${personAliases.length})</span>` : ''}</summary>
+        <div class="ttm-disc-body">
+          ${allAliases.length > 0 ? `
+            <div class="ttm-alias-list">
+              ${allAliases.map(([a, c]) => `
+                <span class="ttm-alias-tag">${esc(a)} → ${esc(c)} <button type="button" class="ttm-chip-del" data-alias="${esc(a)}" aria-label="移除别名">×</button></span>
+              `).join('')}
+            </div>
+          ` : '<div class="ttm-muted" style="margin-bottom:8px;">暂无已绑定的称呼或外号</div>'}
+          <div class="ttm-alias-form">
+            <input type="text" id="ttm-al-from" placeholder="别称 / 外号">
+            <input type="text" id="ttm-al-to" placeholder="归并标准名" value="${esc(name)}">
+            <button type="button" class="ttm-btn" id="ttm-al-add">绑定</button>
+          </div>
+        </div>
+      </details>
+
+      ${historicalRelated.length > 0 ? `
+        <details class="ttm-disc">
+          <summary>历史演变记录 <span class="ttm-count">(${historicalRelated.length})</span></summary>
+          <div class="ttm-disc-body">
+            ${historicalRelated.map((f) => this.renderBondRowHtml(
+              f,
+              f.target ? `${f.subject}→${f.target}` : f.predicate,
+              { showPin: true, showTurns: true },
+            )).join('')}
+          </div>
+        </details>
+      ` : ''}
+    `;
+
+    const renderedEpoch = this.ctrl.chatEpoch;
+    const picker = box.querySelector('#ttm-dos-picker');
+    picker?.addEventListener('change', () => {
+      if (picker.value) {
+        if (onPickPerson) onPickPerson(picker.value, { relayoutGraph: true });
+        else {
+          this.selectedGraphItem = { type: 'node', key: `node:${picker.value}`, name: picker.value };
+          this.render();
+        }
+      }
+    });
+
+    box.querySelector('#ttm-dos-toggle-edit')?.addEventListener('click', () => {
+      this.dossierEditing = !this.dossierEditing;
+      this.renderGraphInspector(box, currentTurn, people, onPickPerson);
+      if (this.dossierEditing) box.querySelector('#ttm-dos-sum')?.focus?.();
+    });
+
+    box.querySelector('#ttm-dos-save')?.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-      const from = container.querySelector('#ttm-al-from').value.trim();
-      const to = container.querySelector('#ttm-al-to').value.trim();
+      try {
+        ledger.dossiers[name] = {
+          name,
+          summary: box.querySelector('#ttm-dos-sum').value.trim(),
+          tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+          updatedAtTurn: Math.max(0, currentTurn),
+        };
+        await this.ctrl.persistLedger();
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        this.dossierEditing = false;
+        this.setStatus(`已保存「${name}」人物档案`);
+        this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex(), people, onPickPerson);
+      } catch (err) {
+        if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存档案失败：${err.message}`);
+      }
+    });
+
+    const aliasDisc = box.querySelector('#ttm-disc-rel-maint');
+    aliasDisc?.addEventListener?.('toggle', () => {
+      this.openDisclosures.relMaint = Boolean(aliasDisc.open);
+    });
+
+    box.querySelector('#ttm-al-add')?.addEventListener('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      const from = box.querySelector('#ttm-al-from').value.trim();
+      const to = box.querySelector('#ttm-al-to').value.trim();
       if (!registerAlias(ledger, from, to)) {
         this.setStatus('别名绑定无效（不能使用代词泛称或自指）');
         return;
@@ -941,7 +1186,7 @@ export class MemoryWorkbenchUI {
       }
     });
 
-    container.querySelectorAll?.('.ttm-chip-del')?.forEach((btn) => {
+    box.querySelectorAll?.('.ttm-chip-del')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         try {
@@ -954,185 +1199,19 @@ export class MemoryWorkbenchUI {
         }
       });
     });
-  }
-
-  renderFactRowHtml(f, { showPin = true, isHistorical = f.validUntilTurn !== null } = {}) {
-    const timeText = f.validUntilTurn !== null
-      ? `#${f.validFromTurn + 1}–#${f.validUntilTurn}`
-      : `#${f.validFromTurn + 1} 起`;
-    const actorText = f.target ? `${f.subject} → ${f.target}` : f.subject;
-    return `
-      <div class="ttm-fact-item ${isHistorical ? 'is-historical' : ''}">
-        <div class="ttm-fact-body">
-          <div class="ttm-fact-primary">${esc(f.object)}</div>
-          <div class="ttm-fact-meta">
-            <span class="ttm-fact-actor">${esc(actorText)}</span>
-            <span class="ttm-tag">${esc(f.predicate)}</span>
-            ${f.trend ? `<span class="ttm-tag ttm-tag-accent">${esc(f.trend)}</span>` : ''}
-            <span class="ttm-fact-turn">${timeText}</span>
-          </div>
-        </div>
-        <div class="ttm-fact-actions">
-          ${showPin ? `<button type="button" class="ttm-btn ttm-btn-sm ${f.pinned ? 'ttm-btn-primary' : 'ttm-btn-ghost'}" data-pin-fact="${esc(f.id)}">${f.pinned ? '已钉住' : '钉住'}</button>` : ''}
-          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ttm-btn-danger" data-del-fact="${esc(f.id)}">删除</button>
-        </div>
-      </div>
-    `;
-  }
-
-  renderGraphInspector(box, currentTurn) {
-    if (!box) return;
-    const ledger = this.ctrl.ledger;
-    const sel = this.selectedGraphItem;
-    const isFactActiveAt = (f) => f.validFromTurn <= currentTurn && (f.validUntilTurn === null || f.validUntilTurn > currentTurn);
-
-    if (!sel) {
-      const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
-      box.innerHTML = `
-        <div class="ttm-section-head">
-          <h3>当前关系与人物印象 <span class="ttm-count-pill">${activeFacts.length}</span></h3>
-        </div>
-        ${activeFacts.length === 0 ? '<div class="ttm-empty-hint">点选上方图谱中的人物或连线，查看对应档案与关系演变。</div>' : `
-          <div class="ttm-group-box ttm-fact-list">
-            ${activeFacts.map((f) => this.renderFactRowHtml(f, { isHistorical: false })).join('')}
-          </div>
-        `}
-      `;
-    } else if (sel.type === 'edge') {
-      const timeline = getRelationTimeline(ledger, sel.a, sel.b, currentTurn);
-      const currentRows = timeline.filter(isFactActiveAt);
-      const historyRows = timeline.filter((f) => !isFactActiveAt(f));
-      const latestTrend = currentRows.find((f) => f.trend)?.trend || '';
-
-      box.innerHTML = `
-        <div class="ttm-section-head">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h3>${esc(sel.a)} 与 ${esc(sel.b)}</h3>
-            ${latestTrend ? `<span class="ttm-tag ttm-tag-accent">${esc(latestTrend)}</span>` : ''}
-          </div>
-          <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-clear-sel">返回全部</button>
-        </div>
-        ${currentRows.length > 0 ? `
-          <div class="ttm-group-label">当前</div>
-          <div class="ttm-group-box ttm-fact-list">
-            ${currentRows.map((f) => this.renderFactRowHtml(f, { showPin: true, isHistorical: false })).join('')}
-          </div>
-        ` : '<div class="ttm-empty-hint">双方暂无现行关系记录。</div>'}
-        ${historyRows.length > 0 ? `
-          <details class="ttm-disclosure" style="margin-top:12px;">
-            <summary>
-              <span>历史记录</span>
-              <span class="ttm-disclosure-meta">${historyRows.length} 条</span>
-            </summary>
-            <div class="ttm-disclosure-body" style="padding-left:0;">
-              <div class="ttm-group-box ttm-fact-list">
-                ${historyRows.map((f) => this.renderFactRowHtml(f, { showPin: true, isHistorical: true })).join('')}
-              </div>
-            </div>
-          </details>
-        ` : ''}
-      `;
-    } else {
-      const name = sel.name;
-      const dossier = ledger.dossiers?.[name] || { name, summary: '', tags: [] };
-      const protag = resolveCanonicalName(ledger.aliases, this.ctrl.getUserName());
-      const isProtag = Boolean(protag && name === protag);
-      const isPresent = (ledger.scene?.presentRoster || []).some(
-        (p) => resolveCanonicalName(ledger.aliases, p?.name) === name,
-      );
-      const allPersonFacts = ledger.facts
-        .filter((f) => f.validFromTurn <= currentTurn && (
-          resolveCanonicalName(ledger.aliases, f.subject) === name
-          || (f.target && resolveCanonicalName(ledger.aliases, f.target) === name)
-        ))
-        .sort((a, b) => b.validFromTurn - a.validFromTurn);
-      const currentRows = allPersonFacts.filter(isFactActiveAt);
-      const historyRows = allPersonFacts.filter((f) => !isFactActiveAt(f));
-
-      box.innerHTML = `
-        <div class="ttm-section-head">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h3>${esc(name)}</h3>
-            ${isProtag ? '<span class="ttm-badge">主角</span>' : ''}
-            ${isPresent ? '<span class="ttm-tag ttm-tag-accent">当前在场</span>' : ''}
-          </div>
-          <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-clear-sel">返回全部</button>
-        </div>
-        <div class="ttm-group-box" style="margin-bottom:14px;">
-          <div class="ttm-grid-2">
-            <div class="ttm-field">
-              <label for="ttm-dos-sum">人物核心画像</label>
-              <input type="text" id="ttm-dos-sum" value="${esc(dossier.summary)}" placeholder="一句话性格与近期处境">
-            </div>
-            <div class="ttm-field">
-              <label for="ttm-dos-tags">标签（逗号分隔）</label>
-              <div style="display:flex;gap:8px;">
-                <input type="text" id="ttm-dos-tags" style="flex:1" value="${esc((dossier.tags || []).join(', '))}">
-                <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-dos-save">保存档案</button>
-              </div>
-            </div>
-          </div>
-        </div>
-        ${currentRows.length > 0 ? `
-          <div class="ttm-group-label">当前 (${currentRows.length})</div>
-          <div class="ttm-group-box ttm-fact-list">
-            ${currentRows.map((f) => this.renderFactRowHtml(f, { showPin: true, isHistorical: false })).join('')}
-          </div>
-        ` : '<div class="ttm-empty-hint">暂无关于此人物的现行事实。</div>'}
-        ${historyRows.length > 0 ? `
-          <details class="ttm-disclosure" style="margin-top:12px;">
-            <summary>
-              <span>历史记录</span>
-              <span class="ttm-disclosure-meta">${historyRows.length} 条</span>
-            </summary>
-            <div class="ttm-disclosure-body" style="padding-left:0;">
-              <div class="ttm-group-box ttm-fact-list">
-                ${historyRows.map((f) => this.renderFactRowHtml(f, { showPin: true, isHistorical: true })).join('')}
-              </div>
-            </div>
-          </details>
-        ` : ''}
-      `;
-
-      const inspectorEpoch = this.ctrl.chatEpoch;
-      box.querySelector('#ttm-dos-save')?.addEventListener('click', async () => {
-        if (!this.isCurrentChatContext(inspectorEpoch, ledger)) return;
-        try {
-          ledger.dossiers[name] = {
-            name,
-            summary: box.querySelector('#ttm-dos-sum').value.trim(),
-            tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
-            updatedAtTurn: Math.max(0, currentTurn),
-          };
-          await this.ctrl.persistLedger();
-          if (!this.isCurrentChatContext(inspectorEpoch, ledger)) return;
-          this.setStatus(`已保存「${name}」人物档案`);
-          this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex());
-        } catch (err) {
-          if (this.isCurrentChatContext(inspectorEpoch, ledger)) this.setStatus(`保存档案失败：${err.message}`);
-        }
-      });
-    }
-
-    const factEpoch = this.ctrl.chatEpoch;
-    box.querySelector('#ttm-clear-sel')?.addEventListener('click', () => {
-      this.selectedGraphItem = null;
-      this.relationGraphHandle?.setSelectedKey?.('');
-      this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex());
-    });
 
     box.querySelectorAll?.('[data-pin-fact]')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (!this.isCurrentChatContext(factEpoch, ledger)) return;
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         const f = ledger.facts.find((x) => x.id === btn.dataset.pinFact);
         if (f) {
           try {
             f.pinned = !f.pinned;
             await this.ctrl.persistAndSyncGraph();
-            if (!this.isCurrentChatContext(factEpoch, ledger)) return;
-            this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex());
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+            this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex(), people, onPickPerson);
           } catch (err) {
-            if (this.isCurrentChatContext(factEpoch, ledger)) this.setStatus(`更新钉住状态失败：${err.message}`);
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`更新钉住状态失败：${err.message}`);
           }
         }
       });
@@ -1140,15 +1219,15 @@ export class MemoryWorkbenchUI {
 
     box.querySelectorAll?.('[data-del-fact]')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
-        if (!this.isCurrentChatContext(factEpoch, ledger)) return;
+        if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         try {
           ledger.facts = ledger.facts.filter((x) => x.id !== btn.dataset.delFact);
           ledger.indexMeta.dirty = true;
           await this.ctrl.persistAndSyncGraph();
-          if (!this.isCurrentChatContext(factEpoch, ledger)) return;
+          if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           this.render();
         } catch (err) {
-          if (this.isCurrentChatContext(factEpoch, ledger)) this.setStatus(`删除事实失败：${err.message}`);
+          if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`删除事实失败：${err.message}`);
         }
       });
     });
