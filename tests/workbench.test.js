@@ -356,7 +356,7 @@ test('v1.7.2 cross-device layout hardening: CSS locks tab bar height & iOS safe-
   assert.match(css, /\.ttm-modal \.ttm-body\s*\{[^}]*min-height:\s*0/);
   assert.match(css, /100dvh/);
   assert.match(css, /safe-area-inset-top/);
-  assert.match(css, /@media \(any-pointer: coarse\)[\s\S]*font-size:\s*16px/);
+  assert.match(css, /@media \(any-pointer: coarse\)[\s\S]*--ttm-control-size:\s*16px/);
   assert.match(css, /\.ttm-modal\.ttm-scroll-all/);
   assert.match(css, /\.ttm-modal\.is-fullscreen/);
   assert.match(css, /\.ttm-rel\s*\{/);
@@ -401,4 +401,16 @@ test('v1.7.2 cross-device layout hardening: CSS locks tab bar height & iOS safe-
   ui.refreshIfOpen();
   assert.equal(renders, 0);
   assert.equal(ui.pendingBackgroundRefresh, true);
+});
+
+test('v1.1.1 cross-audit UI hardening: full-width sections, host CSS/text-shadow/checkbox isolation, iOS 16px cascade, and fullscreen safe-area fit', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+  assert.match(css, /#ttm-workbench-overlay,\s*#ttm-workbench-overlay \*[\s\S]*?text-shadow:\s*none;/);
+  assert.match(css, /input\[type="checkbox"\]\.ttm-switch::before[\s\S]*?clip-path:\s*none;/);
+  assert.match(css, /--ttm-control-size:\s*16px;/);
+  assert.match(css, /\.ttm-modal\.is-fullscreen\s*\{[\s\S]*?width:\s*100%;/);
+  assert.match(css, /\.ttm-modal\.ttm-scroll-all\s*>\s*\.ttm-header\s*\{[\s\S]*?position:\s*sticky;/);
+  assert.match(css, /#ttm-workbench-overlay \.ttm-modal \.ttm-search-wrap input\[type="search"\][\s\S]*?padding-left:\s*31px;/);
+  assert.doesNotMatch(css, /\.ttm-section[\s\S]{0,220}max-width:\s*960px;/);
 });

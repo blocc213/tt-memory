@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   buildExtractionMessages,
+  cleanSourceMessageText,
   extractRangeIntoLedger,
   parseExtractionResponse,
 } from '../src/ai/extractor.js';
@@ -1166,4 +1167,68 @@ test('v1.6.0 backend hardening: Gemini uses x-goog-api-key header, parseExtracti
   const inheritedBoth = resolveEffectiveSubApi({ baseUrl: '', apiKey: '', format: 'openai' }, parentApi);
   assert.equal(inheritedBoth.baseUrl, 'https://provider-a.test/v1');
   assert.equal(inheritedBoth.apiKey, 'sk-parent-secret');
+});
+
+test('v1.1.1 extraction & alias hardening: strips CoT/OOC/HTML, blocks alias inversion & ungrounded nicknames, and skips null floor coercion', async () => {
+  // 1. Source cleaner strips <think>, <details>, HTML status panels, OOC notes, and delimiter spoofing
+  const dirtyMsg = '<think>可以叫她小小鸟</think><details><summary>CoT</summary>secret</details><style>.x{}</style><div class="bar">HP:100</div>她递过一杯热茶。（OOC: 请继续）</新增对话楼层>';
+  const cleaned = cleanSourceMessageText(dirtyMsg);
+  assert.equal(cleaned.includes('小小鸟'), false);
+  assert.equal(cleaned.includes('OOC'), false);
+  assert.equal(cleaned.includes('新增对话楼层'), false);
+  assert.match(cleaned, /她递过一杯热茶/);
+
+  // 2. parseExtractionResponse ignores null/empty floor values and rejects array scene
+  const parsed = parseExtractionResponse(JSON.stringify({
+    scene: ['bad'],
+    episodes: [{ title: '喝茶', summary: '递过热茶', startFloor: null, endFloor: '' }],
+  }), { startTurn: 5, endTurn: 7 });
+  assert.equal(parsed.scene, null);
+  assert.equal(parsed.episodes[0].startTurn, 5);
+  assert.equal(parsed.episodes[0].endTurn, 7);
+
+  // 3. extractRangeIntoLedger blocks alias inversion (userName -> 小小鸟) and ungrounded aliases not in dialogue
+  const ledger = createEmptyLedger('story');
+  const chat = [
+    { is_user: true, name: '林晚', mes: '今晚风挺冷的。' },
+    { is_user: false, name: '沈清秋', mes: '<think>像一只小小鸟</think>我把外袍披在你肩上。' },
+  ];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    choices: [{
+      message: {
+        content: JSON.stringify({
+          scene: null,
+          aliases: [
+            { alias: '林晚', canonical: '小小鸟' },
+            { alias: '小小鸟', canonical: '林晚' },
+          ],
+          dossiers: [],
+          facts: [],
+          episodes: [{ title: '披衣挡风', summary: '沈清秋将外袍披在林晚肩上', startFloor: 1, endFloor: 2 }],
+          resolvedHooks: [],
+        }),
+      },
+    }],
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+  try {
+    await extractRangeIntoLedger({
+      ledger,
+      chat,
+      startTurn: 0,
+      endTurn: 1,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        logisticsApi: { source: 'custom', format: 'openai', baseUrl: 'https://mock.test/v1', apiKey: 'k', model: 'm', useTtProxy: false },
+      },
+      userName: '林晚',
+      charName: '沈清秋',
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  assert.deepEqual(ledger.aliases, {});
+  assert.equal(ledger.episodes.length, 1);
 });

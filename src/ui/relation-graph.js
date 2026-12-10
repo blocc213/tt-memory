@@ -106,8 +106,11 @@ function layoutFocusOrbit(nodes, edges, focusId, width) {
   const outerRing = ring2Pool.slice(0, outerCap);
   const overflowRows = ring2Pool.slice(outerCap);
 
-  const baseHeight = Math.max(360, Math.min(540, Math.round(width * 0.72)));
-  const orbitHeight = Math.max(baseHeight, Math.ceil(outerRy * 2 + 84));
+  const usedRy = outerRing.length > 0 ? outerRy : (linkedRing.length > 0 ? innerRy : 36);
+  const baseHeight = outerRing.length > 0
+    ? Math.max(320, Math.min(480, Math.round(width * 0.68)))
+    : (linkedRing.length > 0 ? 220 : 120);
+  const orbitHeight = Math.max(baseHeight, Math.ceil(usedRy * 2 + 76));
   const cy = orbitHeight * 0.5;
 
   focusNode.x = cx;
@@ -306,6 +309,16 @@ export function renderRelationGraphSvg(container, ledger, {
       onSelect({ type: 'node', key, name: node.id });
     };
 
+    let suppressNextClick = false;
+    g.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        return;
+      }
+      activateNode();
+    });
+
     g.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
@@ -342,8 +355,7 @@ export function renderRelationGraphSvg(container, ledger, {
 
     g.addEventListener('pointerup', (ev) => {
       if (activeGraphPointerId !== ev.pointerId) return;
-      const wasClick = !moved;
-      if (wasClick) activateNode();
+      if (moved) suppressNextClick = true;
       endDrag(ev.pointerId);
     });
     g.addEventListener('pointercancel', (ev) => endDrag(ev.pointerId));
@@ -437,8 +449,11 @@ export function renderRelationGraphSvg(container, ledger, {
       halo.style.display = isSelected ? '' : 'none';
       halo.setAttribute('r', String(r + 4));
 
-      // Place labels cleanly to the right, flipping left on far-right edge so text never clips
-      const flipLeft = node.x > width - 82;
+      // Measure label width to flip left before clipping or causing horizontal scroll on narrow screens
+      const lw = typeof label.getComputedTextLength === 'function'
+        ? (label.getComputedTextLength() || label.textContent.length * 12)
+        : label.textContent.length * 12;
+      const flipLeft = (node.x + r + 8 + lw > width - 6) && (node.x - r - 8 >= Math.min(lw, 48));
       label.setAttribute('x', String(flipLeft ? -(r + 8) : (r + 8)));
       label.setAttribute('y', '0');
       label.setAttribute('text-anchor', flipLeft ? 'end' : 'start');

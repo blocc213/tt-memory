@@ -131,12 +131,12 @@ export class MemoryWorkbenchUI {
       });
     }
 
-    // Mount right BEFORE #send_form in its vertical wrapper (#form_sheld) so host #send_form flex themes never break
+    // Mount once before #send_form without fighting sibling extensions on every update
     if (sendForm && sendForm.parentElement) {
-      if (bar.parentElement !== sendForm.parentElement || bar.nextElementSibling !== sendForm) {
+      if (!bar.isConnected || bar.parentElement !== sendForm.parentElement) {
         sendForm.parentElement.insertBefore(bar, sendForm);
       }
-    } else if (formSheld && bar.parentElement !== formSheld) {
+    } else if (formSheld && (!bar.isConnected || bar.parentElement !== formSheld)) {
       formSheld.insertBefore(bar, formSheld.firstChild);
     }
     return bar;
@@ -166,7 +166,8 @@ export class MemoryWorkbenchUI {
     const vs = this.ctrl?.vectorSyncState;
     if (!vs) return;
     const fill = this.overlay.querySelector('#ttm-vec-prog-fill');
-    if (fill) fill.style.width = `${vs.pct || 0}%`;
+    const safePct = Number.isFinite(Number(vs.pct)) ? Math.max(0, Math.min(100, Number(vs.pct))) : 0;
+    if (fill) fill.style.width = `${safePct}%`;
     const txt = this.overlay.querySelector('#ttm-vec-prog-text');
     if (txt) txt.textContent = vs.text || '';
   }
@@ -228,27 +229,33 @@ export class MemoryWorkbenchUI {
     if (bar) {
       bar.textContent = this.statusMessage;
       bar.style.display = this.statusMessage ? 'block' : 'none';
+      this.syncOverlayViewport();
     }
   }
 
   syncOverlayViewport() {
     if (!this.overlay || this.overlay.style.display === 'none' || typeof window === 'undefined') return;
     const vv = window.visualViewport;
-    if (vv) {
+    if (vv && Number(vv.height) > 0) {
       this.overlay.style.top = `${Math.max(0, Math.round(vv.offsetTop || 0))}px`;
-      this.overlay.style.height = `${Math.max(240, Math.round(vv.height || window.innerHeight))}px`;
+      this.overlay.style.height = `${Math.round(vv.height)}px`;
     } else {
       this.overlay.style.top = '0px';
       this.overlay.style.height = '';
     }
     const modal = this.overlay.querySelector('.ttm-modal');
     if (!modal) return;
-    const availH = this.overlay.clientHeight || window.innerHeight || 720;
+    const availH = modal.clientHeight || this.overlay.clientHeight || window.innerHeight || 720;
     const chromeH = Array.from(modal.children || [])
       .filter((el) => !el.classList?.contains('ttm-body'))
-      .reduce((sum, el) => sum + (el.offsetHeight || 0), 0);
+      .reduce((sum, el) => {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+        const mt = cs ? (parseFloat(cs.marginTop) || 0) : 0;
+        const mb = cs ? (parseFloat(cs.marginBottom) || 0) : 0;
+        return sum + (el.offsetHeight || 0) + mt + mb;
+      }, 0);
     // Switch to single-surface modal scrolling when chrome leaves too little room for body (e.g. iPhone landscape / short MacBook)
-    modal.classList?.toggle?.('ttm-scroll-all', availH > 0 && (availH - chromeH) < 200);
+    modal.classList?.toggle?.('ttm-scroll-all', availH > 0 && (availH - chromeH) < 220);
   }
 
   open(tab) {
@@ -260,8 +267,13 @@ export class MemoryWorkbenchUI {
       this.overlay = document.createElement('div');
       this.overlay.id = 'ttm-workbench-overlay';
       this.overlay.className = 'ttm-overlay';
+      let downOnBackdrop = false;
+      this.overlay.addEventListener('pointerdown', (ev) => {
+        downOnBackdrop = ev.target === this.overlay;
+      });
       this.overlay.addEventListener('click', (ev) => {
-        if (ev.target === this.overlay) this.close();
+        if (downOnBackdrop && ev.target === this.overlay) this.close();
+        downOnBackdrop = false;
       });
       this.overlay.addEventListener('focusout', () => {
         setTimeout(() => {
@@ -282,8 +294,10 @@ export class MemoryWorkbenchUI {
     if (typeof document !== 'undefined' && !this.modalKeyHandler) {
       this.modalKeyHandler = (ev) => {
         if (!this.overlay || this.overlay.style.display === 'none') return;
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (ev.key === 'Escape') {
           ev.preventDefault();
+          ev.stopPropagation();
           this.close();
           return;
         }
@@ -303,10 +317,10 @@ export class MemoryWorkbenchUI {
           }
         }
       };
-      document.addEventListener('keydown', this.modalKeyHandler);
+      document.addEventListener('keydown', this.modalKeyHandler, true);
     }
     this.render();
-    this.overlay.querySelector('.ttm-tab.active, #ttm-hdr-close')?.focus?.({ preventScroll: true });
+    (this.overlay.querySelector('.ttm-tab.active') || this.overlay.querySelector('#ttm-hdr-close'))?.focus?.({ preventScroll: true });
   }
 
   close() {
@@ -319,7 +333,7 @@ export class MemoryWorkbenchUI {
       this.viewportSyncHandler = null;
     }
     if (typeof document !== 'undefined' && this.modalKeyHandler) {
-      document.removeEventListener('keydown', this.modalKeyHandler);
+      document.removeEventListener('keydown', this.modalKeyHandler, true);
       this.modalKeyHandler = null;
     }
     if (this.overlay) this.overlay.style.display = 'none';
@@ -475,6 +489,7 @@ export class MemoryWorkbenchUI {
       btn.addEventListener('click', () => {
         this.activeTab = btn.dataset.tab;
         this.render();
+        this.overlay?.querySelector('.ttm-tab.active')?.focus?.({ preventScroll: true });
       });
     });
 
@@ -585,7 +600,7 @@ export class MemoryWorkbenchUI {
         </div>
         <label class="ttm-field" style="margin-top:10px;">
           <span>眼前悬念 / 正在进行的动作（每行一条）</span>
-          <textarea id="ttm-sc-hooks" rows="2" placeholder="每行一条即时悬念">${esc((sc.immediateHooks || []).join('\n'))}</textarea>
+          <textarea id="ttm-sc-hooks" rows="3" placeholder="每行一条即时悬念">${esc((sc.immediateHooks || []).join('\n'))}</textarea>
         </label>
 
         <div class="ttm-subhead">
@@ -1032,7 +1047,6 @@ export class MemoryWorkbenchUI {
 
     const personAliases = Object.entries(ledger.aliases || {})
       .filter(([, canon]) => canon === name);
-    const allAliases = Object.entries(ledger.aliases || {});
 
     box.innerHTML = `
       <div class="ttm-sec-h">
@@ -1097,16 +1111,16 @@ export class MemoryWorkbenchUI {
       <details class="ttm-disc" id="ttm-disc-rel-maint" ${this.openDisclosures.relMaint ? 'open' : ''}>
         <summary>称呼与别名${personAliases.length > 0 ? ` <span class="ttm-count">(${personAliases.length})</span>` : ''}</summary>
         <div class="ttm-disc-body">
-          ${allAliases.length > 0 ? `
+          ${personAliases.length > 0 ? `
             <div class="ttm-alias-list">
-              ${allAliases.map(([a, c]) => `
+              ${personAliases.map(([a, c]) => `
                 <span class="ttm-alias-tag">${esc(a)} → ${esc(c)} <button type="button" class="ttm-chip-del" data-alias="${esc(a)}" aria-label="移除别名">×</button></span>
               `).join('')}
             </div>
-          ` : '<div class="ttm-muted" style="margin-bottom:8px;">暂无已绑定的称呼或外号</div>'}
+          ` : '<div class="ttm-muted" style="margin-bottom:8px;">暂无与该人物绑定的称呼或外号</div>'}
           <div class="ttm-alias-form">
-            <input type="text" id="ttm-al-from" placeholder="别称 / 外号">
-            <input type="text" id="ttm-al-to" placeholder="归并标准名" value="${esc(name)}">
+            <input type="text" id="ttm-al-from" placeholder="别称 / 外号" aria-label="别称或外号">
+            <input type="text" id="ttm-al-to" placeholder="归并标准名" aria-label="归并标准名" value="${esc(name)}">
             <button type="button" class="ttm-btn" id="ttm-al-add">绑定</button>
           </div>
         </div>
@@ -1118,7 +1132,9 @@ export class MemoryWorkbenchUI {
           <div class="ttm-disc-body">
             ${historicalRelated.map((f) => this.renderBondRowHtml(
               f,
-              f.target ? `${f.subject}→${f.target}` : f.predicate,
+              f.target
+                ? `${resolveCanonicalName(ledger.aliases, f.subject)}→${resolveCanonicalName(ledger.aliases, f.target)}`
+                : f.predicate,
               { showPin: true, showTurns: true },
             )).join('')}
           </div>
@@ -1135,6 +1151,7 @@ export class MemoryWorkbenchUI {
           this.selectedGraphItem = { type: 'node', key: `node:${picker.value}`, name: picker.value };
           this.render();
         }
+        this.overlay?.querySelector('#ttm-dos-picker')?.focus?.({ preventScroll: true });
       }
     });
 
@@ -1241,12 +1258,12 @@ export class MemoryWorkbenchUI {
       <div class="ttm-toolbar">
         <div class="ttm-search-wrap">
           ${ICON_SEARCH}
-          <input type="search" id="ttm-ep-search" placeholder="搜索纪事标题、经过、原话、人名或伏笔..." value="${esc(this.episodeQuery)}">
+          <input type="search" id="ttm-ep-search" aria-label="搜索记忆纪事" placeholder="搜索纪事标题、经过、原话、人名或伏笔..." value="${esc(this.episodeQuery)}">
         </div>
         <div class="ttm-filter-group">
-          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'all' ? 'active' : ''}" data-epf="all">全部</button>
-          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'pinned' ? 'active' : ''}" data-epf="pinned">已钉住</button>
-          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'hooks' ? 'active' : ''}" data-epf="hooks">未完伏笔</button>
+          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'all' ? 'active' : ''}" data-epf="all" aria-pressed="${this.episodeFilter === 'all' ? 'true' : 'false'}">全部</button>
+          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'pinned' ? 'active' : ''}" data-epf="pinned" aria-pressed="${this.episodeFilter === 'pinned' ? 'true' : 'false'}">已钉住</button>
+          <button type="button" class="ttm-filter-pill ${this.episodeFilter === 'hooks' ? 'active' : ''}" data-epf="hooks" aria-pressed="${this.episodeFilter === 'hooks' ? 'true' : 'false'}">未完伏笔</button>
         </div>
         <button type="button" class="ttm-btn" id="ttm-ep-new">+ 新增纪事</button>
       </div>
@@ -1416,13 +1433,14 @@ export class MemoryWorkbenchUI {
             ledger.indexMeta.dirty = true;
             this.editingEpisodeId = null;
             const syncRes = await this.ctrl.persistAndSyncGraph();
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
             this.setStatus(syncRes?.synced === false
               ? '纪事已保存到本地，但检索库同步未完成（可稍后重试）'
               : '纪事已更新并同步至检索库');
             this.syncHeaderCounts();
             renderList();
           } catch (err) {
-            this.setStatus(`保存纪事失败：${err.message}`);
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存纪事失败：${err.message}`);
           }
         });
       });
@@ -1449,18 +1467,25 @@ export class MemoryWorkbenchUI {
     searchInput?.addEventListener('compositionend', () => {
       imeComposing = false;
       this.episodeQuery = searchInput.value;
+      if (this.editingEpisodeId) return;
       renderList();
     });
     searchInput?.addEventListener('input', () => {
       if (imeComposing) return;
       this.episodeQuery = searchInput.value;
+      if (this.editingEpisodeId) return;
       renderList();
     });
 
     container.querySelectorAll?.('[data-epf]')?.forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.editingEpisodeId) return;
         this.episodeFilter = btn.dataset.epf;
-        container.querySelectorAll?.('[data-epf]')?.forEach((p) => p.classList?.toggle?.('active', p.dataset.epf === this.episodeFilter));
+        container.querySelectorAll?.('[data-epf]')?.forEach((p) => {
+          const active = p.dataset.epf === this.episodeFilter;
+          p.classList?.toggle?.('active', active);
+          p.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+        });
         renderList();
       });
     });
@@ -1480,7 +1505,7 @@ export class MemoryWorkbenchUI {
         hookResolved: false,
         hookResolvedAtTurn: null,
         importance: 'high',
-        pinned: true,
+        pinned: false,
         causedBy: [],
       };
       this.editingEpisodeId = '__draft__';
@@ -1497,7 +1522,7 @@ export class MemoryWorkbenchUI {
   renderModelSelectHtml(selectId, list, currentModel) {
     if (!Array.isArray(list) || list.length === 0) return '';
     return `
-      <select id="${selectId}" class="ttm-model-picker" style="margin-top:5px;">
+      <select id="${selectId}" class="ttm-model-picker" aria-label="从已拉取模型中选择" style="margin-top:5px;">
         <option value="">已拉取 ${list.length} 个模型，展开选择...</option>
         ${list.map((m) => `<option value="${esc(m)}" ${m === currentModel ? 'selected' : ''}>${esc(m)}</option>`).join('')}
       </select>
@@ -1566,35 +1591,35 @@ export class MemoryWorkbenchUI {
           </label>
         </div>
         <div class="ttm-grid-3">
-          <div class="ttm-field">
+          <label class="ttm-field">
             <span>连接来源</span>
             <select id="ttm-logi-source">
               <option value="custom" ${logi.source === 'custom' ? 'selected' : ''}>独立自定义接口</option>
               <option value="st_current" ${logi.source === 'st_current' ? 'selected' : ''}>复用酒馆当前主连接</option>
             </select>
-          </div>
-          <div class="ttm-field">
+          </label>
+          <label class="ttm-field">
             <span>协议格式</span>
             <select id="ttm-logi-format">
               <option value="openai" ${logi.format === 'openai' ? 'selected' : ''}>OpenAI 兼容</option>
               <option value="gemini" ${logi.format === 'gemini' ? 'selected' : ''}>Google Gemini 原生</option>
               <option value="claude" ${logi.format === 'claude' ? 'selected' : ''}>Anthropic Claude 原生</option>
             </select>
-          </div>
+          </label>
           <label class="ttm-field-inline" style="align-self:end;padding-bottom:6px;">
             <input type="checkbox" class="ttm-switch" id="ttm-logi-proxy" ${logi.useTtProxy !== false ? 'checked' : ''}>
             <span>通过 tt-server 代理请求</span>
           </label>
-          <div class="ttm-field">
+          <label class="ttm-field">
             <span>接口地址 (Base URL)</span>
             <input type="text" id="ttm-logi-url" placeholder="如 https://api.siliconflow.cn/v1" value="${esc(logi.baseUrl)}">
-          </div>
-          <div class="ttm-field">
+          </label>
+          <label class="ttm-field">
             <span>接口密钥 (API Key)</span>
             <input type="password" id="ttm-logi-key" placeholder="sk-..." value="${esc(logi.apiKey)}">
-          </div>
+          </label>
           <div class="ttm-field">
-            <span>后勤模型名称</span>
+            <label for="ttm-logi-model">后勤模型名称</label>
             <div style="display:flex;gap:6px;">
               <input type="text" id="ttm-logi-model" style="flex:1" placeholder="如 gemini-2.5-flash / deepseek-chat" value="${esc(logi.model)}">
               <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-logi-fetch-models">拉取模型</button>
@@ -1616,7 +1641,7 @@ export class MemoryWorkbenchUI {
           </div>
         </div>
 
-        <div class="ttm-setting-strip" style="padding-top:0;margin-bottom:8px;">
+        <div class="ttm-setting-strip" style="margin-bottom:8px;">
           <label class="ttm-field-inline" title="将已归档旧楼层原文按约 220 字切片存入 TriviumDB，防止摘要遗漏细枝末节">
             <input type="checkbox" class="ttm-switch" id="ttm-raw-chunk-enabled" ${settings.enableRawChunkFallback !== false ? 'checked' : ''}>
             <span>开启旧楼层原文切片兜底入库（点击上方「保存全部接口设置」生效）</span>
@@ -1637,29 +1662,29 @@ export class MemoryWorkbenchUI {
               <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-emb-test">测试并探测维度</button>
             </div>
             <div class="ttm-grid-2">
-              <div class="ttm-field">
+              <label class="ttm-field">
                 <span>向量接口格式</span>
                 <select id="ttm-emb-format">
                   <option value="openai" ${emb.format === 'openai' ? 'selected' : ''}>OpenAI 兼容</option>
                   <option value="gemini" ${emb.format === 'gemini' ? 'selected' : ''}>Google Gemini Embedding</option>
                 </select>
-              </div>
+              </label>
               <div class="ttm-field">
-                <span>向量模型名称</span>
+                <label for="ttm-emb-model">向量模型名称</label>
                 <div style="display:flex;gap:6px;">
                   <input type="text" id="ttm-emb-model" style="flex:1" placeholder="如 BAAI/bge-m3" value="${esc(emb.model)}">
                   <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-emb-fetch-models">拉取模型</button>
                 </div>
                 ${this.renderModelSelectHtml('ttm-emb-model-select', this.fetchedModels.embedding, emb.model)}
               </div>
-              <div class="ttm-field">
+              <label class="ttm-field">
                 <span>向量 Base URL（留空复用后勤地址）</span>
                 <input type="text" id="ttm-emb-url" placeholder="留空复用后勤地址" value="${esc(emb.baseUrl)}">
-              </div>
-              <div class="ttm-field">
+              </label>
+              <label class="ttm-field">
                 <span>向量 API Key（留空复用后勤密钥）</span>
                 <input type="password" id="ttm-emb-key" placeholder="留空复用后勤密钥" value="${esc(emb.apiKey)}">
-              </div>
+              </label>
             </div>
 
             ${integrity ? (() => {
@@ -1707,7 +1732,7 @@ export class MemoryWorkbenchUI {
                   ${vecSync.running ? `
                     <div class="ttm-vec-progress" id="ttm-vec-progress">
                       <div class="ttm-vec-bar">
-                        <div class="ttm-vec-bar-fill" id="ttm-vec-prog-fill" style="width:${vecSync.pct || 0}%"></div>
+                        <div class="ttm-vec-bar-fill" id="ttm-vec-prog-fill" style="width:${Number.isFinite(Number(vecSync.pct)) ? Math.max(0, Math.min(100, Number(vecSync.pct))) : 0}%"></div>
                       </div>
                       <span class="ttm-vec-prog-label" id="ttm-vec-prog-text">${esc(vecSync.text || '正在同步向量...')}</span>
                     </div>
@@ -1743,16 +1768,16 @@ export class MemoryWorkbenchUI {
               <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-rerank-test">测试重排连接</button>
             </div>
             <div class="ttm-grid-3">
-              <div class="ttm-field">
+              <label class="ttm-field">
                 <span>重排 Base URL（留空复用上方地址）</span>
                 <input type="text" id="ttm-rerank-url" placeholder="留空复用上方地址" value="${esc(rerank.baseUrl)}">
-              </div>
-              <div class="ttm-field">
+              </label>
+              <label class="ttm-field">
                 <span>重排 API Key（留空复用上方密钥）</span>
                 <input type="password" id="ttm-rerank-key" placeholder="留空复用上方密钥" value="${esc(rerank.apiKey)}">
-              </div>
+              </label>
               <div class="ttm-field">
-                <span>重排模型名称</span>
+                <label for="ttm-rerank-model">重排模型名称</label>
                 <div style="display:flex;gap:6px;">
                   <input type="text" id="ttm-rerank-model" style="flex:1" placeholder="如 BAAI/bge-reranker-v2-m3" value="${esc(rerank.model)}">
                   <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-rerank-fetch-models">拉取模型</button>
@@ -1816,7 +1841,7 @@ export class MemoryWorkbenchUI {
           <details class="ttm-disclosure" id="ttm-disc-preview" ${previewOpen ? 'open' : ''}>
             <summary>
               <span>本轮记忆注入预览</span>
-              <span class="ttm-disclosure-meta">${lastPreview ? `约 ${lastPreview.tokens} tokens · Depth ${lastPreview.depth}` : '点击展开试算'}</span>
+              <span class="ttm-disclosure-meta">${lastPreview ? `约 ${esc(lastPreview.tokens)} tokens · Depth ${esc(lastPreview.depth)}` : '点击展开试算'}</span>
             </summary>
             <div class="ttm-disclosure-body">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -1826,7 +1851,7 @@ export class MemoryWorkbenchUI {
                     const rrTag = !rr || rr.status === 'off'
                       ? '<span class="ttm-badge">Reranker 未开启 · 本地 RRF 排序</span>'
                       : rr.status === 'applied'
-                        ? `<span class="ttm-tag ttm-tag-accent">Reranker 已生效 (${esc(rr.model)}) · 保留 ${rr.keptEpisodes} 事件 / ${rr.keptChunks} 切片 · 最高分 ${rr.topScore}</span>`
+                        ? `<span class="ttm-tag ttm-tag-accent">Reranker 已生效 (${esc(rr.model)}) · 保留 ${esc(rr.keptEpisodes)} 事件 / ${esc(rr.keptChunks)} 切片 · 最高分 ${esc(rr.topScore)}</span>`
                         : rr.status === 'error'
                           ? `<span class="ttm-tag ttm-tag-warn">Reranker 异常已回退 RRF：${esc(rr.error)}</span>`
                           : `<span class="ttm-badge">Reranker 待命 (${esc(rr.model)})</span>`;
@@ -1842,7 +1867,7 @@ export class MemoryWorkbenchUI {
           <details class="ttm-disclosure" id="ttm-disc-db" ${dbOpen ? 'open' : ''}>
             <summary>
               <span>TriviumDB 底层透视</span>
-              <span class="ttm-disclosure-meta">${this.dbInspection ? `${this.dbInspection.stats?.nodeCount ?? 0} 节点 · ${this.dbInspection.stats?.graph?.edgeCount ?? 0} 连线` : '点击展开检视'}</span>
+              <span class="ttm-disclosure-meta">${this.dbInspection ? `${esc(this.dbInspection.stats?.nodeCount ?? 0)} 节点 · ${esc(this.dbInspection.stats?.graph?.edgeCount ?? 0)} 连线` : '点击展开检视'}</span>
             </summary>
             <div class="ttm-disclosure-body">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -1851,14 +1876,14 @@ export class MemoryWorkbenchUI {
               </div>
               ${this.dbInspection ? `
                 <div class="ttm-chip-list" style="margin-bottom:10px;">
-                  <span class="ttm-tag ttm-tag-accent">总节点 ${this.dbInspection.stats?.nodeCount ?? 0}</span>
-                  <span class="ttm-tag">图谱连线 ${this.dbInspection.stats?.graph?.edgeCount ?? 0}</span>
-                  <span class="ttm-badge">维度 ${this.dbInspection.stats?.dim ?? 1}</span>
-                  <span class="ttm-badge">纪事 ${this.dbInspection.breakdown?.episodes ?? 0}</span>
-                  <span class="ttm-badge">事实 ${this.dbInspection.breakdown?.facts ?? 0}</span>
-                  <span class="ttm-badge">实体 ${this.dbInspection.breakdown?.entities ?? 0}</span>
-                  <span class="ttm-badge">切片 ${this.dbInspection.breakdown?.rawChunks ?? 0}</span>
-                  <span class="ttm-badge">${((this.dbInspection.stats?.estimatedMemoryBytes || 0) / 1024).toFixed(1)} KB</span>
+                  <span class="ttm-tag ttm-tag-accent">总节点 ${esc(this.dbInspection.stats?.nodeCount ?? 0)}</span>
+                  <span class="ttm-tag">图谱连线 ${esc(this.dbInspection.stats?.graph?.edgeCount ?? 0)}</span>
+                  <span class="ttm-badge">维度 ${esc(this.dbInspection.stats?.dim ?? 1)}</span>
+                  <span class="ttm-badge">纪事 ${esc(this.dbInspection.breakdown?.episodes ?? 0)}</span>
+                  <span class="ttm-badge">事实 ${esc(this.dbInspection.breakdown?.facts ?? 0)}</span>
+                  <span class="ttm-badge">实体 ${esc(this.dbInspection.breakdown?.entities ?? 0)}</span>
+                  <span class="ttm-badge">切片 ${esc(this.dbInspection.breakdown?.rawChunks ?? 0)}</span>
+                  <span class="ttm-badge">${((Number(this.dbInspection.stats?.estimatedMemoryBytes) || 0) / 1024).toFixed(1)} KB</span>
                 </div>
                 ${(this.dbInspection.sampleNodes || []).length > 0 ? `
                   <div class="ttm-fact-list" style="max-height:210px;overflow-y:auto;">
@@ -1875,9 +1900,9 @@ export class MemoryWorkbenchUI {
                       return `
                         <div class="ttm-fact-item">
                           <div style="font-size:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
-                            <span class="ttm-badge">#${n.id}</span>
+                            <span class="ttm-badge">#${esc(n.id)}</span>
                             <span class="ttm-tag">${esc(kind)}</span>
-                            <span class="ttm-muted">${n.edgeCount} 连线</span>
+                            <span class="ttm-muted">${esc(n.edgeCount)} 连线</span>
                             <span>${esc(String(desc).slice(0, 140))}</span>
                           </div>
                         </div>
@@ -2334,8 +2359,12 @@ export class MemoryWorkbenchUI {
 
     container.querySelector('#ttm-bf-stop')?.addEventListener('click', () => {
       this.ctrl.stopLegacyBackfill();
-      this.backfillState = { ...this.backfillState, running: false, text: '已请求停止' };
-      this.render();
+      this.backfillState = { ...this.backfillState, text: '正在停止扫描，请等待当前批次结束...' };
+      const stopBtn = container.querySelector('#ttm-bf-stop');
+      if (stopBtn) stopBtn.disabled = true;
+      const progEl = this.overlay?.querySelector('#ttm-bf-progress');
+      if (progEl) progEl.textContent = this.backfillState.text;
+      this.setStatus(this.backfillState.text);
     });
 
     container.querySelector('#ttm-preview-now')?.addEventListener('click', async () => {

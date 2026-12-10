@@ -626,6 +626,7 @@ export class RecallCoordinator {
     chat,
     currentTurn,
     settings,
+    userName = '',
     isPreview = false,
     onStage = null,
     deadlineMs = null,
@@ -645,6 +646,16 @@ export class RecallCoordinator {
       deadlineMs,
     });
 
+    let effectiveUserName = userName;
+    if (!effectiveUserName && Array.isArray(chat)) {
+      for (let i = Math.min(chat.length - 1, currentTurn); i >= 0; i--) {
+        if (chat[i]?.is_user && chat[i]?.name) {
+          effectiveUserName = chat[i].name;
+          break;
+        }
+      }
+    }
+
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodes,
@@ -653,6 +664,7 @@ export class RecallCoordinator {
       currentTurn,
       settings,
       chat,
+      userName: effectiveUserName,
     });
 
     const emittedRawChunks = assembled.emittedRawChunks || [];

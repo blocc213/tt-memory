@@ -336,11 +336,13 @@ export function resolveCanonicalName(aliases, rawName) {
   return current || cleaned;
 }
 
-export function registerAlias(ledger, fromAlias, toCanonical) {
+export function registerAlias(ledger, fromAlias, toCanonical, { protectedNames = [] } = {}) {
   const from = cleanName(fromAlias);
   const to = resolveCanonicalName(ledger.aliases, toCanonical);
   if (!isSafeKey(from) || !isSafeKey(to) || from === to) return false;
-  if (GENERIC_ALIAS_BLOCKLIST.has(from) || from.length < 2) return false;
+  if (GENERIC_ALIAS_BLOCKLIST.has(from) || [...from].length < 2) return false;
+  const protectedSet = new Set(protectedNames.map(cleanName).filter(Boolean));
+  if (protectedSet.has(from)) return false;
   // Prevent cycles
   if (resolveCanonicalName({ ...ledger.aliases, [from]: to }, to) === from && ledger.aliases[to]) {
     return false;
@@ -515,7 +517,12 @@ export function applyRpgPatch(ledger, patch) {
  * Applies one incremental extraction batch [startTurn..endTurn] onto ledger,
  * recording a compact undo checkpoint so swipe/delete can roll back cleanly.
  */
-export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, isMidRangeRepair = false }) {
+export function applyExtractionBatch(ledger, extraction, {
+  startTurn,
+  endTurn,
+  isMidRangeRepair = false,
+  protectedNames = [],
+}) {
   if (!Number.isInteger(endTurn) || endTurn < 0) {
     throw new Error(`Invalid endTurn: ${endTurn}`);
   }
@@ -532,7 +539,7 @@ export function applyExtractionBatch(ledger, extraction, { startTurn, endTurn, i
   if (Array.isArray(extraction?.aliases)) {
     for (const pair of extraction.aliases) {
       if (pair?.alias && pair?.canonical) {
-        registerAlias(ledger, pair.alias, pair.canonical);
+        registerAlias(ledger, pair.alias, pair.canonical, { protectedNames });
       }
     }
   }
