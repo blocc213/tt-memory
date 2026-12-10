@@ -925,6 +925,7 @@ test('extractRangeIntoLedger auto-retries once on transient 502/429 errors, fail
   assert.equal(authCalls, 1);
   assert.equal(isTransientApiError(caught401), false);
   assert.match(explainApiError(caught401, '后台自动记账'), /密钥 \(API Key\)/);
+  assert.match(explainApiError(new Error('HTTP 403: endpoint_authorization_required'), '拉取模型'), /通过 tt-server 代理请求/);
   assert.match(explainApiError(new Error('HTTP 404: not found'), '拉取模型'), /\/v1/);
   assert.match(explainApiError(new Error('Failed to fetch'), '测试连接'), /走 tt-server 后端代理/);
 });

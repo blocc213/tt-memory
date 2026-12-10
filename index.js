@@ -1567,9 +1567,11 @@ class TtMemoryController {
 
   async repairVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
+    const startCancelGen = this.vectorSyncCancelGen;
     const db = await this.syncGraphQuietly();
     const integrity = this.getVectorIndexIntegrity();
     if (!db) {
+      if (this.vectorSyncCancelGen !== startCancelGen) throw new Error('用户已取消向量同步');
       throw new Error(this.syncHealth.message || '向量索引同步未完成，请检查向量 API 配置或重试');
     }
     if (integrity && integrity.missingTotal > 0) {
@@ -1580,9 +1582,13 @@ class TtMemoryController {
 
   async rebuildVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
+    const startCancelGen = this.vectorSyncCancelGen;
     this.ledger.indexMeta.rebuild = true;
     const db = await this.syncGraphQuietly();
-    if (!db) throw new Error(this.syncHealth.message || '索引重建失败，请检查向量 API 配置');
+    if (!db) {
+      if (this.vectorSyncCancelGen !== startCancelGen) throw new Error('用户已取消向量同步');
+      throw new Error(this.syncHealth.message || '索引重建失败，请检查向量 API 配置');
+    }
     return this.getVectorIndexIntegrity();
   }
 

@@ -744,7 +744,9 @@ export function explainApiError(err, scopeLabel = '接口请求') {
   const status = Number(err?.httpStatus) || Number(raw.match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
 
   let hint = '';
-  if (status === 401 || status === 403 || /invalid.*api.*key|unauthorized|authentication|insufficient_quota|余额不足/i.test(raw)) {
+  if (/endpoint_authorization_required/i.test(raw)) {
+    hint = 'TauriTavern 后端代理要求授权该接口域名，请重试并在浏览器确认弹窗中点「确定」放行，或取消勾选「通过 tt-server 代理请求」改用直连';
+  } else if (status === 401 || status === 403 || /invalid.*api.*key|unauthorized|authentication|insufficient_quota|余额不足/i.test(raw)) {
     hint = '密钥 (API Key) 填写有误、已过期或账户额度不足，请检查密钥与余额';
   } else if (status === 404 || /model_not_found|does not exist/i.test(raw)) {
     hint = '接口地址或模型名不存在（OpenAI 兼容地址末尾通常需带 /v1，或点击「拉取模型」重新选择）';
