@@ -75,6 +75,62 @@ function buildTransportUrl(targetUrl, useTtProxy = true) {
   return `/proxy/${encodeURIComponent(targetUrl)}`;
 }
 
+/**
+ * Fallback parser for relays/proxies that force SSE (`data: {...}\n\n`) even when non-streaming was requested.
+ */
+function parseOpenAiSseFallback(rawText) {
+  const src = String(rawText ?? '').trim();
+  if (!/(?:^|\n)\s*data:\s*/.test(src)) return null;
+  let content = '';
+  let reasoning = '';
+  let finishReason = null;
+  let sawChunk = false;
+  for (const rawLine of src.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+    let chunk;
+    try {
+      chunk = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    sawChunk = true;
+    if (chunk?.error) return { error: chunk.error };
+    const choice = Array.isArray(chunk?.choices) ? chunk.choices[0] : null;
+    const delta = choice?.delta || choice?.message;
+    if (typeof delta?.content === 'string') content += delta.content;
+    else if (Array.isArray(delta?.content)) {
+      content += delta.content.filter((p) => p?.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('');
+    }
+    if (typeof delta?.reasoning_content === 'string') reasoning += delta.reasoning_content;
+    else if (typeof delta?.reasoning === 'string') reasoning += delta.reasoning;
+    if (choice?.finish_reason) finishReason = choice.finish_reason;
+  }
+  if (!sawChunk) return null;
+  return {
+    choices: [{
+      finish_reason: finishReason,
+      message: {
+        content,
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
+      },
+    }],
+  };
+}
+
+function extractOpenAiContentText(rawContent) {
+  if (typeof rawContent === 'string') return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .filter((part) => part && (part.type === 'text' || typeof part === 'string'))
+      .map((part) => (typeof part === 'string' ? part : String(part.text ?? '')))
+      .join('');
+  }
+  return '';
+}
+
 async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey = '', timeoutMs = 120000, signal } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`)), timeoutMs);
@@ -128,7 +184,7 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
     try {
       data = rawText ? JSON.parse(rawText) : null;
     } catch {
-      data = null;
+      data = parseOpenAiSseFallback(rawText);
     }
 
     if (!res.ok) {
@@ -209,7 +265,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
   const temperature = Number.isFinite(Number(cfg.temperature)) ? Number(cfg.temperature) : 0.2;
   const maxTokens = Number.isInteger(Number(cfg.maxTokens)) && Number(cfg.maxTokens) > 0
     ? Number(cfg.maxTokens)
-    : 2800;
+    : 8192;
 
   if (format === 'gemini') {
     const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`;
@@ -237,10 +293,26 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
       body: JSON.stringify(body),
     }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
-    const parts = data?.candidates?.[0]?.content?.parts;
-    if (!Array.isArray(parts)) throw new Error('Gemini 后勤接口未返回有效内容块');
+    const cand = data?.candidates?.[0];
+    const parts = cand?.content?.parts;
+    const blockReason = data?.promptFeedback?.blockReason || cand?.finishReason || '';
+    if (!Array.isArray(parts)) {
+      if (blockReason && blockReason !== 'STOP') {
+        throw new Error(`Gemini 输出被拦截或中止 (${blockReason})`);
+      }
+      throw new Error('Gemini 后勤接口未返回有效内容块');
+    }
     const text = parts.filter((p) => p && !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
-    if (!text.trim()) throw new Error('Gemini 后勤接口返回了空内容');
+    if (!text.trim()) {
+      const hadThought = parts.some((p) => p && p.thought);
+      if (hadThought && blockReason === 'MAX_TOKENS') {
+        throw new Error('Gemini 思考过程耗尽了输出上限（正文为空），建议更换非思考模型或调大最大输出 Token');
+      }
+      if (blockReason && blockReason !== 'STOP') {
+        throw new Error(`Gemini 后勤接口返回了空内容 (finishReason=${blockReason})`);
+      }
+      throw new Error('Gemini 后勤接口返回了空内容');
+    }
     return text;
   }
 
@@ -280,20 +352,51 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
   const endpoint = `${baseUrl}/chat/completions`;
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  const data = await fetchJsonWithTimeout(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
+
+  const sendOpenAiRequest = (withMaxTokensCap) => {
+    const reqBody = {
       model,
       messages,
       temperature,
-      max_tokens: maxTokens,
-    }),
-  }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
+      stream: false,
+      ...(withMaxTokensCap ? { max_tokens: maxTokens } : {}),
+    };
+    return fetchJsonWithTimeout(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(reqBody),
+    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
+  };
 
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error('后勤接口返回了空内容');
-  return String(content);
+  let data = await sendOpenAiRequest(true);
+  let choice = data?.choices?.[0];
+  let content = extractOpenAiContentText(choice?.message?.content).trim();
+  let hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+  let finishReason = String(choice?.finish_reason || '');
+
+  // Reasoning/thinking models (e.g. DeepSeek 4.1 / R1 / Qwen3 Thinking) share max_tokens with CoT.
+  // If thinking exhausted max_tokens leaving empty content, retry once uncapped so upstream uses its native limit.
+  if (!content && hasReasoning && finishReason === 'length') {
+    data = await sendOpenAiRequest(false);
+    choice = data?.choices?.[0];
+    content = extractOpenAiContentText(choice?.message?.content).trim();
+    hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
+    finishReason = String(choice?.finish_reason || '');
+  }
+
+  if (!content) {
+    if (hasReasoning && finishReason === 'length') {
+      throw new Error('后勤模型思考过程耗尽了输出上限（仅返回了 reasoning_content，正文为空），建议改用非思考模型（如 deepseek-chat / gemini-2.5-flash）');
+    }
+    if (finishReason === 'content_filter') {
+      throw new Error('后勤接口输出被上游安全审查拦截返回为空 (finish_reason=content_filter)');
+    }
+    if (hasReasoning) {
+      throw new Error(`后勤模型仅返回了思考内容而正文为空${finishReason ? ` (finish_reason=${finishReason})` : ''}，建议关闭思考模式或改用非思考模型`);
+    }
+    throw new Error(`后勤接口返回了空内容${finishReason ? ` (finish_reason=${finishReason})` : ''}`);
+  }
+  return content;
 }
 
 export function sortModelsByKind(models, preferKind = 'chat') {
@@ -403,9 +506,9 @@ export async function testLogisticsConnection(apiConfig) {
     throw new Error('请先填写后勤接口的 API 地址 (Base URL) 与密钥 (API Key)');
   }
   const reply = await callLogisticsLlm([
-    { role: 'system', content: '只返回 JSON: {"ok":true}' },
+    { role: 'system', content: '直接返回 JSON {"ok":true}，不要思考过程，不要附加任何文字。' },
     { role: 'user', content: '连接测试' },
-  ], cfg, { timeoutMs: 15000 });
+  ], cfg, { timeoutMs: 30000 });
   return { ok: true, preview: reply.slice(0, 80) };
 }
 
@@ -615,6 +718,10 @@ export function explainApiError(err, scopeLabel = '接口请求') {
     hint = '网络连接失败或被浏览器跨域拦截，请勾选「走 tt-server 后端代理」并检查网络与地址拼写';
   } else if (/请求超时|timeout/i.test(raw)) {
     hint = '上游模型响应超时，建议后台小秘书改用响应更快的轻量模型（如 flash / deepseek-chat），或调小单批楼层数';
+  } else if (/思考过程耗尽|reasoning_content|仅返回了思考内容/i.test(raw)) {
+    hint = '所选思考/推理模型把输出额度全耗在内部思考里导致正文为空；建议后台小秘书改用非思考模型（如 deepseek-chat / gemini-2.5-flash），或在代理端关闭深度思考';
+  } else if (/content_filter|安全审查|安全策略|SAFETY|PROHIBITED/i.test(raw)) {
+    hint = '上游模型安全审查拦截了该段剧情导致返回为空，建议更换对 RP 友好的后勤模型或中转节点';
   } else if (/未找到 JSON|JSON 未闭合|JSON 不是有效对象|Unexpected token|JSON/i.test(raw)) {
     hint = '模型返回的格式残缺或被截断，点击重试即可；若频繁出现建议换指令遵循更好的模型';
   } else if (/维度|dimension/i.test(raw)) {

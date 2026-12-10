@@ -34,7 +34,7 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
     apiKey: '',
     model: '',
     temperature: 0.2,
-    maxTokens: 2800,
+    maxTokens: 8192,
   },
   embeddingApi: {
     enabled: false,
@@ -78,7 +78,7 @@ function normalizeDictionary(value) {
 export function mergeGlobalSettings(saved = {}) {
   const base = cloneJson(DEFAULT_GLOBAL_SETTINGS);
   if (!saved || typeof saved !== 'object') return base;
-  return {
+  const merged = {
     ...base,
     ...saved,
     tokenBudget: { ...base.tokenBudget, ...(saved.tokenBudget || {}) },
@@ -86,6 +86,11 @@ export function mergeGlobalSettings(saved = {}) {
     embeddingApi: { ...base.embeddingApi, ...(saved.embeddingApi || {}) },
     rerankApi: { ...base.rerankApi, ...(saved.rerankApi || {}) },
   };
+  // Migrate legacy 2800 default up to 8192 so reasoning/thinking models (e.g. DeepSeek 4.1) don't exhaust tokens on CoT
+  if (merged.logisticsApi.maxTokens === 2800) {
+    merged.logisticsApi.maxTokens = 8192;
+  }
+  return merged;
 }
 
 export function createEmptyRpgState() {

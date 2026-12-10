@@ -24,6 +24,7 @@ import {
   DEFAULT_GLOBAL_SETTINGS,
   applyExtractionBatch,
   createEmptyLedger,
+  mergeGlobalSettings,
 } from '../src/core/state.js';
 import { TriviumMemoryGraph } from '../src/host/tt-host.js';
 import {
@@ -1231,4 +1232,79 @@ test('v1.1.1 extraction & alias hardening: strips CoT/OOC/HTML, blocks alias inv
 
   assert.deepEqual(ledger.aliases, {});
   assert.equal(ledger.episodes.length, 1);
+});
+
+test('v1.1.2 DeepSeek/reasoning compatibility: auto-migrates legacy 2800 maxTokens, retries uncapped on reasoning exhaustion, parses SSE & array content', async () => {
+  // 1. Legacy 2800 default upgrades to 8192 while custom user overrides stay untouched
+  assert.equal(mergeGlobalSettings({ logisticsApi: { maxTokens: 2800 } }).logisticsApi.maxTokens, 8192);
+  assert.equal(mergeGlobalSettings({ logisticsApi: { maxTokens: 4096 } }).logisticsApi.maxTokens, 4096);
+
+  // 2. Reasoning model hitting finish_reason=length with empty content retries once without max_tokens cap
+  const origFetch = globalThis.fetch;
+  const sentBodies = [];
+  let callNum = 0;
+  globalThis.fetch = async (_url, init) => {
+    sentBodies.push(JSON.parse(init.body));
+    callNum++;
+    if (callNum === 1) {
+      return new Response(JSON.stringify({
+        choices: [{
+          finish_reason: 'length',
+          message: { content: '', reasoning_content: 'long chain of thought...' },
+        }],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({
+      choices: [{
+        finish_reason: 'stop',
+        message: { content: [{ type: 'text', text: '{"episodes":[]}' }] },
+      }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const out = await callLogisticsLlm(
+      [{ role: 'user', content: 'hi' }],
+      { format: 'openai', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test', model: 'deepseek-4.1', useTtProxy: false },
+    );
+    assert.equal(out, '{"episodes":[]}');
+    assert.equal(sentBodies.length, 2);
+    assert.equal(sentBodies[0].max_tokens, 8192);
+    assert.equal('max_tokens' in sentBodies[1], false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Forced SSE proxy response parses cleanly without failing JSON.parse
+  globalThis.fetch = async () => new Response(
+    'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n\n'
+    + 'data: {"choices":[{"delta":{"content":"{\\"ok\\":"}}]}\n\n'
+    + 'data: {"choices":[{"delta":{"content":"true}"},"finish_reason":"stop"}]}\n\n'
+    + 'data: [DONE]\n',
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  );
+  try {
+    const sseOut = await callLogisticsLlm(
+      [{ role: 'user', content: 'test' }],
+      { format: 'openai', baseUrl: 'https://relay.test/v1', apiKey: 'sk-test', model: 'deepseek-4.1', useTtProxy: false },
+    );
+    assert.equal(sseOut, '{"ok":true}');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. Persistent reasoning-only empty response explains the real cause in Chinese
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'too much CoT' } }],
+  }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  try {
+    await assert.rejects(
+      () => callLogisticsLlm(
+        [{ role: 'user', content: 'test' }],
+        { format: 'openai', baseUrl: 'https://api.deepseek.com/v1', apiKey: 'sk-test', model: 'deepseek-4.1', useTtProxy: false },
+      ),
+      /思考过程耗尽/,
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
