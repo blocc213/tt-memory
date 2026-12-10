@@ -83,7 +83,12 @@ export function renderRelationGraphSvg(container, ledger, {
   currentTurn = Infinity,
   selectedKey = '',
   onSelect = () => {},
+  onDragStateChange = () => {},
 } = {}) {
+  if (container._ttmGraphResizeObserver) {
+    try { container._ttmGraphResizeObserver.disconnect(); } catch { /* ignore */ }
+    container._ttmGraphResizeObserver = null;
+  }
   container.innerHTML = '';
   const { nodes, edges } = buildGraphData(ledger, protagonistName, currentTurn);
 
@@ -95,7 +100,7 @@ export function renderRelationGraphSvg(container, ledger, {
     return;
   }
 
-  const width = Math.max(480, container.clientWidth || 640);
+  let width = Math.max(240, Math.floor(container.clientWidth || 640));
   const height = 310;
   const cx = width / 2;
   const cy = height / 2;
@@ -169,6 +174,8 @@ export function renderRelationGraphSvg(container, ledger, {
   const nodeLayer = document.createElementNS(NS, 'g');
   svg.append(edgeLayer, nodeLayer);
 
+  const isCoarsePointer = Boolean(typeof window !== 'undefined' && window.matchMedia?.('(any-pointer: coarse)')?.matches);
+  let activeGraphPointerId = null;
   const edgeEls = edges.map((edge) => {
     const primary = edge.relations[edge.relations.length - 1];
     const stroke = colorForTrend(primary?.trend);
@@ -176,6 +183,10 @@ export function renderRelationGraphSvg(container, ledger, {
 
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('class', `ttm-graph-edge${isSelected ? ' is-selected' : ''}`);
+    g.setAttribute('data-graph-key', `edge:${edge.key}`);
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    g.setAttribute('aria-label', `${edge.a} 与 ${edge.b} 的关系演变`);
 
     const line = document.createElementNS(NS, 'line');
     line.setAttribute('stroke', stroke);
@@ -184,7 +195,7 @@ export function renderRelationGraphSvg(container, ledger, {
 
     const hitLine = document.createElementNS(NS, 'line');
     hitLine.setAttribute('stroke', 'transparent');
-    hitLine.setAttribute('stroke-width', '14');
+    hitLine.setAttribute('stroke-width', isCoarsePointer ? '24' : '14');
 
     const label = document.createElementNS(NS, 'text');
     label.setAttribute('class', 'ttm-graph-edge-label');
@@ -194,9 +205,16 @@ export function renderRelationGraphSvg(container, ledger, {
       : String(primary?.object || primary?.predicate || '').slice(0, 8);
     label.textContent = summaryText;
 
+    const selectEdge = () => onSelect({ type: 'edge', key: `edge:${edge.key}`, a: edge.a, b: edge.b, relations: edge.relations });
     g.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      onSelect({ type: 'edge', key: `edge:${edge.key}`, a: edge.a, b: edge.b, relations: edge.relations });
+      selectEdge();
+    });
+    g.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectEdge();
+      }
     });
 
     g.append(line, hitLine, label);
@@ -208,6 +226,10 @@ export function renderRelationGraphSvg(container, ledger, {
     const isSelected = selectedKey === `node:${node.id}`;
     const g = document.createElementNS(NS, 'g');
     g.setAttribute('class', `ttm-graph-node${isSelected ? ' is-selected' : ''}`);
+    g.setAttribute('data-graph-key', `node:${node.id}`);
+    g.setAttribute('tabindex', '0');
+    g.setAttribute('role', 'button');
+    g.setAttribute('aria-label', `人物档案：${node.label}`);
 
     const r = node.isProtagonist ? 21 : (node.isPresent ? 18 : 15);
     if (isSelected) {
@@ -244,8 +266,7 @@ export function renderRelationGraphSvg(container, ledger, {
     badge.setAttribute('dy', '4');
     badge.textContent = node.label.slice(0, 2);
 
-    // Pointer drag + click distinction using SVG coordinate transform
-    let activePointerId = null;
+    // Pointer drag + click distinction using SVG coordinate transform (single active pointer per graph)
     let downClientX = 0;
     let downClientY = 0;
     let grabOffsetX = 0;
@@ -269,41 +290,55 @@ export function renderRelationGraphSvg(container, ledger, {
     };
 
     const endDrag = (pointerId) => {
-      if (activePointerId !== pointerId) return;
-      activePointerId = null;
+      if (activeGraphPointerId !== pointerId) return;
+      activeGraphPointerId = null;
       try {
         if (g.hasPointerCapture?.(pointerId)) g.releasePointerCapture(pointerId);
       } catch {
         // Ignore already-released capture
       }
+      onDragStateChange(false);
     };
 
+    const selectNode = () => onSelect({ type: 'node', key: `node:${node.id}`, name: node.id });
+    g.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectNode();
+      }
+    });
+
     g.addEventListener('pointerdown', (ev) => {
-      if (activePointerId !== null) return;
-      activePointerId = ev.pointerId;
+      if (activeGraphPointerId !== null) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+      activeGraphPointerId = ev.pointerId;
       downClientX = ev.clientX;
       downClientY = ev.clientY;
       moved = false;
       const pt = toSvgPoint(ev.clientX, ev.clientY);
       grabOffsetX = node.x - pt.x;
       grabOffsetY = node.y - pt.y;
+      onDragStateChange(true);
       try { g.setPointerCapture?.(ev.pointerId); } catch { /* ignore */ }
     });
     g.addEventListener('pointermove', (ev) => {
-      if (activePointerId !== ev.pointerId) return;
-      if (Math.hypot(ev.clientX - downClientX, ev.clientY - downClientY) > 5) moved = true;
+      if (activeGraphPointerId !== ev.pointerId) return;
+      if (!moved) {
+        if (Math.hypot(ev.clientX - downClientX, ev.clientY - downClientY) <= 5) return;
+        moved = true;
+      }
       const pt = toSvgPoint(ev.clientX, ev.clientY);
       node.x = Math.max(36, Math.min(width - 36, pt.x + grabOffsetX));
       node.y = Math.max(28, Math.min(height - 34, pt.y + grabOffsetY));
       updatePositions();
     });
     g.addEventListener('pointerup', (ev) => {
-      if (activePointerId !== ev.pointerId) return;
+      if (activeGraphPointerId !== ev.pointerId) return;
       const wasClick = !moved;
-      endDrag(ev.pointerId);
       if (wasClick) {
-        onSelect({ type: 'node', key: `node:${node.id}`, name: node.id });
+        selectNode();
       }
+      endDrag(ev.pointerId);
     });
     g.addEventListener('pointercancel', (ev) => endDrag(ev.pointerId));
     g.addEventListener('lostpointercapture', (ev) => endDrag(ev.pointerId));
@@ -334,4 +369,21 @@ export function renderRelationGraphSvg(container, ledger, {
 
   updatePositions();
   container.appendChild(svg);
+
+  // Adapt graph viewBox & node x-positions smoothly across phone rotation, iPad split-view, and desktop resize
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => {
+      const nextWidth = Math.max(240, Math.floor(container.clientWidth || 0));
+      if (!nextWidth || Math.abs(nextWidth - width) < 4) return;
+      const ratio = nextWidth / width;
+      width = nextWidth;
+      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+      for (const n of nodes) {
+        n.x = Math.max(36, Math.min(width - 36, n.x * ratio));
+      }
+      updatePositions();
+    });
+    ro.observe(container);
+    container._ttmGraphResizeObserver = ro;
+  }
 }

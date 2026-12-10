@@ -348,3 +348,53 @@ test('v1.7.0 live input status bar reflects idle, recall stages, recalled titles
   assert.equal(errState.tone, 'error');
   assert.match(errState.text, /429 限流/);
 });
+
+test('v1.7.2 cross-device layout hardening: CSS locks tab bar height & iOS safe-areas, short viewports enable single-scroll fallback, and graph drag defers background refresh', async () => {
+  const fs = await import('node:fs');
+  const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.ttm-modal > :not\(\.ttm-body\)\s*\{[^}]*flex:\s*0 0 auto/);
+  assert.match(css, /\.ttm-modal \.ttm-body\s*\{[^}]*min-height:\s*0/);
+  assert.match(css, /100dvh/);
+  assert.match(css, /safe-area-inset-top/);
+  assert.match(css, /@media \(any-pointer: coarse\)[\s\S]*font-size:\s*16px/);
+  assert.match(css, /\.ttm-modal\.ttm-scroll-all/);
+
+  // Short-viewport fallback toggles `.ttm-scroll-all` when chrome leaves <200px for body
+  const ctrl = { settings: mergeGlobalSettings({}), syncHealth: { state: 'idle' }, recallCoordinator: {} };
+  const ui = new MemoryWorkbenchUI(ctrl);
+  let scrollAllActive = false;
+  const mockModal = {
+    children: [
+      { classList: { contains: () => false }, offsetHeight: 110 }, // header
+      { classList: { contains: () => false }, offsetHeight: 50 },  // tabs
+      { classList: { contains: (c) => c === 'ttm-body' }, offsetHeight: 400 },
+    ],
+    classList: { toggle: (cls, val) => { if (cls === 'ttm-scroll-all') scrollAllActive = Boolean(val); } },
+  };
+  const origWin = globalThis.window;
+  globalThis.window = { innerHeight: 340, visualViewport: { height: 340, offsetTop: 0 } };
+  try {
+    ui.overlay = {
+      style: { display: 'flex' },
+      clientHeight: 340,
+      querySelector: (s) => (s === '.ttm-modal' ? mockModal : null),
+    };
+    ui.syncOverlayViewport();
+    assert.equal(scrollAllActive, true, '340px landscape viewport with 160px chrome must activate single-scroll fallback');
+
+    ui.overlay.clientHeight = 820;
+    globalThis.window.visualViewport.height = 820;
+    ui.syncOverlayViewport();
+    assert.equal(scrollAllActive, false, 'Tall desktop viewport must keep fixed header/tabs with body scroll');
+  } finally {
+    globalThis.window = origWin;
+  }
+
+  // Active graph drag defers background refreshIfOpen
+  let renders = 0;
+  ui.render = () => { renders++; };
+  ui.isDraggingGraph = true;
+  ui.refreshIfOpen();
+  assert.equal(renders, 0);
+  assert.equal(ui.pendingBackgroundRefresh, true);
+});

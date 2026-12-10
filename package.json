@@ -1,6 +1,6 @@
 {
   "name": "tt-memory",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "TauriTavern / tt-server native long-RP memory extension powered by TriviumDB",
   "type": "module",
   "license": "AGPL-3.0-only",

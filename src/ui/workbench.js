@@ -64,6 +64,11 @@ export class MemoryWorkbenchUI {
     this.pendingBackgroundRefresh = false;
     this.apiActionBusy = false;
     this.openDisclosures = { emb: null, rerank: null, preview: null, db: null };
+    this.lastRenderedTab = null;
+    this.invokerEl = null;
+    this.isDraggingGraph = false;
+    this.viewportSyncHandler = null;
+    this.modalKeyHandler = null;
   }
 
   clearResetConfirm() {
@@ -103,27 +108,31 @@ export class MemoryWorkbenchUI {
 
   ensureInputStatusBar() {
     if (typeof document === 'undefined') return null;
-    let bar = document.getElementById('ttm-input-status-bar');
-    if (bar && bar.isConnected !== false) return bar;
     const sendForm = document.getElementById('send_form');
     const formSheld = document.getElementById('form_sheld');
-    const host = sendForm || formSheld;
-    if (!host) return null;
+    if (!sendForm && !formSheld) return null;
 
-    bar = document.createElement('button');
-    bar.id = 'ttm-input-status-bar';
-    bar.type = 'button';
-    bar.className = 'ttm-input-bar';
-    bar.style.display = 'none';
-    bar.innerHTML = '<span class="ttm-input-bar-dot" aria-hidden="true"></span><span class="ttm-input-bar-brand">岁时记</span><span class="ttm-input-bar-text"></span><span class="ttm-input-bar-meta"></span>';
-    bar.addEventListener('click', () => {
-      const state = this.ctrl?.getLiveStatusBarState?.();
-      if (state?.openPreview) this.openDisclosures.preview = true;
-      this.open(state?.actionTab || 'tools');
-    });
-    if (sendForm) {
-      sendForm.insertBefore(bar, sendForm.firstChild);
-    } else {
+    let bar = document.getElementById('ttm-input-status-bar');
+    if (!bar) {
+      bar = document.createElement('button');
+      bar.id = 'ttm-input-status-bar';
+      bar.type = 'button';
+      bar.className = 'ttm-input-bar';
+      bar.style.display = 'none';
+      bar.innerHTML = '<span class="ttm-input-bar-dot" aria-hidden="true"></span><span class="ttm-input-bar-brand">岁时记</span><span class="ttm-input-bar-text"></span><span class="ttm-input-bar-meta"></span>';
+      bar.addEventListener('click', () => {
+        const state = this.ctrl?.getLiveStatusBarState?.();
+        if (state?.openPreview) this.openDisclosures.preview = true;
+        this.open(state?.actionTab || 'tools');
+      });
+    }
+
+    // Mount right BEFORE #send_form in its vertical wrapper (#form_sheld) so host #send_form flex themes never break
+    if (sendForm && sendForm.parentElement) {
+      if (bar.parentElement !== sendForm.parentElement || bar.nextElementSibling !== sendForm) {
+        sendForm.parentElement.insertBefore(bar, sendForm);
+      }
+    } else if (formSheld && bar.parentElement !== formSheld) {
       formSheld.insertBefore(bar, formSheld.firstChild);
     }
     return bar;
@@ -218,8 +227,31 @@ export class MemoryWorkbenchUI {
     }
   }
 
+  syncOverlayViewport() {
+    if (!this.overlay || this.overlay.style.display === 'none' || typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    if (vv) {
+      this.overlay.style.top = `${Math.max(0, Math.round(vv.offsetTop || 0))}px`;
+      this.overlay.style.height = `${Math.max(240, Math.round(vv.height || window.innerHeight))}px`;
+    } else {
+      this.overlay.style.top = '0px';
+      this.overlay.style.height = '';
+    }
+    const modal = this.overlay.querySelector('.ttm-modal');
+    if (!modal) return;
+    const availH = this.overlay.clientHeight || window.innerHeight || 720;
+    const chromeH = Array.from(modal.children || [])
+      .filter((el) => !el.classList?.contains('ttm-body'))
+      .reduce((sum, el) => sum + (el.offsetHeight || 0), 0);
+    // Switch to single-surface modal scrolling when chrome leaves too little room for body (e.g. iPhone landscape / short MacBook)
+    modal.classList?.toggle?.('ttm-scroll-all', availH > 0 && (availH - chromeH) < 200);
+  }
+
   open(tab) {
     if (tab) this.activeTab = tab;
+    if (typeof document !== 'undefined' && (!this.overlay || this.overlay.style.display === 'none')) {
+      this.invokerEl = document.activeElement;
+    }
     if (!this.overlay) {
       this.overlay = document.createElement('div');
       this.overlay.id = 'ttm-workbench-overlay';
@@ -229,7 +261,7 @@ export class MemoryWorkbenchUI {
       });
       this.overlay.addEventListener('focusout', () => {
         setTimeout(() => {
-          if (this.pendingBackgroundRefresh && !this.isUserEditingInput()) {
+          if (this.pendingBackgroundRefresh && !this.isUserEditingInput() && !this.isDraggingGraph) {
             this.refreshIfOpen();
           }
         }, 0);
@@ -237,12 +269,61 @@ export class MemoryWorkbenchUI {
       document.body.appendChild(this.overlay);
     }
     this.overlay.style.display = 'flex';
+    if (typeof window !== 'undefined' && !this.viewportSyncHandler) {
+      this.viewportSyncHandler = () => this.syncOverlayViewport();
+      window.visualViewport?.addEventListener?.('resize', this.viewportSyncHandler);
+      window.visualViewport?.addEventListener?.('scroll', this.viewportSyncHandler);
+      window.addEventListener?.('resize', this.viewportSyncHandler);
+    }
+    if (typeof document !== 'undefined' && !this.modalKeyHandler) {
+      this.modalKeyHandler = (ev) => {
+        if (!this.overlay || this.overlay.style.display === 'none') return;
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          this.close();
+          return;
+        }
+        if (ev.key === 'Tab') {
+          const focusables = Array.from(this.overlay.querySelectorAll?.(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+          ) || []).filter((el) => el.offsetParent !== null);
+          if (focusables.length === 0) return;
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (ev.shiftKey && (document.activeElement === first || !this.overlay.contains(document.activeElement))) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && (document.activeElement === last || !this.overlay.contains(document.activeElement))) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+      };
+      document.addEventListener('keydown', this.modalKeyHandler);
+    }
     this.render();
+    this.overlay.querySelector('.ttm-tab.active, #ttm-hdr-close')?.focus?.({ preventScroll: true });
   }
 
   close() {
     this.clearResetConfirm();
+    this.isDraggingGraph = false;
+    if (typeof window !== 'undefined' && this.viewportSyncHandler) {
+      window.visualViewport?.removeEventListener?.('resize', this.viewportSyncHandler);
+      window.visualViewport?.removeEventListener?.('scroll', this.viewportSyncHandler);
+      window.removeEventListener?.('resize', this.viewportSyncHandler);
+      this.viewportSyncHandler = null;
+    }
+    if (typeof document !== 'undefined' && this.modalKeyHandler) {
+      document.removeEventListener('keydown', this.modalKeyHandler);
+      this.modalKeyHandler = null;
+    }
     if (this.overlay) this.overlay.style.display = 'none';
+    const invoker = this.invokerEl;
+    this.invokerEl = null;
+    if (invoker && invoker.isConnected && typeof invoker.focus === 'function') {
+      try { invoker.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
   }
 
   isUserEditingInput() {
@@ -254,7 +335,7 @@ export class MemoryWorkbenchUI {
   refreshIfOpen({ force = false } = {}) {
     this.updateHealthIndicator();
     if (!this.overlay || this.overlay.style.display === 'none') return;
-    if (!force && (this.isUserEditingInput() || this.apiActionBusy)) {
+    if (!force && (this.isUserEditingInput() || this.apiActionBusy || this.isDraggingGraph)) {
       this.pendingBackgroundRefresh = true;
       const health = this.ctrl?.syncHealth;
       if (health && (health.state === 'error' || health.state === 'retrying') && health.message) {
@@ -270,6 +351,17 @@ export class MemoryWorkbenchUI {
     this.updateHealthIndicator();
     if (!this.overlay) return;
 
+    const prevTabsScrollLeft = this.overlay.querySelector('.ttm-tabs')?.scrollLeft ?? 0;
+    const sameTab = this.lastRenderedTab === this.activeTab;
+    const prevBodyScrollTop = sameTab ? (this.overlay.querySelector('#ttm-tab-body')?.scrollTop ?? 0) : 0;
+    const prevModalScrollTop = sameTab ? (this.overlay.querySelector('.ttm-modal')?.scrollTop ?? 0) : 0;
+    const activeEl = typeof document !== 'undefined' && this.overlay.contains?.(document.activeElement)
+      ? document.activeElement
+      : null;
+    const prevFocusId = activeEl?.id || '';
+    const prevGraphKey = activeEl?.getAttribute?.('data-graph-key') || '';
+    this.lastRenderedTab = this.activeTab;
+
     const ledger = this.ctrl.ledger;
     const settings = this.ctrl.settings;
     const currentTurn = this.ctrl.getCurrentTurnIndex();
@@ -281,7 +373,7 @@ export class MemoryWorkbenchUI {
     const showHealth = Boolean(health && (health.state === 'error' || health.state === 'retrying'));
 
     this.overlay.innerHTML = `
-      <div class="ttm-modal" role="dialog" aria-label="岁时记记忆工作台">
+      <div class="ttm-modal" role="dialog" aria-modal="true" aria-label="岁时记记忆工作台">
         <header class="ttm-header">
           <div class="ttm-title-wrap">
             <span class="ttm-logo">岁时记</span>
@@ -373,13 +465,43 @@ export class MemoryWorkbenchUI {
     const body = this.overlay.querySelector('#ttm-tab-body');
     if (!hasChat && this.activeTab !== 'tools') {
       body.innerHTML = '<div class="ttm-empty-hint">请先打开一个角色聊天存档，或前往「接口与维护」配置后勤模型接口。</div>';
-      return;
+    } else if (this.activeTab === 'scene') {
+      this.renderSceneTab(body);
+    } else if (this.activeTab === 'relations') {
+      this.renderRelationsTab(body);
+    } else if (this.activeTab === 'episodes') {
+      this.renderEpisodesTab(body);
+    } else {
+      this.renderToolsTab(body);
     }
 
-    if (this.activeTab === 'scene') this.renderSceneTab(body);
-    else if (this.activeTab === 'relations') this.renderRelationsTab(body);
-    else if (this.activeTab === 'episodes') this.renderEpisodesTab(body);
-    else this.renderToolsTab(body);
+    // Restore tab horizontal scroll & body scroll position; keep active tab visible within strip without scrolling host page
+    const tabsEl = this.overlay.querySelector('.ttm-tabs');
+    if (tabsEl) {
+      tabsEl.scrollLeft = prevTabsScrollLeft;
+      const activeTabEl = tabsEl.querySelector('.ttm-tab.active');
+      if (activeTabEl && tabsEl.clientWidth > 0) {
+        const left = activeTabEl.offsetLeft;
+        const right = left + activeTabEl.offsetWidth;
+        if (left < tabsEl.scrollLeft) tabsEl.scrollLeft = Math.max(0, left - 12);
+        else if (right > tabsEl.scrollLeft + tabsEl.clientWidth) tabsEl.scrollLeft = right - tabsEl.clientWidth + 12;
+      }
+    }
+    this.syncOverlayViewport();
+    if (body && sameTab && prevBodyScrollTop > 0) {
+      body.scrollTop = prevBodyScrollTop;
+    }
+    if (sameTab && prevModalScrollTop > 0) {
+      const modalEl = this.overlay.querySelector('.ttm-modal');
+      if (modalEl) modalEl.scrollTop = prevModalScrollTop;
+    }
+    if (prevFocusId) {
+      this.overlay.querySelector(`#${prevFocusId}`)?.focus?.({ preventScroll: true });
+    } else if (prevGraphKey) {
+      const targetGraphEl = Array.from(this.overlay.querySelectorAll?.('[data-graph-key]') || [])
+        .find((el) => el.getAttribute?.('data-graph-key') === prevGraphKey);
+      targetGraphEl?.focus?.({ preventScroll: true });
+    }
   }
 
   renderSceneTab(container) {
@@ -699,9 +821,22 @@ export class MemoryWorkbenchUI {
       protagonistName: protag,
       currentTurn,
       selectedKey: this.selectedGraphItem?.key || '',
+      onDragStateChange: (dragging) => {
+        this.isDraggingGraph = Boolean(dragging);
+        if (!dragging && this.pendingBackgroundRefresh && !this.isUserEditingInput()) {
+          setTimeout(() => {
+            if (!this.isDraggingGraph && this.pendingBackgroundRefresh && !this.isUserEditingInput()) {
+              this.refreshIfOpen();
+            }
+          }, 0);
+        }
+      },
       onSelect: (sel) => {
         this.selectedGraphItem = sel;
         this.renderRelationsTab(container);
+        const selEl = Array.from(container.querySelectorAll?.('[data-graph-key]') || [])
+          .find((el) => el.getAttribute?.('data-graph-key') === sel?.key);
+        selEl?.focus?.({ preventScroll: true });
       },
     });
 
