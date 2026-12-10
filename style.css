@@ -20,7 +20,7 @@
   pointer-events: none;
 }
 
-/* Modal overlay */
+/* Modal overlay — clean dim veil; frosted glass sits on the modal shell itself */
 .ttm-overlay {
   --ttm-gutter: 16px;
   position: fixed;
@@ -31,9 +31,7 @@
   height: 100%;
   height: 100dvh;
   z-index: 31000;
-  background: rgba(10, 11, 14, 0.72);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgb(7 9 12 / 56%);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -46,44 +44,61 @@
   overscroll-behavior: contain;
 }
 
-/* Scoped design tokens & shell */
+/* Apple HIG dark-glass tokens & modal shell */
 .ttm-modal {
-  --ttm-bg: #17181c;
-  --ttm-bg-2: #1f2127;
-  --ttm-bg-3: #1b1d22;
-  --ttm-input: #121317;
-  --ttm-line: rgba(255, 255, 255, 0.07);
-  --ttm-line-2: rgba(255, 255, 255, 0.13);
-  --ttm-fg: #e6e8ec;
-  --ttm-fg-2: #9aa0ab;
-  --ttm-fg-3: #686e7a;
-  --ttm-accent: #8fb3d9;
-  --ttm-accent-bg: rgba(143, 179, 217, 0.14);
-  --ttm-amber: #d4a96a;
-  --ttm-amber-bg: rgba(212, 169, 106, 0.13);
-  --ttm-danger: #d97777;
-  --ttm-danger-bg: rgba(217, 119, 119, 0.13);
-  --ttm-r: 8px;
-  --ttm-r-s: 5px;
-  --ttm-ease: 150ms cubic-bezier(0.2, 0.6, 0.2, 1);
-  --ttm-font: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --ttm-bg: #191c21;
+  --ttm-bg-2: #292d34;
+  --ttm-bg-3: #22262c;
+  --ttm-input: #171a1f;
+  --ttm-line: rgb(255 255 255 / 8%);
+  --ttm-line-2: rgb(255 255 255 / 16%);
+  --ttm-fg: #f2f4f7;
+  --ttm-fg-2: #b9c0ca;
+  --ttm-fg-3: #9aa3af;
+  --ttm-accent: #9bc7ff;
+  --ttm-accent-bg: rgb(155 199 255 / 14%);
+  --ttm-amber: #e5bd82;
+  --ttm-amber-bg: rgb(229 189 130 / 13%);
+  --ttm-danger: #f39893;
+  --ttm-danger-bg: rgb(243 152 147 / 13%);
+  --ttm-r: 14px;
+  --ttm-r-s: 8px;
+  --ttm-ease: 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  --ttm-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   --ttm-serif: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
-  --ttm-mono: "JetBrains Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+  --ttm-mono: "SFMono-Regular", "JetBrains Mono", Consolas, ui-monospace, monospace;
 
-  width: min(980px, 100%);
+  color-scheme: dark;
+  width: min(960px, 100%);
   min-width: 0;
   max-height: min(100%, 880px);
   box-sizing: border-box;
   background: var(--ttm-bg);
   color: var(--ttm-fg);
   border: 1px solid var(--ttm-line-2);
-  border-radius: 10px;
-  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.58);
+  border-radius: 18px;
+  box-shadow: 0 32px 84px rgb(0 0 0 / 56%), inset 0 1px 0 rgb(255 255 255 / 6%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  font: 13.5px/1.6 var(--ttm-font);
+  font: 14px/1.55 var(--ttm-font);
   -webkit-font-smoothing: antialiased;
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .ttm-modal {
+    background: rgb(25 28 33 / 90%);
+    -webkit-backdrop-filter: blur(18px) saturate(115%);
+    backdrop-filter: blur(18px) saturate(115%);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .ttm-modal {
+    background: var(--ttm-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
 }
 
 /* Lock chrome children so iOS/macOS WebKit flex shrink never crushes header or .ttm-tabs to 0px */
@@ -109,9 +124,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  padding: 16px 24px 14px;
-  background: var(--ttm-bg);
-  border-bottom: 1px solid var(--ttm-line);
+  padding: 18px 24px 12px;
+  background: transparent;
+  border-bottom: 0;
   flex-wrap: wrap;
 }
 
@@ -123,8 +138,8 @@
 }
 
 .ttm-modal .ttm-logo {
-  font: 600 17px/1.3 var(--ttm-serif);
-  letter-spacing: 0.05em;
+  font: 600 18px/1.3 var(--ttm-font);
+  letter-spacing: 0.02em;
   color: var(--ttm-fg);
 }
 
@@ -249,13 +264,16 @@
   overflow-wrap: anywhere;
 }
 
-/* Horizontal underline tabs */
+/* Apple-style recessed segmented tab tray */
 .ttm-modal .ttm-tabs {
+  position: relative;
   display: flex;
-  gap: 24px;
-  padding: 0 24px;
-  background: var(--ttm-bg);
-  border-bottom: 1px solid var(--ttm-line);
+  gap: 2px;
+  margin: 0 24px 10px;
+  padding: 3px;
+  background: rgb(255 255 255 / 5%);
+  border: 1px solid var(--ttm-line);
+  border-radius: 11px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -267,18 +285,18 @@
 }
 
 .ttm-modal .ttm-tab {
-  flex: 0 0 auto;
+  flex: 1 0 auto;
   appearance: none;
   border: none;
   background: transparent;
   color: var(--ttm-fg-3);
-  padding: 11px 0 12px;
-  margin-bottom: -1px;
-  font: 500 13.5px/1.2 var(--ttm-font);
-  border-bottom: 2px solid transparent;
+  padding: 7px 14px;
+  margin: 0;
+  border-radius: 8px;
+  font: 500 13.5px/1.25 var(--ttm-font);
   cursor: pointer;
   white-space: nowrap;
-  transition: color var(--ttm-ease), border-color var(--ttm-ease);
+  transition: color var(--ttm-ease), background var(--ttm-ease), box-shadow var(--ttm-ease);
 }
 
 .ttm-modal .ttm-tab:hover {
@@ -286,8 +304,9 @@
 }
 
 .ttm-modal .ttm-tab.active {
+  background: var(--ttm-bg-2);
   color: var(--ttm-fg);
-  border-bottom-color: var(--ttm-accent);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 28%), inset 0 1px 0 rgb(255 255 255 / 8%);
 }
 
 .ttm-modal .ttm-tab-count {
@@ -314,7 +333,7 @@
   flex-direction: column;
 }
 
-/* Flat editorial sections (replaces heavy stacked boxes) */
+/* Flat editorial sections with generous Apple rhythm */
 .ttm-modal .ttm-section,
 .ttm-modal .ttm-card {
   background: transparent;
@@ -322,7 +341,11 @@
   border-bottom: 1px solid var(--ttm-line);
   border-radius: 0;
   box-shadow: none;
-  padding: 20px 0;
+  padding: 22px 0;
+}
+
+.ttm-modal .ttm-section:first-child {
+  padding-top: 10px;
 }
 
 .ttm-modal .ttm-section:last-child,
@@ -331,8 +354,8 @@
 }
 
 .ttm-modal .ttm-card-muted,
-.ttm-modal .ttm-section-muted {
-  opacity: 0.72;
+.ttm-modal .ttm-section-muted .ttm-section-desc {
+  color: var(--ttm-fg-3);
 }
 
 .ttm-modal .ttm-section-head,
@@ -348,9 +371,47 @@
 .ttm-modal .ttm-section-head h3,
 .ttm-modal .ttm-card-header h3 {
   margin: 0;
-  font: 500 14px/1.4 var(--ttm-font);
-  letter-spacing: 0.02em;
+  font: 600 15px/1.4 var(--ttm-font);
+  letter-spacing: 0.01em;
   color: var(--ttm-fg);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ttm-modal .ttm-count-pill {
+  font: 500 12px/1 var(--ttm-font);
+  color: var(--ttm-fg-3);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgb(255 255 255 / 6%);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Inset Apple grouped card surface */
+.ttm-modal .ttm-group-label {
+  font: 500 12px/1.3 var(--ttm-font);
+  color: var(--ttm-fg-3);
+  margin: 0 0 8px 4px;
+  letter-spacing: 0.03em;
+}
+
+.ttm-modal .ttm-group-box {
+  background: var(--ttm-bg-3);
+  border: 1px solid var(--ttm-line);
+  border-radius: var(--ttm-r);
+  padding: 14px 16px;
+  box-sizing: border-box;
+}
+
+.ttm-modal .ttm-group-box.ttm-fact-list {
+  padding: 2px 16px;
+}
+
+.ttm-modal .ttm-group-title {
+  font: 600 13px/1.35 var(--ttm-font);
+  color: var(--ttm-fg);
+  margin-bottom: 12px;
 }
 
 .ttm-modal .ttm-section-desc,
@@ -906,21 +967,61 @@
 .ttm-modal .ttm-fact-item {
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
-  padding: 10px 0;
+  padding: 11px 0;
   border-bottom: 1px solid var(--ttm-line);
-  font-size: 13px;
+  font-size: 13.5px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.ttm-modal .ttm-fact-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ttm-modal .ttm-fact-primary {
+  color: var(--ttm-fg);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.ttm-modal .ttm-fact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+  color: var(--ttm-fg-3);
+}
+
+.ttm-modal .ttm-fact-actor {
+  color: var(--ttm-fg-2);
+  font-weight: 500;
+}
+
+.ttm-modal .ttm-fact-turn {
+  font-variant-numeric: tabular-nums;
+  color: var(--ttm-fg-3);
+}
+
+.ttm-modal .ttm-fact-actions {
+  display: inline-flex;
+  gap: 4px;
+  flex: 0 0 auto;
+  align-items: center;
 }
 
 .ttm-modal .ttm-fact-item:last-child {
   border-bottom: 0;
 }
 
-.ttm-modal .ttm-fact-item.is-historical {
-  opacity: 0.62;
+.ttm-modal .ttm-fact-item.is-historical .ttm-fact-primary {
+  color: var(--ttm-fg-2);
 }
 
 /* SVG Relationship Graph */
@@ -928,7 +1029,7 @@
   width: 100%;
   box-sizing: border-box;
   min-height: 310px;
-  background: var(--ttm-input);
+  background: radial-gradient(circle at 50% 35%, rgb(42 49 60 / 48%), var(--ttm-input) 78%);
   border: 1px solid var(--ttm-line);
   border-radius: var(--ttm-r);
   overflow: hidden;
@@ -939,7 +1040,8 @@
 
 .ttm-modal .ttm-graph-svg {
   width: 100%;
-  height: 310px;
+  min-height: 310px;
+  display: block;
   user-select: none;
   touch-action: auto;
 }
@@ -961,19 +1063,19 @@
 
 .ttm-modal .ttm-graph-node-label {
   fill: var(--ttm-fg-2);
-  font-size: 11.5px;
+  font-size: 12px;
   pointer-events: none;
 }
 
 .ttm-modal .ttm-graph-node.is-selected .ttm-graph-node-label {
   fill: var(--ttm-fg);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .ttm-modal .ttm-graph-node-inner {
   fill: var(--ttm-fg);
-  font-size: 10.5px;
-  font-weight: 500;
+  font-size: 11px;
+  font-weight: 600;
   pointer-events: none;
 }
 
@@ -981,13 +1083,19 @@
   cursor: pointer;
 }
 
-.ttm-modal .ttm-graph-edge-label {
-  fill: var(--ttm-fg-2);
+.ttm-modal .ttm-graph-pill {
+  transition: opacity var(--ttm-ease);
+}
+
+.ttm-modal .ttm-graph-pill-bg {
+  fill: rgb(23 26 31 / 88%);
+  stroke: rgb(255 255 255 / 12%);
+  stroke-width: 0.75;
+}
+
+.ttm-modal .ttm-graph-pill-text {
   font-size: 10.5px;
-  paint-order: stroke;
-  stroke: var(--ttm-input);
-  stroke-width: 3px;
-  stroke-linejoin: round;
+  font-weight: 500;
   pointer-events: none;
 }
 
@@ -1272,7 +1380,7 @@
   50% { opacity: 1; transform: scale(1.12); }
 }
 
-/* Prevent iOS Safari forced focus-zoom on touch inputs (<16px) */
+/* Prevent iOS Safari forced focus-zoom on touch inputs (<16px) & ensure 44px Apple touch targets */
 @media (any-pointer: coarse) {
   .ttm-modal input[type="text"],
   .ttm-modal input[type="password"],
@@ -1283,6 +1391,23 @@
   .ttm-modal textarea {
     font-size: 16px;
   }
+  .ttm-modal .ttm-btn,
+  .ttm-modal .ttm-tab,
+  .ttm-modal .ttm-mode-btn,
+  .ttm-modal .ttm-icon-close {
+    min-height: 40px;
+  }
+  .ttm-modal .ttm-btn-sm {
+    min-height: 36px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ttm-modal *,
+  #ttm-input-status-bar * {
+    transition: none !important;
+    animation: none !important;
+  }
 }
 
 @media (max-width: 680px) {
@@ -1292,12 +1417,15 @@
   .ttm-modal .ttm-header,
   .ttm-modal .ttm-health-banner,
   .ttm-modal .ttm-status-banner,
-  .ttm-modal .ttm-tabs,
   .ttm-modal .ttm-body {
     padding-inline: 14px;
   }
   .ttm-modal .ttm-tabs {
-    gap: 18px;
+    margin: 0 14px 8px;
+    gap: 2px;
+  }
+  .ttm-modal .ttm-tab {
+    padding: 7px 11px;
   }
   .ttm-modal .ttm-row-3 {
     grid-template-columns: minmax(0, 1fr);

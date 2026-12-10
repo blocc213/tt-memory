@@ -358,6 +358,9 @@ test('v1.7.2 cross-device layout hardening: CSS locks tab bar height & iOS safe-
   assert.match(css, /safe-area-inset-top/);
   assert.match(css, /@media \(any-pointer: coarse\)[\s\S]*font-size:\s*16px/);
   assert.match(css, /\.ttm-modal\.ttm-scroll-all/);
+  assert.match(css, /backdrop-filter:\s*blur\(18px\)/);
+  assert.match(css, /\.ttm-group-box/);
+  assert.match(css, /prefers-reduced-transparency:\s*reduce/);
 
   // Short-viewport fallback toggles `.ttm-scroll-all` when chrome leaves <200px for body
   const ctrl = { settings: mergeGlobalSettings({}), syncHealth: { state: 'idle' }, recallCoordinator: {} };
