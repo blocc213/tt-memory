@@ -242,15 +242,17 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
           quietToLoud: false,
         }),
       ];
-      // Only enforce wall-clock timeout on st_current when explicitly requested (e.g. interactive 15s test button)
-      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-        guards.push(new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            // Do not call global ctx.stopGeneration() here because it could abort an unrelated user RP reply
-            reject(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`));
-          }, timeoutMs);
-        }));
-      }
+      // Enforce a safe default wall-clock timeout on st_current (180s) so a hung host generateRaw never wedges extractQueue forever
+      const effectiveStTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180000;
+      guards.push(new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          // Do not call global ctx.stopGeneration() here because it could abort an unrelated user RP reply;
+          // also mark noAutoRetry so extractor does not fire a second overlapping generateRaw while the first is still running!
+          const timeoutErr = new Error(`请求超时 (${Math.round(effectiveStTimeoutMs / 1000)}s)`);
+          timeoutErr.noAutoRetry = true;
+          reject(timeoutErr);
+        }, effectiveStTimeoutMs);
+      }));
       if (signal) {
         guards.push(new Promise((_, reject) => {
           onAbort = () => reject(signal.reason || new Error('请求已取消'));
@@ -721,7 +723,7 @@ export async function testRerankConnection(rerankConfig) {
  */
 export function isTransientApiError(err, { isParseError = false } = {}) {
   if (!err) return false;
-  if (err.isUserAbort || err.name === 'AbortError') return false;
+  if (err.isUserAbort || err.noAutoRetry || err.name === 'AbortError') return false;
   const msg = String(err.message || err);
   if (/已取消|用户已停止|未填写.*模型名称/.test(msg)) return false;
   if (isParseError) return true;

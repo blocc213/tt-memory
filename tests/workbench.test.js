@@ -178,6 +178,8 @@ test('embedding and reranker test buttons never hang waiting on background full-
 
 test('cancelVectorSync halts queued follow-up syncs immediately and mid-sync dirty mutations do not trigger full rebuild', async () => {
   const { controller } = await import('../index.js');
+  const origST = globalThis.SillyTavern;
+  globalThis.SillyTavern = { getContext: () => ({ chat: [{ is_user: true, mes: '初遇' }] }) };
   let syncInvocations = 0;
   let releaseFirst;
   controller.chatEpoch = 30;
@@ -205,19 +207,24 @@ test('cancelVectorSync halts queued follow-up syncs immediately and mid-sync dir
     },
   };
 
-  // Enqueue two back-to-back syncs and mutate `dirty = true` mid-flight
-  const first = controller.syncGraphQuietly();
-  const second = controller.syncGraphQuietly();
-  await Promise.resolve();
-  assert.equal(controller.vectorSyncState.running, true);
-  controller.ledger.indexMeta.dirty = true;
+  try {
+    // Enqueue two back-to-back syncs and mutate `dirty = true` mid-flight
+    const first = controller.syncGraphQuietly();
+    const second = controller.syncGraphQuietly();
+    await Promise.resolve();
+    assert.equal(controller.vectorSyncState.running, true);
+    controller.ledger.indexMeta.dirty = true;
 
-  // Cancel must synchronously clear `running` and prevent `second` from ever invoking `syncLedgerToDb`
-  controller.cancelVectorSync();
-  assert.equal(controller.vectorSyncState.running, false);
-  releaseFirst();
-  await Promise.all([first, second]);
-  assert.equal(syncInvocations, 1);
+    // Cancel must synchronously clear `running` and prevent `second` from ever invoking `syncLedgerToDb`
+    controller.cancelVectorSync();
+    assert.equal(controller.vectorSyncState.running, false);
+    releaseFirst();
+    await Promise.all([first, second]);
+    assert.equal(syncInvocations, 1);
+  } finally {
+    if (origST === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = origST;
+  }
 });
 
 test('v1.6.0 UI hardening: reset confirmation is chat-scoped, sub-API test preserves unsaved logistics drafts & blank inheritance, and toastr enables escapeHtml', async () => {
@@ -259,14 +266,15 @@ test('v1.6.0 UI hardening: reset confirmation is chat-scoped, sub-API test prese
   assert.equal(savedPayload, null, 'Must not auto-enable when tested draft parent differs from saved parent');
   assert.equal(fx.ui.settingsDraft.embeddingApi.dims, 512);
 
-  // Now align saved parent credentials with the form; only logistics model remains unsaved draft
+  // Even when saved parent credentials match, Test button only probes dims & updates draft (never auto-enables or triggers full sync!)
   fx.ctrl.settings.logisticsApi.baseUrl = 'https://example.test/v1';
   fx.ctrl.settings.logisticsApi.apiKey = 'sk-draft-logi';
   await fx.click('#ttm-emb-test');
-  assert.equal(savedPayload.embeddingApi.baseUrl, '');
-  assert.equal(savedPayload.embeddingApi.apiKey, '');
-  assert.equal(savedPayload.embeddingApi.dims, 512);
-  assert.equal(savedPayload.logisticsApi.model, 'saved-model', 'Unsaved logistics draft must not be committed by embedding test');
+  assert.equal(savedPayload, null, 'Test button must never auto-enable or persist settings behind user back');
+  assert.equal(fx.ui.settingsDraft.embeddingApi.baseUrl, '');
+  assert.equal(fx.ui.settingsDraft.embeddingApi.apiKey, '');
+  assert.equal(fx.ui.settingsDraft.embeddingApi.dims, 512);
+  assert.equal(fx.ui.settingsDraft.embeddingApi.enabled, false);
 
   // 3. Toastr health notifications pass escapeHtml: true
   const { controller } = await import('../index.js');

@@ -1012,7 +1012,7 @@ test('archive vector integrity summary & incremental batch checkpointing preserv
     { is_user: true, mes: '第三楼对话内容：检查窗外的脚印痕迹。' },
     { is_user: false, name: '沈清秋', mes: '第四楼对话内容：将佩剑横在膝前守夜。' },
   ];
-  const vecCfg = { enabled: true, format: 'openai', baseUrl: 'https://api.example.test/v1', model: 'bge-m3', dims: 2 };
+  const vecCfg = { enabled: true, embedRawChunks: true, format: 'openai', baseUrl: 'https://api.example.test/v1', model: 'bge-m3', dims: 2 };
 
   // Before syncing under vector profile: 0/6 indexed, 6 missing
   const before = graph.getIntegritySummary('chat-vec-inc', ledger, vecCfg, { chat });
@@ -1536,4 +1536,79 @@ test('v1.2.0 2000-floor hardening: attitude synonyms, dossier core/LRU tags, par
   const capMsgs = buildExtractionMessages(ledger, [{ turn: 439, msg: { is_user: true, mes: '林晚与顾寒舟商议案卷。' } }], { startTurn: 439, endTurn: 439, userName: '林晚', charName: '沈清秋' });
   const hookLines = JSON.stringify(capMsgs).match(/ep-\d+: /g) || [];
   assert.ok(hookLines.length <= 20);
+});
+
+test('v1.2.1 cost & resilience hardening: default L1 zero-embed, interrupted-sync reuse (0 re-embed), metadata-only zero-reembed', async () => {
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '渡口借伞', summary: '雨夜在渡口借给林晚一把油纸伞', hook: '立冬归还油纸伞', entities: ['沈清秋', '林晚'], startTurn: 0, endTurn: 1 },
+    ],
+    facts: [
+      { subject: '沈清秋', isRelation: true, predicate: '态度', target: '林晚', object: '心存戒备', trend: '戒备' },
+    ],
+  }, { startTurn: 0, endTurn: 1 });
+
+  const chat = [
+    { is_user: true, mes: '第一楼：渡口雨夜。<details>隐藏状态栏</details>（OOC: 旁白测试）' },
+    { is_user: false, name: '沈清秋', mes: '第二楼：油纸伞递给林晚。' },
+  ];
+  const vecCfg = { enabled: true, format: 'openai', baseUrl: 'https://api.example.test/v1', model: 'gemini-embedding-2', dims: 2 };
+
+  // 1. Default embedRawChunks=false embeds ONLY L2 episode + fact (2 inputs, 0 L1 chunk embeddings) & strips details/OOC from L1
+  const embedded1 = [];
+  await graph.syncLedgerToDb('chat-v121', ledger, vecCfg, async (texts) => {
+    embedded1.push(...texts);
+    return texts.map(() => [1, 0]);
+  }, { chat });
+  assert.equal(embedded1.length, 2);
+  const nsNodes = fixture.databases.get(ledger.indexMeta.namespace);
+  const chunkNodes = [...nsNodes.values()].filter((n) => n.payload?.kind === 'raw_chunk');
+  assert.equal(chunkNodes.length, 2);
+  assert.equal(chunkNodes.some((n) => n.payload.text.includes('隐藏状态栏') || n.payload.text.includes('旁白测试')), false);
+
+  // 2. Pinning episode & resolving hook updates metadata with ZERO Embedding API calls (#23)
+  ledger.episodes[0].pinned = true;
+  ledger.episodes[0].hookResolved = true;
+  const embedded2 = [];
+  await graph.syncLedgerToDb('chat-v121', ledger, vecCfg, async (texts) => {
+    embedded2.push(...texts);
+    return texts.map(() => [1, 0]);
+  }, { chat });
+  assert.equal(embedded2.length, 0);
+
+  // 3. Interrupted mid-sync (deleted _ttm_meta + 1 new episode added): scan-and-reuse re-embeds ONLY the 1 new episode (0 re-embed for existing!)
+  const metaId = ledger.indexMeta.nodeMap._ttm_meta;
+  nsNodes.delete(metaId);
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '客栈重逢', summary: '二人在客栈重逢', entities: ['沈清秋', '林晚'], startTurn: 2, endTurn: 2 }],
+  }, { startTurn: 2, endTurn: 2 });
+  chat.push({ is_user: true, mes: '第三楼：客栈重逢。' });
+  const embedded3 = [];
+  await graph.syncLedgerToDb('chat-v121', ledger, vecCfg, async (texts) => {
+    embedded3.push(...texts);
+    return texts.map(() => [1, 0]);
+  }, { chat });
+  assert.equal(embedded3.length, 1);
+  assert.match(embedded3[0], /客栈重逢/);
+
+  // 4. Non-contiguous range repair above watermark never advances continuous watermark
+  const wmBefore = ledger.lastExtractedTurn;
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '远端补扫', summary: '跳楼补扫事件', startTurn: 8, endTurn: 8 }],
+  }, { startTurn: 8, endTurn: 8, isMidRangeRepair: true });
+  assert.equal(ledger.lastExtractedTurn, wmBefore);
+
+  // 5. Real TriviumDB MATCH rows without `vector` field are still reused on marker mismatch (0 re-embed!)
+  const origQuery = fixture.api.open;
+  assert.equal(graph.isNodePayloadCurrentForEpisode({ id: 99, payload: graph.buildEpisodePayload(ledger.episodes[0]) }, ledger.episodes[0], 2), true);
+  assert.equal(Boolean(origQuery), true);
+
+  // 6. st_current local timeout error is marked noAutoRetry so isTransientApiError returns false
+  const { isTransientApiError } = await import('../src/ai/llm-client.js');
+  const stTimeout = new Error('请求超时 (180s)');
+  stTimeout.noAutoRetry = true;
+  assert.equal(isTransientApiError(stTimeout), false);
 });

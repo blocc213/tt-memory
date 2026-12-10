@@ -698,7 +698,9 @@ export async function recallRelevantEpisodes({
       let queryVec = null;
       const expectedDim = Number(db.dim) || Number(ledger.indexMeta?.dim) || 0;
       const embTimeout = Math.min(RECALL_EMBED_TIMEOUT_MS, deadline - Date.now());
-      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && (queryInfo.focusedQueryText || queryInfo.augmentedQueryText).trim() && embTimeout >= 400) {
+      const needQueryVec = (ledger.episodes?.length || 0) > 0
+        || (eligibleChunks.length > 0 && Boolean(effectiveEmbApi?.embedRawChunks));
+      if (needQueryVec && effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && (queryInfo.focusedQueryText || queryInfo.augmentedQueryText).trim() && embTimeout >= 400) {
         try {
           const vecs = await embedTexts([queryInfo.focusedQueryText || queryInfo.augmentedQueryText], effectiveEmbApi, {
             timeoutMs: embTimeout,
@@ -735,8 +737,11 @@ export async function recallRelevantEpisodes({
         }
         if (eligibleChunks.length > 0) {
           const rawQueryText = (queryInfo.latestTurnText || queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-500);
+          // Only pass vector similarity to L1 raw_chunk search when raw chunks are explicitly embedded;
+          // by default L1 chunks use zero-cost BM25 + graph evidence edges + local inverted IDF!
+          const chunkQueryVec = effectiveEmbApi?.embedRawChunks ? queryVec : null;
           queries.push(
-            db.searchAdvanced(queryVec, {
+            db.searchAdvanced(chunkQueryVec, {
               ...searchCommon,
               queryText: rawQueryText,
               topK: rawCandidateLimit,

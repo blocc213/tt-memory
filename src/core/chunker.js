@@ -2,6 +2,7 @@
 // Splits historical messages into ~200-char sentence-aligned chunks so details missed by
 // the L2 summary extractor (e.g. a minor prop on a table 300 floors ago) remain directly searchable.
 
+import { cleanSourceMessageText } from '../ai/extractor.js';
 import { isEligibleForMemory } from './hide-manager.js';
 
 function quickStringHash(str) {
@@ -14,15 +15,10 @@ function quickStringHash(str) {
 }
 
 /**
- * Strips common RP HTML/style/thinking noise before chunking raw prose.
+ * Strips CoT/reasoning/details/HTML/OOC noise identically to the L2 extractor before chunking raw prose.
  */
 export function cleanRawMessageProse(rawMes) {
-  return String(rawMes ?? '')
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-    .replace(/<style[\s\S]*?<\/style>/gi, '')
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<[^>]+>/g, ' ')
+  return cleanSourceMessageText(rawMes)
     .replace(/\s+/g, ' ')
     .trim();
 }

@@ -326,6 +326,9 @@ export class MemoryWorkbenchUI {
   close() {
     this.clearResetConfirm();
     this.isDraggingGraph = false;
+    this.editingEpisodeId = null;
+    this.newEpisodeDraft = null;
+    this.episodeEditDraft = null;
     if (typeof window !== 'undefined' && this.viewportSyncHandler) {
       window.visualViewport?.removeEventListener?.('resize', this.viewportSyncHandler);
       window.visualViewport?.removeEventListener?.('scroll', this.viewportSyncHandler);
@@ -1318,12 +1321,12 @@ export class MemoryWorkbenchUI {
                     ${isEditing ? `
                       <div class="ttm-tl-edit">
                         <div class="ttm-grid-2">
-                          <label class="ttm-field"><span>事件标题</span><input type="text" id="ttm-ed-title" value="${esc(ep.title)}"></label>
-                          <label class="ttm-field"><span>关联人物 / 事物（逗号分隔）</span><input type="text" id="ttm-ed-ent" value="${esc((ep.entities || []).join(', '))}"></label>
+                          <label class="ttm-field"><span>事件标题</span><input type="text" id="ttm-ed-title" value="${esc(this.episodeEditDraft?.id === ep.id ? this.episodeEditDraft.title : ep.title)}"></label>
+                          <label class="ttm-field"><span>关联人物 / 事物（逗号分隔）</span><input type="text" id="ttm-ed-ent" value="${esc(this.episodeEditDraft?.id === ep.id ? this.episodeEditDraft.entities : (ep.entities || []).join(', '))}"></label>
                         </div>
-                        <label class="ttm-field" style="margin-top:8px;"><span>具体经过</span><textarea id="ttm-ed-sum" rows="3" placeholder="在此填写需要保留的事件细节...">${esc(ep.summary)}</textarea></label>
-                        <label class="ttm-field" style="margin-top:8px;"><span>原话摘录（每行一句）</span><textarea id="ttm-ed-quotes" rows="2">${esc((ep.quotes || []).join('\n'))}</textarea></label>
-                        <label class="ttm-field" style="margin-top:8px;"><span>未完伏笔（无则留空）</span><input type="text" id="ttm-ed-hook" value="${esc(ep.hook)}"></label>
+                        <label class="ttm-field" style="margin-top:8px;"><span>具体经过</span><textarea id="ttm-ed-sum" rows="3" placeholder="在此填写需要保留的事件细节...">${esc(this.episodeEditDraft?.id === ep.id ? this.episodeEditDraft.summary : ep.summary)}</textarea></label>
+                        <label class="ttm-field" style="margin-top:8px;"><span>原话摘录（每行一句）</span><textarea id="ttm-ed-quotes" rows="2">${esc(this.episodeEditDraft?.id === ep.id ? this.episodeEditDraft.quotes : (ep.quotes || []).join('\n'))}</textarea></label>
+                        <label class="ttm-field" style="margin-top:8px;"><span>未完伏笔（无则留空）</span><input type="text" id="ttm-ed-hook" value="${esc(this.episodeEditDraft?.id === ep.id ? this.episodeEditDraft.hook : ep.hook)}"></label>
                         <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;">
                           <button type="button" class="ttm-btn ttm-btn-ghost" id="ttm-ed-cancel">取消</button>
                           <button type="button" class="ttm-btn ttm-btn-primary" data-save-ep="${esc(ep.id)}">保存修改</button>
@@ -1359,11 +1362,13 @@ export class MemoryWorkbenchUI {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           const ep = ledger.episodes.find((x) => x.id === btn.dataset.pinEp);
           if (!ep) return;
+          const prevPinned = ep.pinned;
           try {
-            ep.pinned = !ep.pinned;
+            ep.pinned = !prevPinned;
             await this.ctrl.persistAndSyncGraph();
             renderList();
           } catch (err) {
+            ep.pinned = prevPinned;
             this.setStatus(`更新钉住状态失败：${err.message}`);
           }
         });
@@ -1374,12 +1379,16 @@ export class MemoryWorkbenchUI {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           const ep = ledger.episodes.find((x) => x.id === btn.dataset.toggleHook);
           if (!ep) return;
+          const prevResolved = ep.hookResolved;
+          const prevAt = ep.hookResolvedAtTurn;
           try {
-            ep.hookResolved = !ep.hookResolved;
+            ep.hookResolved = !prevResolved;
             ep.hookResolvedAtTurn = ep.hookResolved ? Math.max(0, this.ctrl.getCurrentTurnIndex()) : null;
             await this.ctrl.persistAndSyncGraph();
             renderList();
           } catch (err) {
+            ep.hookResolved = prevResolved;
+            ep.hookResolvedAtTurn = prevAt;
             this.setStatus(`更新伏笔状态失败：${err.message}`);
           }
         });
@@ -1388,14 +1397,35 @@ export class MemoryWorkbenchUI {
       listWrap.querySelectorAll?.('[data-edit-ep]')?.forEach((btn) => {
         btn.addEventListener('click', () => {
           this.newEpisodeDraft = null;
+          this.episodeEditDraft = null;
           this.editingEpisodeId = btn.dataset.editEp;
           renderList();
         });
       });
 
+      // Persist live episode edit draft on input so blur + background refresh never clears unsaved text (#21)
+      const saveBtnInEdit = listWrap.querySelector('[data-save-ep]');
+      if (saveBtnInEdit) {
+        const draftId = saveBtnInEdit.dataset.saveEp;
+        const captureDraft = () => {
+          this.episodeEditDraft = {
+            id: draftId,
+            title: listWrap.querySelector('#ttm-ed-title')?.value ?? '',
+            entities: listWrap.querySelector('#ttm-ed-ent')?.value ?? '',
+            summary: listWrap.querySelector('#ttm-ed-sum')?.value ?? '',
+            quotes: listWrap.querySelector('#ttm-ed-quotes')?.value ?? '',
+            hook: listWrap.querySelector('#ttm-ed-hook')?.value ?? '',
+          };
+        };
+        for (const sel of ['#ttm-ed-title', '#ttm-ed-ent', '#ttm-ed-sum', '#ttm-ed-quotes', '#ttm-ed-hook']) {
+          listWrap.querySelector(sel)?.addEventListener('input', captureDraft);
+        }
+      }
+
       listWrap.querySelector('#ttm-ed-cancel')?.addEventListener('click', () => {
         this.editingEpisodeId = null;
         this.newEpisodeDraft = null;
+        this.episodeEditDraft = null;
         renderList();
       });
 
@@ -1419,39 +1449,63 @@ export class MemoryWorkbenchUI {
             return;
           }
 
+          // Persist candidate snapshot FIRST before mutating live ledger so failed disk saves never dirty live state or clobber concurrent writes
+          const candidate = JSON.parse(JSON.stringify(ledger));
+          let createdEp = null;
+          if (isDraft && this.newEpisodeDraft) {
+            const id = `ep-${candidate.nextSeq++}`;
+            createdEp = {
+              ...this.newEpisodeDraft,
+              id,
+              title,
+              summary,
+              entities,
+              quotes,
+              hook,
+            };
+            candidate.episodes.push(createdEp);
+          } else {
+            const ep = candidate.episodes.find((x) => x.id === btn.dataset.saveEp);
+            if (!ep) return;
+            ep.title = title;
+            ep.summary = summary;
+            ep.entities = entities;
+            ep.quotes = quotes;
+            ep.hook = hook;
+          }
+          candidate.indexMeta.dirty = true;
+
           try {
-            if (isDraft && this.newEpisodeDraft) {
-              const id = `ep-${ledger.nextSeq++}`;
-              ledger.episodes.push({
-                ...this.newEpisodeDraft,
-                id,
-                title,
-                summary,
-                entities,
-                quotes,
-                hook,
-              });
+            await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+            if (createdEp) {
+              ledger.nextSeq = Math.max(ledger.nextSeq, candidate.nextSeq);
+              ledger.episodes.push(createdEp);
               this.newEpisodeDraft = null;
             } else {
-              const ep = ledger.episodes.find((x) => x.id === btn.dataset.saveEp);
-              if (!ep) return;
-              ep.title = title;
-              ep.summary = summary;
-              ep.entities = entities;
-              ep.quotes = quotes;
-              ep.hook = hook;
+              const liveEp = ledger.episodes.find((x) => x.id === btn.dataset.saveEp);
+              if (liveEp) {
+                liveEp.title = title;
+                liveEp.summary = summary;
+                liveEp.entities = entities;
+                liveEp.quotes = quotes;
+                liveEp.hook = hook;
+              }
             }
             ledger.indexMeta.dirty = true;
             this.editingEpisodeId = null;
-            const syncRes = await this.ctrl.persistAndSyncGraph();
+            this.episodeEditDraft = null;
+            const db = await this.ctrl.syncGraphQuietly();
             if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-            this.setStatus(syncRes?.synced === false
+            this.setStatus(!db
               ? '纪事已保存到本地，但检索库同步未完成（可稍后重试）'
               : '纪事已更新并同步至检索库');
             this.syncHeaderCounts();
             renderList();
           } catch (err) {
-            if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存纪事失败：${err.message}`);
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) {
+              this.setStatus(`保存纪事失败：${err.message}`);
+            }
           }
         });
       });
@@ -1459,14 +1513,23 @@ export class MemoryWorkbenchUI {
       listWrap.querySelectorAll?.('[data-del-ep]')?.forEach((btn) => {
         btn.addEventListener('click', async () => {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          const delId = btn.dataset.delEp;
+          const candidate = JSON.parse(JSON.stringify(ledger));
+          candidate.episodes = candidate.episodes.filter((x) => x.id !== delId);
+          candidate.indexMeta.dirty = true;
           try {
-            ledger.episodes = ledger.episodes.filter((x) => x.id !== btn.dataset.delEp);
+            await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+            ledger.episodes = ledger.episodes.filter((x) => x.id !== delId);
             ledger.indexMeta.dirty = true;
-            await this.ctrl.persistAndSyncGraph();
+            await this.ctrl.syncGraphQuietly();
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
             this.syncHeaderCounts();
             renderList();
           } catch (err) {
-            this.setStatus(`删除纪事失败：${err.message}`);
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) {
+              this.setStatus(`删除纪事失败：${err.message}`);
+            }
           }
         });
       });
@@ -1671,6 +1734,12 @@ export class MemoryWorkbenchUI {
                 <span>启用语义向量检索 ${emb.dims > 0 ? `(当前维度 ${emb.dims})` : ''}</span>
               </label>
               <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-emb-test">测试并探测维度</button>
+            </div>
+            <div style="margin-bottom:10px;">
+              <label class="ttm-field-inline" title="默认仅对 L2 纪事与事实调用向量接口，L1 原文切片走零费用本地倒排+BM25；仅当需要无共同词纯语义搜原文时再勾选">
+                <input type="checkbox" class="ttm-switch" id="ttm-emb-raw-chunks" ${emb.embedRawChunks ? 'checked' : ''}>
+                <span>对 L1 原文切片也生成向量（默认关，可大幅节省 Embedding 额度）</span>
+              </label>
             </div>
             <div class="ttm-grid-2">
               <label class="ttm-field">
@@ -1967,6 +2036,9 @@ export class MemoryWorkbenchUI {
         embeddingApi: {
           ...settings.embeddingApi,
           enabled: container.querySelector('#ttm-emb-enabled').checked,
+          embedRawChunks: container.querySelector('#ttm-emb-raw-chunks')
+            ? container.querySelector('#ttm-emb-raw-chunks').checked
+            : Boolean(settings.embeddingApi?.embedRawChunks),
           format: container.querySelector('#ttm-emb-format').value,
           useTtProxy: useProxy,
           baseUrl: embUrl,
@@ -2105,23 +2177,12 @@ export class MemoryWorkbenchUI {
       try {
         const testedEmb = resolveDraftEmb(draft);
         const res = await this.ctrl.testEmbeddingDraft(testedEmb);
-        const nextEmb = { ...draft.embeddingApi, dims: res.dims, enabled: true };
-        const persistedEffective = resolveEffectiveSubApi(nextEmb, this.ctrl.settings.logisticsApi);
-        const matchesPersisted = persistedEffective.baseUrl === testedEmb.baseUrl
-          && persistedEffective.apiKey === testedEmb.apiKey;
-        if (matchesPersisted) {
-          await this.ctrl.updateSettings({
-            ...this.ctrl.settings,
-            embeddingApi: nextEmb,
-          });
-          if (this.settingsDraft) {
-            this.settingsDraft = { ...draft, embeddingApi: nextEmb };
-          }
-          this.setStatus(`向量接口连接成功（维度 ${res.dims}），已保存并在后台静默建立当前存档索引`);
-        } else {
-          this.settingsDraft = { ...draft, embeddingApi: nextEmb };
-          this.setStatus(`向量接口连接成功（维度 ${res.dims}），因复用了未保存的后勤地址/密钥，请点击「保存全部接口设置」一并生效`);
-        }
+        // Test button only probes dimensions and updates draft; NEVER auto-enable or trigger full-archive embedding (#18)!
+        const nextEmb = { ...draft.embeddingApi, dims: res.dims };
+        this.settingsDraft = { ...draft, embeddingApi: nextEmb };
+        this.setStatus(nextEmb.enabled
+          ? `向量接口连接成功（维度 ${res.dims}），已回填维度，请点击「保存全部接口设置」生效`
+          : `向量接口连接成功（维度 ${res.dims}），已回填维度；如需启用请勾选开关并点击「保存全部接口设置」`);
         this.render();
       } catch (err) {
         this.setStatus(`向量连接失败：${err.message}`);
@@ -2136,24 +2197,10 @@ export class MemoryWorkbenchUI {
       try {
         const testedRerank = resolveDraftRerank(draft);
         const res = await this.ctrl.testRerankDraft(testedRerank);
-        const nextRerank = { ...draft.rerankApi, enabled: true };
-        const savedEmbEff = resolveEffectiveSubApi(this.ctrl.settings.embeddingApi, this.ctrl.settings.logisticsApi);
-        const persistedEffective = resolveEffectiveSubApi(nextRerank, savedEmbEff, this.ctrl.settings.logisticsApi);
-        const matchesPersisted = persistedEffective.baseUrl === testedRerank.baseUrl
-          && persistedEffective.apiKey === testedRerank.apiKey;
-        if (matchesPersisted) {
-          await this.ctrl.updateSettings({
-            ...this.ctrl.settings,
-            rerankApi: nextRerank,
-          });
-          if (this.settingsDraft) {
-            this.settingsDraft = { ...draft, rerankApi: nextRerank };
-          }
-          this.setStatus(`重排接口连接成功（相关性得分 ${res.topScore}，已自动开启并保存）`);
-        } else {
-          this.settingsDraft = { ...draft, rerankApi: nextRerank };
-          this.setStatus(`重排接口连接成功（相关性得分 ${res.topScore}），因复用了未保存的上方地址/密钥，请点击「保存全部接口设置」一并生效`);
-        }
+        this.settingsDraft = { ...draft, rerankApi: { ...draft.rerankApi } };
+        this.setStatus(draft.rerankApi.enabled
+          ? `重排接口连接成功（相关性得分 ${res.topScore}），请点击「保存全部接口设置」生效`
+          : `重排接口连接成功（相关性得分 ${res.topScore}）；如需启用请勾选开关并点击「保存全部接口设置」`);
         this.render();
       } catch (err) {
         this.setStatus(`重排连接失败：${err.message}`);
@@ -2247,7 +2294,23 @@ export class MemoryWorkbenchUI {
       this.setStatus(`正在导入记忆备份 ${file.name}...`);
       try {
         const text = await file.text();
-        const res = await this.ctrl.importLedgerBackup?.(text, { expectedEpoch, expectedStableId });
+        let res;
+        try {
+          res = await this.ctrl.importLedgerBackup?.(text, { expectedEpoch, expectedStableId });
+        } catch (firstErr) {
+          if (firstErr?.code === 'CROSS_CHAT_MISMATCH' && typeof window?.confirm === 'function') {
+            const ok = window.confirm(`${firstErr.message}\n\n确认覆盖当前聊天存档的记忆吗？`);
+            if (!ok) {
+              this.setStatus('已取消跨存档覆盖导入');
+              importFileInput.value = '';
+              this.render();
+              return;
+            }
+            res = await this.ctrl.importLedgerBackup?.(text, { expectedEpoch, expectedStableId, allowCrossChat: true });
+          } else {
+            throw firstErr;
+          }
+        }
         this.setStatus(res?.message || `已导入记忆备份：${file.name}`);
       } catch (err) {
         this.setStatus(`导入记忆备份失败：${err.message}`);
@@ -2361,7 +2424,15 @@ export class MemoryWorkbenchUI {
       try {
         const res = await this.ctrl.resetCurrentChatMemory();
         this.backfillState = { ...this.backfillState, running: false, text: '记忆已清空，可随时点击「继续补齐旧楼层」从 #1 楼重新归档。' };
-        this.setStatus(`已清空当前存档全部记忆与检索节点，并恢复了 ${res.restoredFloors} 层自动隐藏对话`);
+        if (res.indexCleared === false) {
+          const detail = [
+            res.failedNamespaces?.length ? `仍有 ${res.failedNamespaces.length} 个旧索引空间未清除` : '',
+            res.activeDbSynced === false ? '当前检索库重建未完成' : '',
+          ].filter(Boolean).join('、');
+          this.setStatus(`记忆账本已清空（恢复 ${res.restoredFloors} 层自动隐藏），但部分检索节点清理失败（${detail}），请稍后重试清空或重建索引`);
+        } else {
+          this.setStatus(`已清空当前存档全部记忆与检索节点，并恢复了 ${res.restoredFloors} 层自动隐藏对话`);
+        }
       } catch (err) {
         this.setStatus(`清空记忆失败：${err.message}`);
       }

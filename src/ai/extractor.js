@@ -1,6 +1,6 @@
 // Incremental O(1)-window memory extractor, resilient JSON parser & legacy chat backfill runner.
 
-import { isEligibleForMemory } from '../core/hide-manager.js';
+import { isEligibleForMemory, isEpisodeManuallyHidden, isFactManuallyHidden } from '../core/hide-manager.js';
 import {
   applyExtractionBatch,
   cleanName,
@@ -194,6 +194,8 @@ export function buildExtractionMessages(ledger, chatSlice, {
   charName = '角色',
   cardBrief = '',
   isMidRangeRepair = false,
+  chat = null,
+  includeHidden = false,
 }) {
   const isRpg = ledger.mode === 'rpg';
   const sliceText = chatSlice
@@ -225,7 +227,10 @@ export function buildExtractionMessages(ledger, chatSlice, {
     if (p?.name) relevantNames.add(resolveCanonicalName(ledger.aliases, p.name));
   }
 
-  const activeFacts = getActiveFactsAtTurn(ledger, startTurn);
+  const filterHiddenRefs = Array.isArray(chat) && !includeHidden;
+  const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter((f) => (
+    !filterHiddenRefs || !isFactManuallyHidden(f, chat)
+  ));
   const referenceFacts = activeFacts
     .filter((f) => {
       if (relevantNames.size === 0) return true;
@@ -241,7 +246,10 @@ export function buildExtractionMessages(ledger, chatSlice, {
   // Prioritize unresolved hooks matching active slice participants while enforcing a strict 20-hook ceiling.
   // Within relevantHooks, prefer hooks matching rarer (non-omnipresent) participants so returning NPCs never drown in protagonist hooks.
   const MAX_OPEN_HOOKS = 20;
-  const allOpenHooks = (ledger.episodes || []).filter((ep) => ep.hook && !ep.hookResolved && ep.startTurn < startTurn);
+  const allOpenHooks = (ledger.episodes || []).filter((ep) => (
+    ep.hook && !ep.hookResolved && ep.startTurn < startTurn
+    && (!filterHiddenRefs || !isEpisodeManuallyHidden(ep, chat))
+  ));
   const entFreq = new Map();
   for (const ep of allOpenHooks) {
     for (const e of ep.entities || []) {
@@ -466,6 +474,7 @@ export async function extractRangeIntoLedger({
   charName,
   cardBrief,
   verifyStillCurrent = () => true,
+  onBeforeApply = null,
   includeHidden = false,
   isMidRangeRepair = false,
   retryDelayMs = 2000,
@@ -484,6 +493,7 @@ export async function extractRangeIntoLedger({
     .filter(({ msg }) => cleanSourceMessageText(msg?.mes).length > 0);
   if (slice.length === 0) {
     if (!isMidRangeRepair) {
+      onBeforeApply?.();
       // Push a real undo frame even for empty/OOC skipped batches so rollback never sees a missing-checkpoint gap
       applyExtractionBatch(ledger, {}, { startTurn, endTurn, isMidRangeRepair: false });
     }
@@ -502,6 +512,8 @@ export async function extractRangeIntoLedger({
     charName,
     cardBrief,
     isMidRangeRepair,
+    chat,
+    includeHidden,
   });
 
   const maxAttempts = 2;
@@ -559,6 +571,7 @@ export async function extractRangeIntoLedger({
       });
     }
 
+    onBeforeApply?.();
     const applied = applyExtractionBatch(ledger, parsed, {
       startTurn,
       endTurn,

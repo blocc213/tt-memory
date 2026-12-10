@@ -39,6 +39,7 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
   },
   embeddingApi: {
     enabled: false,
+    embedRawChunks: false, // Default: embed L2 episodes & facts only; L1 raw chunks use zero-cost BM25 + inverted IDF + optional Rerank
     format: 'openai', // 'openai' | 'gemini'
     useTtProxy: true,
     baseUrl: '',
@@ -246,6 +247,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       object,
       trend: rawF.trend ? String(rawF.trend).trim() : null,
       validFromTurn: vFrom,
+      sourceStartTurn: Number.isInteger(rawF.sourceStartTurn) && rawF.sourceStartTurn >= 0 ? Math.min(rawF.sourceStartTurn, vFrom) : null,
       validUntilTurn: vUntil,
       supersededBy: typeof rawF.supersededBy === 'string' ? rawF.supersededBy : null,
       evolvedFrom: typeof rawF.evolvedFrom === 'string' ? rawF.evolvedFrom : null,
@@ -346,6 +348,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       quests: rpgQuests,
     },
     turnHashes: normalizeDictionary(raw.turnHashes),
+    deepRollbackPaused: Boolean(raw.deepRollbackPaused),
     undoLog: safeUndoLog,
     sparseCheckpoints: safeSparse,
     indexMeta: {
@@ -456,7 +459,7 @@ export function normalizePredicate(predicate, target = null, aliases = null) {
  * Never overwrites past values in-place. Marks superseded active fact with validUntilTurn = turn
  * and appends the new active fact starting at validFromTurn = turn.
  */
-export function applyFactUpdate(ledger, rawFact, turn) {
+export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null } = {}) {
   if (!rawFact || !Number.isInteger(turn) || turn < 0) return null;
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
   const target = rawFact.target ? resolveCanonicalName(ledger.aliases, rawFact.target) : null;
@@ -502,6 +505,9 @@ export function applyFactUpdate(ledger, rawFact, turn) {
     previousId = matchingActive[matchingActive.length - 1].id;
   }
 
+  const resolvedSourceStart = Number.isInteger(sourceStartTurn)
+    ? Math.max(0, Math.min(sourceStartTurn, turn))
+    : (Number.isInteger(rawFact.sourceStartTurn) ? Math.max(0, Math.min(rawFact.sourceStartTurn, turn)) : turn);
   const created = {
     id: newId,
     subject,
@@ -511,6 +517,7 @@ export function applyFactUpdate(ledger, rawFact, turn) {
     target,
     trend,
     validFromTurn: turn,
+    sourceStartTurn: resolvedSourceStart,
     validUntilTurn: null,
     supersededBy: null,
     evolvedFrom: previousId,
@@ -694,7 +701,7 @@ export function applyExtractionBatch(ledger, extraction, {
   const createdFacts = [];
   if (!isHistoricalRepair && Array.isArray(extraction?.facts)) {
     for (const f of extraction.facts) {
-      const created = applyFactUpdate(ledger, f, endTurn);
+      const created = applyFactUpdate(ledger, f, endTurn, { sourceStartTurn: startTurn });
       if (created) createdFacts.push(created);
     }
   }
@@ -764,8 +771,20 @@ export function applyExtractionBatch(ledger, extraction, {
     applyRpgPatch(ledger, extraction.rpgPatch);
   }
 
-  if (isMidRangeRepair && endTurn <= prevWatermark) {
-    // Mid-history repair: keep incremental sync (orphan deletion + fingerprint diff) without wiping entire archive
+  if (!isHistoricalRepair && createdEpisodes.length > 0) {
+    // If normal forward extraction catches up across a floor previously scanned via non-contiguous range repair,
+    // replace those older non-pinned repair episodes inside [startTurn..endTurn] instead of duplicating them
+    const newlyCreatedIds = new Set(createdEpisodes.map((e) => e.id));
+    ledger.episodes = ledger.episodes.filter((ep) => (
+      newlyCreatedIds.has(ep.id)
+      || ep.pinned
+      || ep.startTurn < startTurn
+      || (ep.endTurn ?? ep.startTurn) > endTurn
+    ));
+  }
+
+  if (isMidRangeRepair) {
+    // Non-contiguous or mid-history repair must NEVER advance the continuous archive watermark or push continuous checkpoints
   } else {
     ledger.undoLog.push({
       prevLastExtractedTurn: prevWatermark,

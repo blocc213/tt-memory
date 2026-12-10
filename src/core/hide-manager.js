@@ -63,6 +63,21 @@ export function isEpisodeManuallyHidden(ep, chat) {
 }
 
 /**
+ * Returns true if any non-artifact dialogue floor in a fact's originating batch [sourceStartTurn..validFromTurn]
+ * is manually hidden by the user (falls back to validFromTurn for legacy facts without sourceStartTurn).
+ */
+export function isFactManuallyHidden(fact, chat) {
+  if (!fact || !Array.isArray(chat)) return false;
+  const hi = Math.min(chat.length - 1, Number.isInteger(fact.validFromTurn) ? fact.validFromTurn : -1);
+  if (hi < 0) return false;
+  const lo = Math.max(0, Number.isInteger(fact.sourceStartTurn) ? Math.min(fact.sourceStartTurn, hi) : hi);
+  for (let i = lo; i <= hi; i++) {
+    if (isUserManuallyHidden(chat[i])) return true;
+  }
+  return false;
+}
+
+/**
  * Reconciles auto-hide state across `chat` array in-place.
  * Returns `{ changedCount, autoHiddenCount, hideThroughTurn }`.
  */

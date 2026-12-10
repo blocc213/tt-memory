@@ -5,6 +5,7 @@
 import {
   OWNED_HIDE_FLAG,
   isEpisodeManuallyHidden,
+  isFactManuallyHidden,
   isSystemArtifactMessage,
   isUserManuallyHidden,
 } from './hide-manager.js';
@@ -128,7 +129,7 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
   if (bodyBudget <= 1) return '';
   const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => !(
-    chat && Number.isInteger(f.validFromTurn) && isUserManuallyHidden(chat[f.validFromTurn])
+    chat && isFactManuallyHidden(f, chat)
   ));
   if (activeFacts.length === 0 && Object.keys(ledger.dossiers || {}).length === 0) return '';
 
@@ -174,7 +175,7 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   const prevByRelKey = new Map();
   for (const h of ledger.facts || []) {
     if (!h?.isRelation || !h.target || h.validFromTurn > currentTurn) continue;
-    if (chat && Number.isInteger(h.validFromTurn) && isUserManuallyHidden(chat[h.validFromTurn])) continue;
+    if (chat && isFactManuallyHidden(h, chat)) continue;
     const hs = resolveCanonicalName(ledger.aliases, h.subject);
     const ht = resolveCanonicalName(ledger.aliases, h.target);
     const hp = normalizePredicate(h.predicate, ht, ledger.aliases);
