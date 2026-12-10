@@ -1,6 +1,7 @@
 // Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
+import { cleanSourceMessageText } from '../ai/extractor.js';
 import { embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
 import { isEligibleForMemory, isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
@@ -57,7 +58,9 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   for (let i = hi; i >= 0 && recentMessages.length < 3; i--) {
     const msg = chat[i];
     if (!msg || !isEligibleForMemory(msg, { includeHidden: false })) continue;
-    recentMessages.unshift({ turn: i, text: String(msg.mes).trim(), isUser: Boolean(msg.is_user) });
+    const cleaned = cleanSourceMessageText(msg.mes);
+    if (!cleaned) continue;
+    recentMessages.unshift({ turn: i, text: cleaned, isUser: Boolean(msg.is_user) });
   }
 
   const rawQueryText = recentMessages.map((m) => m.text).join('\n');
@@ -293,6 +296,8 @@ export async function recallRelevantEpisodes({
   chat,
   currentTurn,
   settings,
+  userName = '玩家',
+  charName = '角色',
   topK = 6,
   maxRawChunks = 3,
   rerankFn = rerankDocuments,
@@ -331,7 +336,10 @@ export async function recallRelevantEpisodes({
   });
 
   const allArchivedChunks = (enableRawChunks && Array.isArray(chat) && ledger.lastExtractedTurn >= 0)
-    ? buildArchivedRawChunks(chat, Math.min(currentTurn, ledger.lastExtractedTurn))
+    ? buildArchivedRawChunks(chat, Math.min(currentTurn, ledger.lastExtractedTurn), {
+      userName: userName || '玩家',
+      charName: charName || '角色',
+    })
     : [];
   const eligibleChunks = allArchivedChunks.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
   const chunkByKey = new Map(eligibleChunks.map((c) => [c.key, c]));
@@ -344,13 +352,14 @@ export async function recallRelevantEpisodes({
   if (db && ((ledger.episodes?.length || 0) > 0 || eligibleChunks.length > 0)) {
     try {
       let queryVec = null;
+      const expectedDim = Number(db.dim) || Number(ledger.indexMeta?.dim) || 0;
       const embTimeout = Math.min(RECALL_EMBED_TIMEOUT_MS, deadline - Date.now());
-      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && queryInfo.augmentedQueryText.trim() && embTimeout >= 400) {
+      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && queryInfo.augmentedQueryText.trim() && embTimeout >= 400) {
         try {
           const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi, {
             timeoutMs: embTimeout,
           });
-          if (vecs[0]?.length === db.dim) queryVec = vecs[0];
+          if (vecs[0]?.length === expectedDim) queryVec = vecs[0];
         } catch (err) {
           console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
         }
@@ -554,14 +563,20 @@ export function computeInjectionDepth(chat, ledger, settings) {
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
   if (!Array.isArray(chat) || chat.length === 0) return 2;
 
+  // Count contiguous visible tail; anchor at the hidden/visible seam when hidden floors exist, else cap at keepVisible
   let visibleCount = 0;
+  let sawHiddenSeam = false;
   for (let i = chat.length - 1; i >= 0; i--) {
     if (!chat[i]?.is_system) {
       visibleCount++;
-      if (visibleCount >= keepVisible) break;
+    } else if (visibleCount > 0) {
+      sawHiddenSeam = true;
+      break;
     }
   }
-  return Math.max(2, Math.min(keepVisible, visibleCount));
+  return sawHiddenSeam
+    ? Math.max(2, visibleCount)
+    : Math.max(2, Math.min(keepVisible, visibleCount || keepVisible));
 }
 
 function buildManualHideFingerprint(chat, currentTurn) {
@@ -627,6 +642,7 @@ export class RecallCoordinator {
     currentTurn,
     settings,
     userName = '',
+    charName = '',
     isPreview = false,
     onStage = null,
     deadlineMs = null,
@@ -642,6 +658,8 @@ export class RecallCoordinator {
       chat,
       currentTurn,
       settings,
+      userName: userName || '玩家',
+      charName: charName || '角色',
       onStage,
       deadlineMs,
     });
@@ -667,6 +685,7 @@ export class RecallCoordinator {
       userName: effectiveUserName,
     });
 
+    const emittedEpisodes = assembled.emittedEpisodes || recalled.episodes;
     const emittedRawChunks = assembled.emittedRawChunks || [];
     const depth = computeInjectionDepth(chat, ledger, settings);
     const result = {
@@ -675,10 +694,10 @@ export class RecallCoordinator {
       tokens: assembled.tokens,
       sections: assembled.sections,
       depth,
-      episodes: recalled.episodes,
+      episodes: emittedEpisodes,
       rawChunks: emittedRawChunks,
       rerankReport: recalled.rerankReport
-        ? { ...recalled.rerankReport, keptChunks: emittedRawChunks.length }
+        ? { ...recalled.rerankReport, keptEpisodes: emittedEpisodes.length, keptChunks: emittedRawChunks.length }
         : null,
       focusEntities: recalled.focusEntities,
       elapsedMs: Math.max(1, Date.now() - startedAt),
@@ -713,18 +732,30 @@ export class RecallCoordinator {
       this.startPrefetch(params);
       result = await this.inflightPrefetch.promise;
     }
-    if (this.revision !== revision) return null;
+    if (this.revision !== revision) {
+      if (!this.lastCommit) setPromptFn?.('');
+      return null;
+    }
     const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
     if (result && result.signature !== postSig) {
       this.startPrefetch(params);
       result = await this.inflightPrefetch?.promise;
-      if (this.revision !== revision) return null;
+      if (this.revision !== revision) {
+        if (!this.lastCommit) setPromptFn?.('');
+        return null;
+      }
+      const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
+      if (result && result.signature !== finalSig) {
+        if (!this.lastCommit) setPromptFn?.('');
+        return null;
+      }
     }
     if (result && result !== this.lastCommit) {
+      if (!this.lastCommit) setPromptFn?.('');
       return null;
     }
     if (!result) {
-      setPromptFn?.('');
+      if (!this.lastCommit) setPromptFn?.('');
       return null;
     }
 

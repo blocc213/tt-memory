@@ -8,6 +8,7 @@ export const GENERIC_ALIAS_BLOCKLIST = new Set([
 ]);
 
 export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
+  settingsVersion: 2,
   enabled: true,
   defaultMode: 'story', // 'story' | 'rpg'
   autoDetectMode: true,
@@ -81,13 +82,14 @@ export function mergeGlobalSettings(saved = {}) {
   const merged = {
     ...base,
     ...saved,
+    settingsVersion: 2,
     tokenBudget: { ...base.tokenBudget, ...(saved.tokenBudget || {}) },
     logisticsApi: { ...base.logisticsApi, ...(saved.logisticsApi || {}) },
     embeddingApi: { ...base.embeddingApi, ...(saved.embeddingApi || {}) },
     rerankApi: { ...base.rerankApi, ...(saved.rerankApi || {}) },
   };
-  // Migrate legacy 2800 default up to 8192 so reasoning/thinking models (e.g. DeepSeek 4.1) don't exhaust tokens on CoT
-  if (merged.logisticsApi.maxTokens === 2800) {
+  // Migrate legacy pre-v2 default 2800 up to 8192 once without overriding explicit v2 choices
+  if ((Number(saved.settingsVersion) || 1) < 2 && merged.logisticsApi.maxTokens === 2800) {
     merged.logisticsApi.maxTokens = 8192;
   }
   return merged;
@@ -130,6 +132,7 @@ export function createEmptyLedger(mode = 'story') {
     facts: [], // bi-temporal facts & relations
     episodes: [], // atomic episode cards with quotes & turn ranges
     rpg: createEmptyRpgState(),
+    turnHashes: {}, // { [turnIndex]: fnv1aHex } for detecting mid-chat single-message deletions
     undoLog: [], // [{ endTurn, prevLastExtractedTurn, snapshot }]
     indexMeta: {
       namespace: '',
@@ -248,9 +251,53 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     });
   }
 
-  const safeUndoLog = (Array.isArray(raw.undoLog) ? raw.undoLog : []).filter(
-    (frame) => frame && typeof frame === 'object' && Number.isInteger(frame.endTurn) && frame.snapshot && typeof frame.snapshot === 'object',
-  );
+  const normalizeDossiers = (rawDossiers) => {
+    const out = {};
+    if (!isRecord(rawDossiers)) return out;
+    for (const [k, v] of Object.entries(rawDossiers)) {
+      if (!isSafeKey(k) || !isRecord(v)) continue;
+      out[k] = {
+        name: cleanName(v.name || k) || k,
+        summary: String(v.summary ?? '').trim(),
+        tags: Array.isArray(v.tags) ? v.tags.map(cleanName).filter(Boolean).slice(0, 12) : [],
+        updatedAtTurn: Number.isInteger(v.updatedAtTurn) ? v.updatedAtTurn : null,
+      };
+    }
+    return out;
+  };
+
+  const normalizeSnapshot = (snap) => ({
+    scene: {
+      ...createEmptySceneState(),
+      ...(isRecord(snap?.scene) ? snap.scene : {}),
+      presentRoster: Array.isArray(snap?.scene?.presentRoster) ? snap.scene.presentRoster.filter((p) => p && typeof p === 'object' && p.name) : [],
+      immediateHooks: Array.isArray(snap?.scene?.immediateHooks) ? snap.scene.immediateHooks.map((h) => String(h ?? '').trim()).filter(Boolean) : [],
+    },
+    aliases: normalizeDictionary(snap?.aliases),
+    dossiers: normalizeDossiers(snap?.dossiers),
+    rpg: {
+      ...createEmptyRpgState(),
+      ...(isRecord(snap?.rpg) ? snap.rpg : {}),
+      stats: normalizeDictionary(snap?.rpg?.stats),
+      resources: normalizeDictionary(snap?.rpg?.resources),
+      inventory: Array.isArray(snap?.rpg?.inventory) ? snap.rpg.inventory.filter((it) => isRecord(it) && String(it.name ?? '').trim()) : [],
+      quests: Array.isArray(snap?.rpg?.quests) ? snap.rpg.quests.filter((q) => isRecord(q) && String(q.name ?? '').trim()) : [],
+    },
+  });
+
+  const safeUndoLog = [];
+  let prevFrameEnd = -Infinity;
+  for (const frame of (Array.isArray(raw.undoLog) ? raw.undoLog : [])) {
+    if (!isRecord(frame) || !Number.isInteger(frame.endTurn) || !Number.isInteger(frame.prevLastExtractedTurn)) continue;
+    if (frame.endTurn < prevFrameEnd || !isRecord(frame.snapshot)) continue;
+    prevFrameEnd = frame.endTurn;
+    safeUndoLog.push({
+      prevLastExtractedTurn: frame.prevLastExtractedTurn,
+      startTurn: Number.isInteger(frame.startTurn) ? frame.startTurn : Math.max(0, frame.prevLastExtractedTurn + 1),
+      endTurn: frame.endTurn,
+      snapshot: normalizeSnapshot(frame.snapshot),
+    });
+  }
 
   const rpgInv = Array.isArray(raw.rpg?.inventory)
     ? raw.rpg.inventory
@@ -276,7 +323,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       immediateHooks: Array.isArray(raw.scene?.immediateHooks) ? raw.scene.immediateHooks.map((h) => String(h ?? '').trim()).filter(Boolean) : [],
     },
     aliases: normalizeDictionary(raw.aliases),
-    dossiers: normalizeDictionary(raw.dossiers),
+    dossiers: normalizeDossiers(raw.dossiers),
     facts,
     episodes,
     rpg: {
@@ -287,6 +334,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       inventory: rpgInv,
       quests: rpgQuests,
     },
+    turnHashes: normalizeDictionary(raw.turnHashes),
     undoLog: safeUndoLog,
     indexMeta: {
       ...indexMeta,
@@ -388,7 +436,8 @@ export function applyFactUpdate(ledger, rawFact, turn) {
 
   if (!subject || !predicate || (!object && !rawFact.retract)) return null;
 
-  const activeIdx = ledger.facts.findIndex((f) => (
+  // Match ALL currently active facts for the canonical (subject, predicate, target) key so post-alias duplicates never coexist
+  const matchingActive = ledger.facts.filter((f) => (
     f.validUntilTurn === null
     && resolveCanonicalName(ledger.aliases, f.subject) === subject
     && f.predicate === predicate
@@ -396,16 +445,16 @@ export function applyFactUpdate(ledger, rawFact, turn) {
   ));
 
   if (rawFact.retract) {
-    if (activeIdx >= 0) {
-      ledger.facts[activeIdx].validUntilTurn = turn;
+    if (matchingActive.length > 0) {
+      for (const f of matchingActive) f.validUntilTurn = turn;
       ledger.indexMeta.dirty = true;
-      return ledger.facts[activeIdx];
+      return matchingActive[matchingActive.length - 1];
     }
     return null;
   }
 
-  if (activeIdx >= 0) {
-    const existing = ledger.facts[activeIdx];
+  if (matchingActive.length === 1) {
+    const existing = matchingActive[0];
     if (existing.object === object && (existing.trend || null) === trend) {
       return existing;
     }
@@ -413,10 +462,12 @@ export function applyFactUpdate(ledger, rawFact, turn) {
 
   const newId = allocId(ledger, 'fact');
   let previousId = null;
-  if (activeIdx >= 0) {
-    ledger.facts[activeIdx].validUntilTurn = turn;
-    ledger.facts[activeIdx].supersededBy = newId;
-    previousId = ledger.facts[activeIdx].id;
+  if (matchingActive.length > 0) {
+    for (const f of matchingActive) {
+      f.validUntilTurn = turn;
+      f.supersededBy = newId;
+    }
+    previousId = matchingActive[matchingActive.length - 1].id;
   }
 
   const created = {
@@ -541,7 +592,7 @@ export function applyExtractionBatch(ledger, extraction, {
     rpg: cloneJson(ledger.rpg),
   };
 
-  if (Array.isArray(extraction?.aliases)) {
+  if (!isHistoricalRepair && Array.isArray(extraction?.aliases)) {
     for (const pair of extraction.aliases) {
       if (pair?.alias && pair?.canonical) {
         registerAlias(ledger, pair.alias, pair.canonical, { protectedNames });
@@ -670,8 +721,7 @@ export function applyExtractionBatch(ledger, extraction, {
   }
 
   if (isMidRangeRepair && endTurn <= prevWatermark) {
-    // Mid-history repair: avoid pushing out-of-order endTurn onto sequential tail undoLog
-    ledger.indexMeta.rebuild = true;
+    // Mid-history repair: keep incremental sync (orphan deletion + fingerprint diff) without wiping entire archive
   } else {
     ledger.undoLog.push({
       prevLastExtractedTurn: prevWatermark,
@@ -692,12 +742,16 @@ export function applyExtractionBatch(ledger, extraction, {
 /**
  * Rolls ledger back to targetTurn (0-based floor index; -1 clears back to initial state).
  * Used automatically when messages are deleted or swiped above lastExtractedTurn.
+ * Pass `{ preservePinned: true }` during rescan tail-replay so user-pinned entries survive.
  */
-export function rollbackLedgerToTurn(ledger, targetTurn) {
-  const impactedEpisodes = ledger.episodes.filter((ep) => ep.startTurn > targetTurn || ep.endTurn > targetTurn);
-  const impactedFacts = ledger.facts.filter((f) => f.validFromTurn > targetTurn);
+export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = false } = {}) {
+  const shouldKeepEp = (ep, cut) => ep.endTurn <= cut || (preservePinned && ep.pinned);
+  const shouldKeepFact = (fact, cut) => fact.validFromTurn <= cut || (preservePinned && fact.pinned);
+
   const impactedFrames = ledger.undoLog.filter((frame) => frame.endTurn > targetTurn);
-  if (targetTurn >= ledger.lastExtractedTurn && !impactedEpisodes.length && !impactedFacts.length && !impactedFrames.length) {
+  const hasImpactedEp = ledger.episodes.some((ep) => !shouldKeepEp(ep, targetTurn));
+  const hasImpactedFact = ledger.facts.some((f) => !shouldKeepFact(f, targetTurn));
+  if (targetTurn >= ledger.lastExtractedTurn && !hasImpactedEp && !hasImpactedFact && !impactedFrames.length) {
     return { rolledBack: false, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
   }
 
@@ -711,16 +765,33 @@ export function rollbackLedgerToTurn(ledger, targetTurn) {
   const missingCheckpoint = ledger.lastExtractedTurn > targetTurn && (
     restoredSnapshot ? newLastTurn > targetTurn : !ledger.undoLog.length
   );
+
+  const removedEpisodeIds = [];
+  const removedFactIds = [];
+  const filterByCut = (cut) => {
+    const keptEps = [];
+    for (const ep of ledger.episodes) {
+      if (shouldKeepEp(ep, cut)) keptEps.push(ep);
+      else removedEpisodeIds.push(ep.id);
+    }
+    ledger.episodes = keptEps;
+
+    const keptFacts = [];
+    for (const fact of ledger.facts) {
+      if (shouldKeepFact(fact, cut)) keptFacts.push(fact);
+      else removedFactIds.push(fact.id);
+    }
+    ledger.facts = keptFacts;
+  };
+
   if (!missingCheckpoint && restoredSnapshot) {
-    ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= newLastTurn);
-    ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= newLastTurn);
+    filterByCut(newLastTurn);
     ledger.scene = cloneJson(restoredSnapshot.scene);
     ledger.aliases = cloneJson(restoredSnapshot.aliases);
     ledger.dossiers = cloneJson(restoredSnapshot.dossiers);
     ledger.rpg = cloneJson(restoredSnapshot.rpg);
   } else if (targetTurn < 0) {
-    ledger.episodes = [];
-    ledger.facts = [];
+    filterByCut(-1);
     ledger.scene = createEmptySceneState();
     ledger.aliases = {};
     ledger.dossiers = {};
@@ -729,18 +800,31 @@ export function rollbackLedgerToTurn(ledger, targetTurn) {
     ledger.undoLog = [];
   } else {
     // Even if >60-batch undoLog evicted the scene/RPG checkpoint, preserve all valid historical episodes & facts <= targetTurn!
-    ledger.episodes = ledger.episodes.filter((ep) => ep.endTurn <= targetTurn);
-    ledger.facts = ledger.facts.filter((fact) => fact.validFromTurn <= targetTurn);
+    filterByCut(targetTurn);
     if (missingCheckpoint) {
       ledger.scene = createEmptySceneState();
       ledger.rpg = createEmptyRpgState();
+      // Drop dossiers stamped from rolled-back future turns
+      for (const [k, d] of Object.entries(ledger.dossiers || {})) {
+        if (Number.isInteger(d?.updatedAtTurn) && d.updatedAtTurn > targetTurn) {
+          delete ledger.dossiers[k];
+        }
+      }
       ledger.undoLog = [];
       newLastTurn = (ledger.episodes.length > 0 || ledger.facts.length > 0) ? targetTurn : -1;
     }
   }
 
-  // Reopen hooks that were resolved in rolled-back future batches
+  // Prune turnHashes beyond effective cut
   const effectiveCut = newLastTurn;
+  if (ledger.turnHashes && typeof ledger.turnHashes === 'object') {
+    for (const k of Object.keys(ledger.turnHashes)) {
+      const t = Number(k);
+      if (Number.isInteger(t) && t > effectiveCut) delete ledger.turnHashes[k];
+    }
+  }
+
+  // Reopen hooks that were resolved in rolled-back future batches
   for (const ep of ledger.episodes) {
     if (ep.hookResolved && Number.isInteger(ep.hookResolvedAtTurn) && ep.hookResolvedAtTurn > effectiveCut) {
       ep.hookResolved = false;
@@ -758,11 +842,10 @@ export function rollbackLedgerToTurn(ledger, targetTurn) {
   }
   ledger.lastExtractedTurn = newLastTurn;
   ledger.indexMeta.dirty = true;
-  ledger.indexMeta.rebuild = true;
   return {
     rolledBack: true,
-    removedEpisodeIds: impactedEpisodes.map((ep) => ep.id),
-    removedFactIds: impactedFacts.map((fact) => fact.id),
+    removedEpisodeIds,
+    removedFactIds,
     reopenedFactIds,
   };
 }

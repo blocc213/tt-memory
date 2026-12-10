@@ -41,27 +41,35 @@ export function resolveEffectiveSubApi(subCfg, ...fallbacks) {
   const cfg = { ...(subCfg || {}) };
   const explicitUrl = String(cfg.baseUrl ?? '').trim();
   const explicitKey = String(cfg.apiKey ?? '').trim();
+  const subFormat = cfg.format || 'openai';
   let baseUrl = explicitUrl;
   let apiKey = explicitKey;
-  const subFormat = cfg.format || 'openai';
 
-  for (const fb of fallbacks) {
-    if (!fb || typeof fb !== 'object' || fb.source === 'st_current') continue;
-    const fbUrl = String(fb.baseUrl ?? '').trim();
-    const fbKey = String(fb.apiKey ?? '').trim();
-    const fbFormat = fb.format || 'openai';
-
-    if (!baseUrl && fbUrl) {
-      baseUrl = fbUrl;
-      if (!apiKey && fbKey) apiKey = fbKey;
-      continue;
+  // Step 1: resolve destination URL first so key inheritance always validates against the final effective origin
+  if (!baseUrl) {
+    for (const fb of fallbacks) {
+      if (!fb || typeof fb !== 'object' || fb.source === 'st_current') continue;
+      const fbUrl = String(fb.baseUrl ?? '').trim();
+      if (fbUrl) {
+        baseUrl = fbUrl;
+        break;
+      }
     }
-    // Only inherit credentials when no custom URL was specified or origins match identically
-    if (!apiKey && fbKey) {
-      if (!explicitUrl && !baseUrl) {
+  }
+
+  // Step 2: inherit API key only from a fallback whose effective origin (including protocol default) matches destination
+  if (!apiKey) {
+    const destOrigin = getUrlOriginKey(baseUrl, subFormat);
+    for (const fb of fallbacks) {
+      if (!fb || typeof fb !== 'object' || fb.source === 'st_current') continue;
+      const fbUrl = String(fb.baseUrl ?? '').trim();
+      const fbKey = String(fb.apiKey ?? '').trim();
+      const fbFormat = fb.format || 'openai';
+      if (!fbKey) continue;
+      const fbOrigin = getUrlOriginKey(fbUrl, fbFormat);
+      if (fbOrigin === destOrigin) {
         apiKey = fbKey;
-      } else if (baseUrl && fbUrl && getUrlOriginKey(baseUrl, subFormat) === getUrlOriginKey(fbUrl, fbFormat)) {
-        apiKey = fbKey;
+        break;
       }
     }
   }
@@ -85,11 +93,16 @@ function parseOpenAiSseFallback(rawText) {
   let reasoning = '';
   let finishReason = null;
   let sawChunk = false;
+  let sawDone = false;
   for (const rawLine of src.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line.startsWith('data:')) continue;
     const payload = line.slice(5).trim();
-    if (!payload || payload === '[DONE]') continue;
+    if (!payload) continue;
+    if (payload === '[DONE]') {
+      sawDone = true;
+      continue;
+    }
     let chunk;
     try {
       chunk = JSON.parse(payload);
@@ -108,7 +121,7 @@ function parseOpenAiSseFallback(rawText) {
     else if (typeof delta?.reasoning === 'string') reasoning += delta.reasoning;
     if (choice?.finish_reason) finishReason = choice.finish_reason;
   }
-  if (!sawChunk) return null;
+  if (!sawChunk || (!sawDone && !finishReason)) return null;
   return {
     choices: [{
       finish_reason: finishReason,
@@ -233,7 +246,7 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
       if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         guards.push(new Promise((_, reject) => {
           timer = setTimeout(() => {
-            try { ctx.stopGeneration?.(); } catch { /* ignore */ }
+            // Do not call global ctx.stopGeneration() here because it could abort an unrelated user RP reply
             reject(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`));
           }, timeoutMs);
         }));
@@ -353,13 +366,13 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
-  const sendOpenAiRequest = (withMaxTokensCap) => {
+  const sendOpenAiRequest = ({ cap = maxTokens, useCompletionTokensParam = false, omitTemperature = false } = {}) => {
     const reqBody = {
       model,
       messages,
-      temperature,
       stream: false,
-      ...(withMaxTokensCap ? { max_tokens: maxTokens } : {}),
+      ...(!omitTemperature ? { temperature } : {}),
+      ...(cap > 0 ? (useCompletionTokensParam ? { max_completion_tokens: cap } : { max_tokens: cap }) : {}),
     };
     return fetchJsonWithTimeout(endpoint, {
       method: 'POST',
@@ -368,16 +381,41 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
     }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
   };
 
-  let data = await sendOpenAiRequest(true);
+  let usedCompletionParam = false;
+  let omittedTemp = false;
+  let data;
+  try {
+    data = await sendOpenAiRequest({ cap: maxTokens });
+  } catch (err) {
+    // OpenAI o1/o3/o4/gpt-5 reasoning models return HTTP 400 on max_tokens or temperature
+    const status = Number(err?.httpStatus) || Number(String(err?.message || '').match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
+    if (status === 400 && /max_tokens|max_completion_tokens|temperature/i.test(String(err?.message || ''))) {
+      usedCompletionParam = /max_tokens|max_completion_tokens/i.test(String(err?.message || ''));
+      omittedTemp = /temperature/i.test(String(err?.message || '')) || usedCompletionParam;
+      data = await sendOpenAiRequest({
+        cap: maxTokens,
+        useCompletionTokensParam: usedCompletionParam,
+        omitTemperature: omittedTemp,
+      });
+    } else {
+      throw err;
+    }
+  }
+
   let choice = data?.choices?.[0];
   let content = extractOpenAiContentText(choice?.message?.content).trim();
   let hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
   let finishReason = String(choice?.finish_reason || '');
 
-  // Reasoning/thinking models (e.g. DeepSeek 4.1 / R1 / Qwen3 Thinking) share max_tokens with CoT.
-  // If thinking exhausted max_tokens leaving empty content, retry once uncapped so upstream uses its native limit.
+  // Reasoning/thinking models (e.g. DeepSeek 4.1 / R1 / Qwen3 Thinking) share output cap with CoT.
+  // If thinking exhausted the cap leaving empty content, retry once with a 2x bounded cap (up to 32768).
   if (!content && hasReasoning && finishReason === 'length') {
-    data = await sendOpenAiRequest(false);
+    const expandedCap = Math.min(32768, Math.max(maxTokens * 2, 16384));
+    data = await sendOpenAiRequest({
+      cap: expandedCap,
+      useCompletionTokensParam: usedCompletionParam,
+      omitTemperature: omittedTemp,
+    });
     choice = data?.choices?.[0];
     content = extractOpenAiContentText(choice?.message?.content).trim();
     hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);

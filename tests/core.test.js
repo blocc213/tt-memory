@@ -182,7 +182,8 @@ test('rollback discards an entire affected batch and rebuilds stale graph indexe
   assert.equal(ledger.episodes.length, 0);
   assert.equal(ledger.facts.length, 0);
   assert.equal(ledger.lastExtractedTurn, -1);
-  assert.equal(ledger.indexMeta.rebuild, true);
+  assert.equal(ledger.indexMeta.dirty, true);
+  assert.equal(ledger.indexMeta.rebuild, false);
 });
 
 test('rollback handles future manual memories and clears state when checkpoints expired', () => {
@@ -200,7 +201,8 @@ test('rollback handles future manual memories and clears state when checkpoints 
   rollbackLedgerToTurn(aged, 1);
   assert.equal(aged.lastExtractedTurn, -1);
   assert.equal(aged.scene.timeAndPlace, '');
-  assert.equal(aged.indexMeta.rebuild, true);
+  assert.equal(aged.indexMeta.dirty, true);
+  assert.equal(aged.indexMeta.rebuild, false);
 });
 
 test('legacy backfill includeHidden extracts and adopts floors hidden by old plugins while ignoring tool artifacts', () => {

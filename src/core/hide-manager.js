@@ -4,6 +4,7 @@
 
 export const OWNED_HIDE_FLAG = 'tt_memory_hidden';
 export const ADOPTED_HIDE_FLAG = 'tt_memory_adopted';
+export const USER_VISIBLE_FLAG = 'tt_memory_user_visible';
 
 export function isSystemArtifactMessage(message) {
   if (!message || typeof message !== 'object') return true;
@@ -87,8 +88,17 @@ export function reconcileAutoHide(chat, {
     const msg = chat[i];
     if (!msg || typeof msg !== 'object') continue;
 
-    // Sacred rule: never touch system/tool artifacts or floors manually hidden by the user
+    // Sacred rule: never touch system/tool artifacts or floors manually hidden/unhidden by the user
     if (isSystemArtifactMessage(msg) || isUserManuallyHidden(msg)) continue;
+    if (msg[OWNED_HIDE_FLAG] === true && msg.is_system !== true) {
+      // User manually unhid an auto-hidden floor in ST: respect their override instead of fighting it!
+      delete msg[OWNED_HIDE_FLAG];
+      delete msg[ADOPTED_HIDE_FLAG];
+      msg[USER_VISIBLE_FLAG] = true;
+      changedCount++;
+      continue;
+    }
+    if (msg[USER_VISIBLE_FLAG] === true) continue;
 
     const shouldHide = enabled && i <= hideThroughTurn;
     if (shouldHide) {
@@ -131,6 +141,7 @@ export function releaseAllManagedHideFlags(chat) {
   let releasedAdopted = 0;
   for (const msg of chat) {
     if (!msg || typeof msg !== 'object') continue;
+    if (msg[USER_VISIBLE_FLAG] === true) delete msg[USER_VISIBLE_FLAG];
     if (msg[ADOPTED_HIDE_FLAG] === true) {
       delete msg[OWNED_HIDE_FLAG];
       delete msg[ADOPTED_HIDE_FLAG];

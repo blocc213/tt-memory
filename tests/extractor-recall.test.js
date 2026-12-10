@@ -25,6 +25,7 @@ import {
   applyExtractionBatch,
   createEmptyLedger,
   mergeGlobalSettings,
+  rollbackLedgerToTurn,
 } from '../src/core/state.js';
 import { TriviumMemoryGraph } from '../src/host/tt-host.js';
 import {
@@ -606,7 +607,9 @@ test('coordinator deduplicates concurrent recall and invalidation prevents stale
   release({ hits: [] });
   assert.equal(await stale, null);
   assert.equal(coordinator.lastCommit, null);
-  assert.equal(injections.length, 2);
+  // Stale recall must clear prompt ('') instead of leaving previous turn's memory text behind
+  assert.equal(injections.filter((t) => t !== '').length, 2);
+  assert.equal(injections.at(-1), '');
 });
 
 test('older out-of-order recalls cannot replace the newest committed turn', async () => {
@@ -1179,9 +1182,11 @@ test('v1.1.1 extraction & alias hardening: strips CoT/OOC/HTML, blocks alias inv
   assert.equal(cleaned.includes('新增对话楼层'), false);
   assert.match(cleaned, /她递过一杯热茶/);
 
-  // 2. parseExtractionResponse ignores null/empty floor values and rejects array scene
+  // 2. parseExtractionResponse ignores null/empty floor values and strictly rejects wrong-typed scene/root array
+  assert.throws(() => parseExtractionResponse('[{"episodes":[]}]', { startTurn: 5, endTurn: 7 }), /不是有效对象/);
+  assert.throws(() => parseExtractionResponse(JSON.stringify({ scene: ['bad'], episodes: [] }), { startTurn: 5, endTurn: 7 }), /scene 字段类型异常/);
   const parsed = parseExtractionResponse(JSON.stringify({
-    scene: ['bad'],
+    scene: null,
     episodes: [{ title: '喝茶', summary: '递过热茶', startFloor: null, endFloor: '' }],
   }), { startTurn: 5, endTurn: 7 });
   assert.equal(parsed.scene, null);
@@ -1269,7 +1274,7 @@ test('v1.1.2 DeepSeek/reasoning compatibility: auto-migrates legacy 2800 maxToke
     assert.equal(out, '{"episodes":[]}');
     assert.equal(sentBodies.length, 2);
     assert.equal(sentBodies[0].max_tokens, 8192);
-    assert.equal('max_tokens' in sentBodies[1], false);
+    assert.equal(sentBodies[1].max_tokens, 16384);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -1307,4 +1312,86 @@ test('v1.1.2 DeepSeek/reasoning compatibility: auto-migrates legacy 2800 maxToke
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test('v1.1.3 cross-audit backend hardening: cross-protocol key isolation, o3 400 retry, skipped-batch undo frame, manual unhide preservation & macro escaping', async () => {
+  // 1. Gemini embedding with blank URL must NEVER inherit an OpenAI default-origin key
+  const gemEmb = resolveEffectiveSubApi(
+    { format: 'gemini', baseUrl: '', apiKey: '' },
+    { format: 'openai', baseUrl: '', apiKey: 'sk-openai-only' },
+  );
+  assert.equal(gemEmb.apiKey, '');
+
+  // 2. OpenAI o3/gpt-5 HTTP 400 on max_tokens/temperature retries once with max_completion_tokens & no temperature
+  const origFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (_u, init) => {
+    const body = JSON.parse(init.body);
+    seen.push(body);
+    if (seen.length === 1) {
+      return new Response(JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens'." } }), { status: 400 });
+    }
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] }), { status: 200 });
+  };
+  try {
+    const out = await callLogisticsLlm(
+      [{ role: 'user', content: 'hi' }],
+      { format: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', model: 'o3-mini', useTtProxy: false },
+    );
+    assert.equal(out, '{"ok":true}');
+    assert.equal(seen[1].max_completion_tokens, 8192);
+    assert.equal('max_tokens' in seen[1], false);
+    assert.equal('temperature' in seen[1], false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Skipped all-OOC batch still pushes an undo frame so rollback preserves earlier scene/RPG
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, { scene: { timeAndPlace: '客栈' }, episodes: [{ summary: '初遇', startTurn: 0, endTurn: 1 }] }, { startTurn: 0, endTurn: 1 });
+  const skipChat = [
+    { is_user: true, mes: '你好' },
+    { is_user: false, mes: '你好' },
+    { is_user: true, mes: '<think>纯思考</think>' },
+    { is_user: false, mes: '（OOC: 测试）' },
+  ];
+  const skipRes = await extractRangeIntoLedger({
+    ledger,
+    chat: skipChat,
+    startTurn: 2,
+    endTurn: 3,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+  assert.equal(skipRes.skipped, true);
+  assert.equal(ledger.undoLog.length, 2);
+  const rb = rollbackLedgerToTurn(ledger, 2);
+  assert.equal(rb.rolledBack, true);
+  assert.equal(ledger.scene.timeAndPlace, '客栈');
+
+  // 4. Auto-hide respects user manually unhiding an archived floor
+  const { reconcileAutoHide, OWNED_HIDE_FLAG, USER_VISIBLE_FLAG } = await import('../src/core/hide-manager.js');
+  const hideChat = Array.from({ length: 10 }, () => ({ mes: '剧情', is_system: false }));
+  reconcileAutoHide(hideChat, { enabled: true, lastExtractedTurn: 9, keepVisibleTurns: 4 });
+  assert.equal(hideChat[0].is_system, true);
+  assert.equal(hideChat[0][OWNED_HIDE_FLAG], true);
+  // User manually unhides floor 0 in ST UI
+  hideChat[0].is_system = false;
+  reconcileAutoHide(hideChat, { enabled: true, lastExtractedTurn: 9, keepVisibleTurns: 4 });
+  assert.equal(hideChat[0].is_system, false);
+  assert.equal(hideChat[0][USER_VISIBLE_FLAG], true);
+
+  // 5. Macro escaping neutralizes {{...}} inside injected memory text
+  const { assembleMemoryInjection } = await import('../src/core/prompt-assembler.js');
+  const macroLedger = createEmptyLedger('story');
+  applyExtractionBatch(macroLedger, {
+    episodes: [{ title: '密信', summary: '信纸上写着 {{setvar::gold::999}}', startTurn: 0, endTurn: 0 }],
+  }, { startTurn: 0, endTurn: 0 });
+  const injected = assembleMemoryInjection({
+    ledger: macroLedger,
+    recalledEpisodes: macroLedger.episodes,
+    currentTurn: 0,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+  });
+  assert.equal(injected.text.includes('{{setvar'), false);
+  assert.equal(injected.text.includes('{\u200b{setvar'), true);
 });

@@ -37,6 +37,9 @@ export function extractJsonObjectString(rawText) {
   const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch) cleaned = fenceMatch[1].trim();
 
+  if (/^\[\s*[\{"\d\-\[\]tfn]/.test(cleaned)) {
+    throw new Error('后勤模型返回的 JSON 不是有效对象');
+  }
   const firstBrace = cleaned.indexOf('{');
   if (firstBrace < 0) {
     throw new Error('后勤模型输出中未找到 JSON 对象');
@@ -143,6 +146,11 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
       throw new Error(`后勤模型返回的 ${arrKey} 字段类型异常`);
     }
   }
+  for (const objKey of ['scene', 'rpgPatch']) {
+    if (Object.hasOwn(parsed, objKey) && parsed[objKey] !== null && (typeof parsed[objKey] !== 'object' || Array.isArray(parsed[objKey]))) {
+      throw new Error(`后勤模型返回的 ${objKey} 字段类型异常`);
+    }
+  }
 
   // Convert 1-based #floor numbers from prompt into 0-based turn indices (ignore null/empty so Number(null) never becomes 0)
   const parseFloorOpt = (v) => {
@@ -185,6 +193,7 @@ export function buildExtractionMessages(ledger, chatSlice, {
   userName = '玩家',
   charName = '角色',
   cardBrief = '',
+  isMidRangeRepair = false,
 }) {
   const isRpg = ledger.mode === 'rpg';
   const sliceText = chatSlice
@@ -239,8 +248,8 @@ export function buildExtractionMessages(ledger, chatSlice, {
     .map(([a, c]) => `${a}=${c}`)
     .join('，');
 
-  const rpgContext = isRpg
-    ? `\n<当前RPG状态面板>\n${JSON.stringify(ledger.rpg)}\n${!ledger.rpg.initialized && cardBrief ? `角色卡初始设定参考：${cardBrief.slice(0, 800)}` : ''}\n</当前RPG状态面板>`
+  const rpgContext = (isRpg && !isMidRangeRepair)
+    ? `\n<当前RPG状态面板>\n${JSON.stringify(ledger.rpg).slice(0, 2400)}\n${!ledger.rpg.initialized && cardBrief ? `角色卡初始设定参考：${cardBrief.slice(0, 800)}` : ''}\n</当前RPG状态面板>`
     : '';
 
   const rpgSchemaInstruction = isRpg
@@ -268,10 +277,14 @@ export function buildExtractionMessages(ledger, chatSlice, {
 5. 【宁缺毋滥，无变化必须留空】所有数组（aliases/dossiers/facts/episodes/resolvedHooks）没有明确原文依据时必须返回 []！facts 只记本批次新增或改变的明确事实/关系；关系事实填 isRelation: true 与 target，仅在原文体现明确态度变化时填 trend（破裂|敌视|戒备|陌生|缓和|信赖|亲密|生死相托），否则填 null。
 6. 【现场快照实事求是】scene 仅反映截至 #${endTurn + 1} 楼原文明确呈现的时间地点、在场人物及可见衣着/状态（attire 仅写服饰、饰品、手持物等可见元素，不写气场气质，未提及留空，已离场者移出 presentRoster；无变化时 scene 可为 null）。${isRpg ? '\n7. 【RPG数值结算】当前为 RPG/养成模式，请在 rpgPatch 中按世界观结算本批次原文明确变动的属性、资源、物品增减与任务进展（未开启过面板时请根据剧情与设定初始化核心字段；无变动时 rpgPatch 返回 null）。' : ''}`;
 
+  const sceneLine = isMidRangeRepair
+    ? '当前现场快照：（历史区间重扫模式，忽略最新现场）'
+    : `当前现场快照：${JSON.stringify(ledger.scene).slice(0, 1600)}`;
+
   const userPrompt = `<已知参考上下文>
 主角固定标准名：${userName} | 主要角色固定标准名：${charName}
-已知别名映射：${aliasPairs || '暂无'}
-当前现场快照：${JSON.stringify(ledger.scene)}
+已知别名映射：${isMidRangeRepair ? '（历史区间重扫，不参考后续别名）' : (aliasPairs || '暂无')}
+${sceneLine}
 相关人物现行事实与关系：
 ${referenceFacts.length ? referenceFacts.join('\n') : '暂无'}
 未回收伏笔清单（仅当本批次原文已明确解决/揭晓时，把对应 ep-ID 填入 resolvedHooks）：
@@ -387,7 +400,8 @@ export async function extractRangeIntoLedger({
     .filter(({ msg }) => cleanSourceMessageText(msg?.mes).length > 0);
   if (slice.length === 0) {
     if (!isMidRangeRepair) {
-      ledger.lastExtractedTurn = Math.max(ledger.lastExtractedTurn, endTurn);
+      // Push a real undo frame even for empty/OOC skipped batches so rollback never sees a missing-checkpoint gap
+      applyExtractionBatch(ledger, {}, { startTurn, endTurn, isMidRangeRepair: false });
     }
     return { skipped: true, eligibleCount: 0, episodesCount: 0, factsCount: 0 };
   }
@@ -403,6 +417,7 @@ export async function extractRangeIntoLedger({
     userName,
     charName,
     cardBrief,
+    isMidRangeRepair,
   });
 
   const maxAttempts = 2;
@@ -455,6 +470,7 @@ export async function extractRangeIntoLedger({
         if ([...alias].length < 2) return false;
         if (protectedSet.has(alias) || existingCanonicals.has(alias)) return false;
         if (!cleanedSliceText.includes(alias)) return false;
+        if (!protectedSet.has(canonical) && !existingCanonicals.has(canonical) && !cleanedSliceText.includes(canonical)) return false;
         return true;
       });
     }

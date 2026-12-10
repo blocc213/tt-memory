@@ -332,13 +332,29 @@ export class TriviumMemoryGraph {
         })
         : []);
     const aliasesFingerprint = JSON.stringify(ledger.aliases);
-    if (ledger.indexMeta.schemaVer !== 2
-      || ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint
-      || Object.keys(ledger.indexMeta.nodeMap).some((key) => key.startsWith('fact:')
-        && !ledger.facts.some((f) => key === `fact:${f.id}`))) {
+    if (ledger.indexMeta.schemaVer !== 2) {
       ledger.indexMeta.rebuild = true;
+    } else if (ledger.indexMeta.aliasesFingerprint && ledger.indexMeta.aliasesFingerprint !== aliasesFingerprint) {
+      // Incrementally invalidate only episodes/facts referencing changed alias keys (no full-archive re-embed!)
+      let prevAliases = {};
+      try { prevAliases = JSON.parse(ledger.indexMeta.aliasesFingerprint); } catch { prevAliases = {}; }
+      const changedKeys = new Set([
+        ...Object.keys(prevAliases),
+        ...Object.keys(ledger.aliases || {}),
+      ].filter((k) => prevAliases[k] !== ledger.aliases?.[k]));
+      if (changedKeys.size > 0) {
+        const fps = ledger.indexMeta.fingerprints ||= {};
+        for (const ep of ledger.episodes) {
+          if ((ep.entities || []).some((e) => changedKeys.has(e))) delete fps[`ep:${ep.id}`];
+        }
+        for (const f of ledger.facts) {
+          if (changedKeys.has(f.subject) || (f.target && changedKeys.has(f.target))) delete fps[`fact:${f.id}`];
+        }
+      }
+      ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     }
-    if (needsFullRebuild || ledger.indexMeta.rebuild) {
+    const didFullRebuild = Boolean(needsFullRebuild || ledger.indexMeta.rebuild);
+    if (didFullRebuild) {
       options.signal?.throwIfAborted();
       ledger.indexMeta.rebuild = true;
       const result = await db.query('MATCH (n) RETURN n');
@@ -381,8 +397,14 @@ export class TriviumMemoryGraph {
       for (const c of rawChunks) desiredKeys.add(c.key);
     }
 
-    // Delete nodes removed by rollback or manual deletion
+    // Delete nodes removed by rollback or manual deletion (skip unloaded null chat floors so history isn't wiped)
     for (const [key, nodeId] of Object.entries(ledger.indexMeta.nodeMap)) {
+      if (key.startsWith('chk:')) {
+        const turnIdx = Number(key.split(':')[1]);
+        if (Array.isArray(options.chat) && Number.isInteger(turnIdx) && turnIdx >= 0 && turnIdx < options.chat.length && options.chat[turnIdx] == null) {
+          continue;
+        }
+      }
       const isManagedRecord = key.startsWith('ep:')
         || key.startsWith('fact:')
         || (rawChunks !== null && key.startsWith('chk:'));
@@ -501,7 +523,7 @@ export class TriviumMemoryGraph {
         }
       }
 
-      if (indexedAnyText || deletedAny || needsFullRebuild || ledger.indexMeta.rebuild) {
+      if (indexedAnyText || deletedAny || didFullRebuild || ledger.indexMeta.rebuild) {
         await db.buildTextIndex();
       } else {
         await db.flush();
@@ -669,22 +691,29 @@ export class TriviumMemoryGraph {
 
       await finalizeEdgesAndTextIndex();
     } catch (err) {
-      if (err?.isEmbedFailure) {
-        // Persist completed batches cleanly so incremental "补齐缺漏" never re-bills already embedded records!
+      if (err?.isEmbedFailure || options.signal?.aborted) {
+        // Persist completed batches cleanly so incremental repair/cancel never re-bills already embedded records!
         ledger.indexMeta.dirty = true;
         ledger.indexMeta.rebuild = false;
         ledger.indexMeta.schemaVer = 2;
         ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
-        await finalizeEdgesAndTextIndex();
+        try { await finalizeEdgesAndTextIndex(); } catch { /* ignore finalize error on abort */ }
         err.partialIndexMeta = ledger.indexMeta;
         err.partialDb = db;
       }
       throw err;
     }
 
+    const unloadedChunkFps = rawChunks !== null && Array.isArray(options.chat)
+      ? Object.entries(fingerprints).filter(([k]) => {
+        if (!k.startsWith('chk:')) return false;
+        const t = Number(k.split(':')[1]);
+        return Number.isInteger(t) && t >= 0 && t < options.chat.length && options.chat[t] == null;
+      })
+      : [];
     const preservedChunkFps = rawChunks === null
       ? Object.entries(fingerprints).filter(([k]) => k.startsWith('chk:'))
-      : rawChunks.map((c) => [c.key, c.hash]);
+      : [...unloadedChunkFps, ...rawChunks.map((c) => [c.key, c.hash])];
 
     ledger.indexMeta.fingerprints = Object.fromEntries([
       ...preservedChunkFps,

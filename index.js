@@ -30,6 +30,7 @@ import {
   getEffectiveKeepVisible,
   mergeGlobalSettings,
   normalizeLedger,
+  resolveCanonicalName,
   rollbackLedgerToTurn,
 } from './src/core/state.js';
 import {
@@ -327,45 +328,53 @@ class TtMemoryController {
   async init() {
     if (this.initialized) return;
     this.initialized = true;
-    this.tt = await waitForTauriTavern();
-    this.graph = new TriviumMemoryGraph(this.tt.api.db);
-    this.settings = await loadGlobalSettings();
+    try {
+      this.tt = await waitForTauriTavern();
+      this.graph = new TriviumMemoryGraph(this.tt.api.db);
+      this.settings = await loadGlobalSettings();
 
-    const ctx = getStContext();
-    const { eventSource, eventTypes } = ctx;
+      const ctx = getStContext();
+      const { eventSource, eventTypes } = ctx;
 
-    this.ui.mountMenuTriggers();
+      this.ui.mountMenuTriggers();
 
-    eventSource.on(eventTypes.CHAT_CHANGED, () => {
-      this.stopLegacyBackfill();
-      this.hydrateCurrentChat().catch((err) => console.error('[TT-Memory] CHAT_CHANGED error:', err));
-    });
+      if (!this.listenersBound) {
+        this.listenersBound = true;
+        eventSource.on(eventTypes.CHAT_CHANGED, () => {
+          this.stopLegacyBackfill();
+          this.hydrateCurrentChat().catch((err) => console.error('[TT-Memory] CHAT_CHANGED error:', err));
+        });
 
-    // Note: Recall runs once inside `onGenerateIntercept` AFTER ST appends the user's message
-    // (prefetching on GENERATION_AFTER_COMMANDS ran before append, causing duplicate API calls & RPM waste).
+        // Note: Recall runs once inside `onGenerateIntercept` AFTER ST appends the user's message
+        // (prefetching on GENERATION_AFTER_COMMANDS ran before append, causing duplicate API calls & RPM waste).
 
-    eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
-      this.scheduleAutoExtractIfNeeded();
-    });
+        eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
+          this.scheduleAutoExtractIfNeeded();
+        });
 
-    eventSource.on(eventTypes.MESSAGE_DELETED, (mesId) => {
-      this.recallCoordinator.invalidate();
-      this.setHostExtensionPrompt('');
-      this.ui.updateInputStatusBar?.();
-      const delTurn = Number.isInteger(Number(mesId)) ? Number(mesId) - 1 : null;
-      this.reconcileTimelineBounds(delTurn).catch((err) => console.error('[TT-Memory] MESSAGE_DELETED rollback error:', err));
-    });
+        eventSource.on(eventTypes.MESSAGE_DELETED, (mesId) => {
+          this.recallCoordinator.invalidate();
+          this.setHostExtensionPrompt('');
+          this.ui.updateInputStatusBar?.();
+          const delTurn = Number.isInteger(Number(mesId)) ? Number(mesId) - 1 : null;
+          this.reconcileTimelineBounds(delTurn).catch((err) => console.error('[TT-Memory] MESSAGE_DELETED rollback error:', err));
+        });
 
-    eventSource.on(eventTypes.MESSAGE_SWIPED, (mesId) => {
-      this.onMessageSwiped(mesId).catch((err) => console.error('[TT-Memory] MESSAGE_SWIPED error:', err));
-    });
+        eventSource.on(eventTypes.MESSAGE_SWIPED, (mesId) => {
+          this.onMessageSwiped(mesId).catch((err) => console.error('[TT-Memory] MESSAGE_SWIPED error:', err));
+        });
 
-    if (eventTypes.MESSAGE_EDITED) {
-      eventSource.on(eventTypes.MESSAGE_EDITED, (mesId) => {
-        this.onMessageEdited(mesId).catch((err) => console.error('[TT-Memory] MESSAGE_EDITED error:', err));
-      });
+        if (eventTypes.MESSAGE_EDITED) {
+          eventSource.on(eventTypes.MESSAGE_EDITED, (mesId) => {
+            this.onMessageEdited(mesId).catch((err) => console.error('[TT-Memory] MESSAGE_EDITED error:', err));
+          });
+        }
+      }
+      await this.hydrateCurrentChat();
+    } catch (err) {
+      this.initialized = false;
+      throw err;
     }
-    await this.hydrateCurrentChat();
   }
 
   async hydrateCurrentChat() {
@@ -417,16 +426,39 @@ class TtMemoryController {
 
     await this.reconcileTimelineBounds();
     if (epoch !== this.chatEpoch) return;
-    await this.syncGraphQuietly();
-    if (epoch !== this.chatEpoch) return;
+    if (this.settings.enabled) {
+      await this.syncGraphQuietly();
+      if (epoch !== this.chatEpoch) return;
+    }
     await this.applyAutoHideNow();
     this.ui.refreshIfOpen({ force: true });
   }
 
+  computeTurnContentHash(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    return fnv1aHex(`${msg.swipe_id ?? 0}|${msg.is_user ? 1 : 0}|${String(msg.mes ?? '')}`);
+  }
+
   async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true } = {}) {
     if (!this.ledger || !this.chatHandle) return;
+    const chat = this.getChatArray();
     const liveMax = this.getCurrentTurnIndex();
-    const maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
+    let maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
+    // Detect mid-chat single-message deletion or replacement by scanning persisted per-turn content hashes
+    const hashes = this.ledger.turnHashes;
+    if (hashes && typeof hashes === 'object' && this.ledger.lastExtractedTurn >= 0) {
+      const scanHi = Math.min(this.ledger.lastExtractedTurn, maxTurn);
+      for (let t = 0; t <= scanHi; t++) {
+        const expected = hashes[String(t)];
+        if (!expected) continue;
+        const msg = chat[t];
+        if (!msg) continue; // skip unloaded null history
+        if (this.computeTurnContentHash(msg) !== expected) {
+          maxTurn = Math.min(maxTurn, t - 1);
+          break;
+        }
+      }
+    }
     {
       const rb = rollbackLedgerToTurn(this.ledger, maxTurn);
       if (rb.rolledBack) {
@@ -763,6 +795,13 @@ class TtMemoryController {
       failedRange: failedRangeMeta,
     }, { epoch, stableId: expectedStableId });
 
+    // Capture content hashes BEFORE calling the LLM so mid-flight edits can never be stamped onto old summaries
+    const preBatchHashes = {};
+    for (let t = startTurn; t <= endTurn; t++) {
+      const h = this.computeTurnContentHash(chat[t]);
+      if (h) preBatchHashes[String(t)] = h;
+    }
+    const preApplySnapshot = JSON.stringify(ledger);
     let res;
     try {
       res = await extractRangeIntoLedger({
@@ -805,15 +844,34 @@ class TtMemoryController {
       throw err;
     }
 
-    if (res.abortedStale) {
+    if (res.abortedStale || !verifyStillCurrent()) {
+      if (this.ledger === ledger && this.chatEpoch === epoch && JSON.stringify(ledger) !== preApplySnapshot) {
+        this.ledger = JSON.parse(preApplySnapshot);
+      }
       if (this.syncHealth.state === 'running' || this.syncHealth.state === 'retrying') {
         this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedStableId });
       }
-      return res;
+      return { abortedStale: true };
     }
 
-    if (retireEpisodeIdsOnSuccess && retireEpisodeIdsOnSuccess.size > 0 && !res.skipped) {
-      const before = ledger.episodes.length;
+    // Stamp pre-extraction content hashes so future mid-chat deletions are caught accurately
+    ledger.turnHashes ||= {};
+    Object.assign(ledger.turnHashes, preBatchHashes);
+
+    if (retireEpisodeIdsOnSuccess && retireEpisodeIdsOnSuccess.size > 0 && !res.skipped && res.episodesCount > 0) {
+      // Preserve hook resolution timestamps from retired originals onto overlapping replacement episodes
+      const retiredOverlaps = ledger.episodes.filter((ep) => retireEpisodeIdsOnSuccess.has(ep.id) && ep.endTurn <= endTurn);
+      for (const createdEp of (res.applied?.createdEpisodes || [])) {
+        if (!createdEp.hook) continue;
+        const resolvedAt = retiredOverlaps
+          .filter((old) => old.hookResolved && Number.isInteger(old.hookResolvedAtTurn) && old.hookResolvedAtTurn > endTurn
+            && old.startTurn <= createdEp.endTurn && old.endTurn >= createdEp.startTurn)
+          .reduce((mx, old) => Math.max(mx, old.hookResolvedAtTurn), -1);
+        if (resolvedAt > endTurn) {
+          createdEp.hookResolved = true;
+          createdEp.hookResolvedAtTurn = resolvedAt;
+        }
+      }
       ledger.episodes = ledger.episodes.filter((ep) => {
         if (!retireEpisodeIdsOnSuccess.has(ep.id)) return true;
         if (ep.endTurn <= endTurn) {
@@ -822,17 +880,34 @@ class TtMemoryController {
         }
         return true;
       });
-      if (ledger.episodes.length !== before) {
-        ledger.indexMeta.rebuild = true;
+    }
+
+    try {
+      await this.persistLedger();
+    } catch (saveErr) {
+      // Canonical disk save failed: fully restore pre-apply ledger so live state never diverges from disk
+      if (this.ledger === ledger && this.chatEpoch === epoch) {
+        this.ledger = JSON.parse(preApplySnapshot);
       }
+      const humanMsg = explainApiError(saveErr, `保存归档 #${startTurn + 1}~#${endTurn + 1} 楼`);
+      this.setSyncHealth({
+        state: 'error',
+        scope: 'extract',
+        message: humanMsg,
+        rawError: String(saveErr?.message || saveErr),
+        failedRange: failedRangeMeta,
+      }, { epoch, stableId: expectedStableId, toastLevel: 'error' });
+      throw saveErr;
+    }
+
+    if (this.ledger === ledger && this.chatEpoch === epoch) {
+      await this.syncGraphQuietly();
     }
 
     let adoptedCount = 0;
     if (includeHidden && !res.skipped) {
       adoptedCount = adoptHiddenFloorsInRange(chat, startTurn, endTurn);
     }
-
-    await this.persistAndSyncGraph();
     if (this.ledger !== ledger || this.chatEpoch !== epoch) return { abortedStale: true };
     if (this.syncHealth.scope === 'extract') {
       this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch, stableId: expectedStableId });
@@ -899,7 +974,9 @@ class TtMemoryController {
       throw new Error(`当前归档进度已达末尾 (#${initialMax + 1}/#${initialMax + 1})。若之前漏扫或删了记忆，请点右侧「🗑️ 清空当前档记忆」后重扫，或使用下方「区间补扫」！`);
     }
 
+    if (this.rescanning) throw new Error('已有归档扫描任务正在进行，请稍候或先停止当前任务');
     this.stopLegacyBackfill();
+    this.rescanning = true;
     const controller = new AbortController();
     this.backfillAbort = controller;
     const expectedId = this.stableId;
@@ -911,6 +988,7 @@ class TtMemoryController {
     let totalAdopted = 0;
 
     try {
+      await this.extractQueue.catch(() => {});
       while (!controller.signal.aborted) {
         if (this.stableId !== expectedId || !this.ledger) throw new Error('聊天已切换');
         const maxTurn = this.getCurrentTurnIndex();
@@ -939,12 +1017,17 @@ class TtMemoryController {
       return { totalBatches, totalEligible, totalEpisodes, totalFacts };
     } finally {
       if (this.backfillAbort === controller) this.backfillAbort = null;
+      this.rescanning = false;
       if (this.stableId === expectedId && this.ledger) {
         const hiddenChanged = await this.applyAutoHideNow();
         if (totalAdopted > 0 && hiddenChanged === 0) {
           await getStContext().saveChat?.();
         }
         this.ui.refreshIfOpen();
+      }
+      if (this.autoExtractPending) {
+        this.autoExtractPending = false;
+        this.scheduleAutoExtractIfNeeded();
       }
     }
   }
@@ -971,6 +1054,7 @@ class TtMemoryController {
     const expectedId = this.stableId;
     const targetLedger = this.ledger;
 
+    if (this.rescanning) throw new Error('已有归档扫描任务正在进行，请稍候或先停止当前任务');
     this.stopLegacyBackfill();
     this.rescanning = true;
     try {
@@ -1025,7 +1109,7 @@ class TtMemoryController {
       const isFullTailReplay = rangeEnd >= targetLedger.lastExtractedTurn;
       const retireEpisodeIdsOnSuccess = new Set();
       if (isFullTailReplay) {
-        rollbackLedgerToTurn(targetLedger, rangeStart - 1);
+        rollbackLedgerToTurn(targetLedger, rangeStart - 1, { preservePinned: true });
         rangeStart = Math.max(0, targetLedger.lastExtractedTurn + 1);
       } else {
         for (const ep of targetLedger.episodes) {
@@ -1120,6 +1204,7 @@ class TtMemoryController {
 
     this.stopLegacyBackfill();
     this.cancelVectorSync();
+    this.rescanning = true;
     this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
     this.recallActivity = null;
     this.activeRecallToken = 0;
@@ -1143,53 +1228,68 @@ class TtMemoryController {
       fingerprints: {},
     };
 
-    // Persist clean ledger to targetHandle FIRST so disk & memory stay atomic even if chat switches mid-await
-    await saveChatLedger(targetHandle, fresh);
-
-    // Always purge secondary historical namespaces owned by targetSid (strictly gated by ownerPrefix)
-    const activeNs = this.graph?.resolveProfileInfo?.(targetSid, this.getEffectiveEmbeddingConfig())?.namespace || '';
-    const remainingNamespaces = activeNs ? [activeNs] : [];
-    for (const ns of usedNamespaces) {
-      if (!ns || ns === activeNs || !ns.startsWith(ownerPrefix)) continue;
-      try {
-        const oldDb = await this.graph?.dbApi?.open?.(ns);
-        const res = await oldDb?.query?.('MATCH (n) RETURN n');
-        if (res?.type === 'query' && Array.isArray(res.rows)) {
-          for (const row of res.rows) {
-            for (const value of Object.values(row)) {
-              if (value?.type === 'node') await oldDb.delete(value.value.id);
-            }
-          }
-          await oldDb.buildTextIndex?.();
-        }
-      } catch {
-        // Keep unpurged namespace recorded so a later reset can retry cleanup
-        remainingNamespaces.push(ns);
-      }
-    }
-    fresh.indexMeta.knownNamespaces = Array.from(new Set(remainingNamespaces));
-    try { await saveChatLedger(targetHandle, fresh); } catch { /* ignore */ }
-
-    if (this.chatEpoch !== resetEpoch || this.chatHandle !== targetHandle || this.stableId !== targetSid) {
-      throw new Error('清空期间聊天已切换：原存档记忆与历史索引已清除，如需恢复原存档隐藏楼层请切回该存档操作');
-    }
-
+    // Swap live state synchronously BEFORE any await so concurrent MESSAGE_RECEIVED/generation can never resurrect `prev`
     this.ledger = fresh;
     this.db = null;
     this.autoExtractPending = false;
     this.syncHealth = this.createIdleHealth();
     this.ui.updateHealthIndicator?.();
 
-    const releaseRes = releaseAllManagedHideFlags(targetChat);
-    if (releaseRes.changedCount > 0 || releaseRes.releasedAdopted > 0) {
-      await getStContext().saveChat?.();
-    }
+    try {
+      await this.extractQueue.catch(() => {});
+      // Persist clean ledger to targetHandle FIRST; restore `prev` if canonical save rejects so disk & live never diverge
+      try {
+        await saveChatLedger(targetHandle, fresh);
+      } catch (saveErr) {
+        if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
+          this.ledger = prev;
+        }
+        throw saveErr;
+      }
 
-    if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
-      await this.syncGraphQuietly();
-      this.ui.refreshIfOpen({ force: true });
+      // Always purge secondary historical namespaces owned by targetSid (strictly gated by ownerPrefix)
+      const activeNs = this.graph?.resolveProfileInfo?.(targetSid, this.getEffectiveEmbeddingConfig())?.namespace || '';
+      const remainingNamespaces = activeNs ? [activeNs] : [];
+      for (const ns of usedNamespaces) {
+        if (!ns || ns === activeNs || !ns.startsWith(ownerPrefix)) continue;
+        try {
+          const oldDb = await this.graph?.dbApi?.open?.(ns);
+          const res = await oldDb?.query?.('MATCH (n) RETURN n');
+          if (res?.type !== 'query' || !Array.isArray(res.rows)) {
+            remainingNamespaces.push(ns);
+            continue;
+          }
+          for (const row of res.rows) {
+            for (const value of Object.values(row)) {
+              if (value?.type === 'node') await oldDb.delete(value.value.id);
+            }
+          }
+          await oldDb.buildTextIndex?.();
+        } catch {
+          // Keep unpurged namespace recorded so a later reset can retry cleanup
+          remainingNamespaces.push(ns);
+        }
+      }
+      fresh.indexMeta.knownNamespaces = Array.from(new Set(remainingNamespaces));
+      try { await saveChatLedger(targetHandle, fresh); } catch { /* ignore */ }
+
+      if (this.chatEpoch !== resetEpoch || this.chatHandle !== targetHandle || this.stableId !== targetSid) {
+        throw new Error('清空期间聊天已切换：原存档记忆与历史索引已清除，如需恢复原存档隐藏楼层请切回该存档操作');
+      }
+
+      const releaseRes = releaseAllManagedHideFlags(targetChat);
+      if (releaseRes.changedCount > 0 || releaseRes.releasedAdopted > 0) {
+        await getStContext().saveChat?.();
+      }
+
+      if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
+        await this.syncGraphQuietly();
+        this.ui.refreshIfOpen({ force: true });
+      }
+      return { restoredFloors: releaseRes.changedCount };
+    } finally {
+      this.rescanning = false;
     }
-    return { restoredFloors: releaseRes.changedCount };
   }
 
   stopLegacyBackfill() {
@@ -1200,10 +1300,20 @@ class TtMemoryController {
   }
 
   async updateSettings(nextSettings, { awaitGraphSync = false } = {}) {
+    const prevEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
     this.settings = await saveGlobalSettings(nextSettings);
+    const nextEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
+    if (prevEmbKey !== nextEmbKey) {
+      // Detach old DB handle immediately so recall never queries a mismatched embedding space
+      this.db = null;
+    }
     this.recallCoordinator.invalidate();
     if (!this.settings.enabled) {
+      this.cancelVectorSync();
       this.setHostExtensionPrompt('');
+      this.ui.updateInputStatusBar?.();
+      if (this.ledger) await this.applyAutoHideNow();
+      return;
     }
     this.ui.updateInputStatusBar?.();
     if (this.ledger) {
@@ -1400,7 +1510,7 @@ class TtMemoryController {
         key: cleanKeys,
         keysecondary: [],
         comment: String(comment || `岁时记条目 #${uid + 1}`),
-        content: String(content).trim(),
+        content: String(content).trim().replace(/\{\{/g, '{\u200b{'),
         constant: Boolean(constant),
         selective: !constant,
         order,
@@ -1417,24 +1527,28 @@ class TtMemoryController {
     // 1. Active character dossiers & bi-temporal relations grouped by canonical subject
     const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
     const subjects = new Set([
-      ...Object.keys(ledger.dossiers || {}),
-      ...activeFacts.map((f) => f.subject).filter(Boolean),
+      ...Object.keys(ledger.dossiers || {}).map((k) => resolveCanonicalName(ledger.aliases, k)),
+      ...activeFacts.map((f) => resolveCanonicalName(ledger.aliases, f.subject)).filter(Boolean),
     ]);
     for (const name of subjects) {
       const dos = ledger.dossiers?.[name];
-      const rels = activeFacts.filter((f) => f.subject === name);
+      const rels = activeFacts.filter((f) => resolveCanonicalName(ledger.aliases, f.subject) === name);
       const lines = [];
-      if (dos?.summary) lines.push(`${name}${dos.tags?.length ? ` [${dos.tags.join('/')}]` : ''}：${dos.summary}`);
+      if (dos?.summary && (!Number.isInteger(dos.updatedAtTurn) || dos.updatedAtTurn <= currentTurn)) {
+        lines.push(`${name}${dos.tags?.length ? ` [${dos.tags.join('/')}]` : ''}：${dos.summary}`);
+      }
       for (const f of rels) {
-        if (f.isRelation && f.target) {
-          lines.push(`- ${f.subject} → ${f.target}（${f.predicate}）：${f.trend ? `[${f.trend}] ` : ''}${f.object}`);
+        const subj = resolveCanonicalName(ledger.aliases, f.subject);
+        const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
+        if (f.isRelation && tgt) {
+          lines.push(`- ${subj} → ${tgt}（${f.predicate}）：${f.trend ? `[${f.trend}] ` : ''}${f.object}`);
         } else {
-          lines.push(`- ${f.subject}·${f.predicate}：${f.object}`);
+          lines.push(`- ${subj}·${f.predicate}：${f.object}`);
         }
       }
       if (lines.length > 0) {
         const aliases = Object.entries(ledger.aliases || {})
-          .filter(([, canon]) => canon === name)
+          .filter(([, canon]) => resolveCanonicalName(ledger.aliases, canon) === name)
           .map(([a]) => a);
         addEntry({
           comment: `人物档案与关系：${name}`,
@@ -1446,18 +1560,21 @@ class TtMemoryController {
       }
     }
 
-    // 2. Episodes (pinned -> constant capped at 12; others -> keyword-triggered)
+    // 2. Episodes (pinned -> constant capped at 12; others -> keyword-triggered with deterministic title fallback)
     let constantCount = 0;
     for (const ep of ledger.episodes || []) {
+      if ((ep.endTurn ?? ep.startTurn) > currentTurn) continue;
       const floorLabel = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
       const quoteStr = ep.quotes?.length ? `\n原话：「${ep.quotes.join('」 / 「')}」` : '';
       const hookStr = ep.hook && !ep.hookResolved ? `\n未完伏笔：${ep.hook}` : '';
       const isConst = Boolean(ep.pinned && constantCount < 12);
       if (isConst) constantCount++;
+      const epKeys = [...(ep.entities || []), ...(ep.concepts || [])];
+      if (!isConst && epKeys.length === 0 && ep.title) epKeys.push(ep.title);
       addEntry({
         comment: `${floorLabel} ${ep.title || '往事纪要'}`,
         content: `(${floorLabel}) ${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quoteStr}${hookStr}`,
-        keys: [...(ep.entities || []), ...(ep.concepts || [])],
+        keys: epKeys,
         constant: isConst,
         order: ep.importance === 'milestone' ? 110 : 95,
       });
@@ -1479,6 +1596,8 @@ class TtMemoryController {
       chat: this.getChatArray(),
       currentTurn: Math.max(0, this.getCurrentTurnIndex()),
       settings: this.settings,
+      userName: this.getUserName(),
+      charName: this.getCharName(),
       isPreview: true,
     });
   }
@@ -1553,13 +1672,21 @@ class TtMemoryController {
         await this.reconcileTimelineBounds(null, { awaitGraphSync: false });
         if (!isOwner()) return null;
 
+        const liveChat = this.getChatArray();
+        // On swipe, exclude the abandoned AI reply still at the tail of `chat` so recall queries pre-swipe context
+        const isSwipeGen = type === 'swipe' && liveChat.length > 1 && !liveChat[liveChat.length - 1]?.is_user;
+        const recallChat = isSwipeGen ? liveChat.slice(0, -1) : liveChat;
+        const recallTurn = Math.max(0, recallChat.length - 1);
+
         return await this.recallCoordinator.prepareForGeneration({
           db: this.db,
           stableId: this.stableId,
           ledger,
-          chat: this.getChatArray(),
-          currentTurn: Math.max(0, this.getCurrentTurnIndex()),
+          chat: recallChat,
+          currentTurn: recallTurn,
           settings: this.settings,
+          userName: this.getUserName(),
+          charName: this.getCharName(),
           onStage: this.makeRecallStageHandler(epoch, token, isOwner),
           deadlineMs: recallDeadlineMs,
           setPromptFn: (text, pos, depth, role) => {
@@ -1581,6 +1708,7 @@ class TtMemoryController {
       if (outcome === '__timeout__' || outcome === '__error__') {
         released = true;
         if (isClearOwner()) {
+          this.recallCoordinator.invalidate();
           this.setHostExtensionPrompt('');
         }
         if (outcome === '__timeout__') {
