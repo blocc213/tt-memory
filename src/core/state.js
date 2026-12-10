@@ -207,7 +207,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     const eTurn = Number.isInteger(rawEp.endTurn) && rawEp.endTurn >= sTurn ? rawEp.endTurn : sTurn;
     episodes.push({
       id,
-      title: title || summary.slice(0, 18) || hook.slice(0, 18) || '未命名事件',
+      title: (title || summary.slice(0, 18) || hook.slice(0, 18) || '未命名事件').trim(),
       summary,
       quotes,
       startTurn: sTurn,

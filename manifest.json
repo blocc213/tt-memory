@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "blocc213",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "homePage": "https://github.com/blocc213/tt-memory",
   "generate_interceptor": "ttMemoryGenerateInterceptor"
 }

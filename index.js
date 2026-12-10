@@ -473,9 +473,9 @@ class TtMemoryController {
     if (!explicitDelete && !this.isChatLoadedForLedger(chatState, this.ledger)) return { deferredHydrate: fromHydrate };
     const chat = chatState.chat;
     const liveMax = chat.length - 1;
-    // During initial hydrate/F5, a transiently truncated non-empty chat array (>=100 floors shorter than ledger)
+    // During initial hydrate/F5, a transiently truncated non-empty chat array shorter than the archived ledger
     // must not destructively wipe archived memories before host finishes loading or user confirms via send/delete.
-    if (fromHydrate && !explicitDelete && this.ledger.lastExtractedTurn >= 0 && (this.ledger.lastExtractedTurn - liveMax) >= 100) {
+    if (fromHydrate && !explicitDelete && this.ledger.lastExtractedTurn >= 0 && liveMax < this.ledger.lastExtractedTurn) {
       return { deferredHydrate: true };
     }
     let maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
@@ -574,6 +574,7 @@ class TtMemoryController {
     if (!this.chatHandle || !this.ledger) return;
     this.ledgerMutationSeq++;
     await saveChatLedger(this.chatHandle, this.ledger);
+    this.ledgerMutationSeq++;
     this.recallCoordinator.invalidate();
   }
 
@@ -583,6 +584,7 @@ class TtMemoryController {
     }
     this.ledgerMutationSeq++;
     await saveChatLedger(this.chatHandle, candidate);
+    this.ledgerMutationSeq++;
     this.recallCoordinator.invalidate();
   }
 
@@ -595,9 +597,9 @@ class TtMemoryController {
     return resolveEffectiveSubApi(settings?.rerankApi, emb, settings?.logisticsApi);
   }
 
-  syncGraphQuietly() {
+  syncGraphQuietly({ forceWhenDisabled = false } = {}) {
     const { graph, stableId, ledger, chatHandle, settings, chatEpoch } = this;
-    if (!graph || !stableId || !ledger) return Promise.resolve(null);
+    if (!graph || !stableId || !ledger || (!settings?.enabled && !forceWhenDisabled)) return Promise.resolve(null);
     const effectiveEmb = this.getEffectiveEmbeddingConfig(settings);
     const queuedCancelGen = this.vectorSyncCancelGen;
     const work = this.graphQueue.then(async () => {
@@ -731,7 +733,7 @@ class TtMemoryController {
   async persistAndSyncGraph() {
     const ledger = this.ledger;
     await this.persistLedger();
-    if (this.ledger === ledger) {
+    if (this.ledger === ledger && this.settings?.enabled) {
       const db = await this.syncGraphQuietly();
       return { synced: Boolean(db) };
     }
@@ -1216,7 +1218,12 @@ class TtMemoryController {
       this.backfillAbort = controller;
       const backupLedger = JSON.parse(JSON.stringify(targetLedger));
       const timelineFingerprint = () => JSON.stringify(
-        this.getChatArray().map((m) => (m ? { mes: m.mes ?? '', swipe_id: m.swipe_id ?? 0 } : null)),
+        this.getChatArray().map((m) => (m ? {
+          mes: m.mes ?? '',
+          swipe_id: m.swipe_id ?? 0,
+          is_system: Boolean(m.is_system),
+          tt_memory_hidden: Boolean(m.tt_memory_hidden),
+        } : null)),
       );
       const initialTimelineFp = timelineFingerprint();
 
@@ -1502,7 +1509,7 @@ class TtMemoryController {
 
       let activeDbSynced = true;
       if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
-        const syncedDb = await this.syncGraphQuietly();
+        const syncedDb = await this.syncGraphQuietly({ forceWhenDisabled: true });
         activeDbSynced = Boolean(syncedDb);
         this.ui.refreshIfOpen({ force: true });
       }
@@ -1923,6 +1930,15 @@ class TtMemoryController {
         // Never block main generation waiting behind a background full-archive vector sync
         await this.reconcileTimelineBounds(null, { awaitGraphSync: false });
         if (!isOwner()) return null;
+        // Reconnect DB handle after a deferred hydrate once the host chat has finished loading
+        if (!this.db && this.isChatLoadedForLedger()) {
+          if (ledger.indexMeta?.commitId && !ledger.indexMeta?.rebuild && this.getVectorIndexIntegrity()?.complete) {
+            await this.syncGraphQuietly();
+            if (!isOwner()) return null;
+          } else {
+            void this.syncGraphQuietly();
+          }
+        }
 
         const liveChat = this.getChatArray();
         // On swipe, exclude the abandoned AI reply still at the tail of `chat` so recall queries pre-swipe context

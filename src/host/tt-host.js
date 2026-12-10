@@ -331,6 +331,7 @@ export class TriviumMemoryGraph {
     ].filter((ns) => typeof ns === 'string' && ns.startsWith(ownerPrefix))));
 
     if (profileChanged) {
+      const preserveRebuild = Boolean(ledger.indexMeta?.rebuild);
       ledger.indexMeta = {
         namespace,
         dim,
@@ -340,7 +341,7 @@ export class TriviumMemoryGraph {
         aliasesFingerprint: this.canonicalAliasesFingerprint(ledger.aliases),
         knownNamespaces,
         dirty: true,
-        rebuild: false,
+        rebuild: preserveRebuild,
         nodeMap: {},
         fingerprints: {},
       };

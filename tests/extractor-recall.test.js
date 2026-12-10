@@ -1734,4 +1734,16 @@ test('v1.2.2 update/reload & cross-audit hardening: parity, 0-reembed alias chai
   assert.equal(unloadedSum.unloadedCount, 1);
   assert.equal(unloadedSum.vectorMissing, 0);
   assert.equal(unloadedSum.missingTotal, 0);
+
+  // 8. v1.2.4 Astra follow-up: explicit rebuild=true survives namespace switch (clears stale entities on reset)
+  // and normalizeLedger import trims untitled summary.slice(0, 18) idempotently on first import
+  const imported = normalizeLedger({
+    episodes: [{ title: '', summary: '12345678901234567 后续正文', startTurn: 0, endTurn: 0 }],
+  });
+  assert.equal(imported.episodes[0].title, '12345678901234567');
+  const resetLedger = createEmptyLedger('story');
+  resetLedger.indexMeta = { ...reloaded.indexMeta, namespace: 'ttmem_other_ns', rebuild: true, nodeMap: {}, fingerprints: {} };
+  await graph.syncLedgerToDb('chat-v122', resetLedger, vecCfg, async (t) => t.map(() => [1, 0]), { chat });
+  const purgedNodes = [...fixture.databases.get(resetLedger.indexMeta.namespace).values()].filter((n) => n.payload?.kind !== 'meta');
+  assert.equal(purgedNodes.length, 0, 'explicit rebuild=true across namespace switch must purge stale entities too');
 });

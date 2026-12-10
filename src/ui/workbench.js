@@ -1649,9 +1649,13 @@ export class MemoryWorkbenchUI {
           ? `<span class="ttm-vec-warn-text">已开启 · 缺漏 ${integrity.vectorMissing} 条待补齐</span>`
           : (integrity && integrity.missingTotal > 0
             ? `已开启 · 待本地同步 ${integrity.missingTotal} 条`
-            : (integrity && integrity.totalExpected > 0 && integrity.validDims
-              ? `已开启 · ${integrity.dim} 维 · 完整 ${integrity.totalIndexed}/${integrity.totalExpected}`
-              : `已开启${savedEmb.dims > 0 ? ` · ${savedEmb.dims} 维` : ''}`)))
+            : (integrity && integrity.unloadedCount > 0
+              ? `已开启 · ${integrity.unloadedCount} 条待加载`
+              : (integrity && integrity.needsVerify
+                ? `已开启 · ${integrity.dim} 维 · 待核验`
+                : (integrity && integrity.totalExpected > 0 && integrity.validDims
+                  ? `已开启 · ${integrity.dim} 维 · 完整 ${integrity.totalIndexed}/${integrity.totalExpected}`
+                  : `已开启${savedEmb.dims > 0 ? ` · ${savedEmb.dims} 维` : ''}`)))))
         : '未开启';
 
     container.innerHTML = `
@@ -2256,7 +2260,11 @@ export class MemoryWorkbenchUI {
           ? `缺漏补齐完成，当前共 ${res.totalIndexed} 条索引完整入库`
           : '索引补齐任务已结束');
       } catch (err) {
-        this.setStatus(`补齐缺漏失败：${err.message}`);
+        if (/已取消/.test(String(err?.message || ''))) {
+          this.setStatus('已停止向量同步，已完成批次已保留，可随时点击「补齐缺漏」继续');
+        } else {
+          this.setStatus(`补齐缺漏失败：${err.message}`);
+        }
       }
       this.render();
     });
@@ -2274,7 +2282,11 @@ export class MemoryWorkbenchUI {
         const res = await this.ctrl.rebuildVectorIndexNow();
         this.setStatus(`TriviumDB 向量索引完整重建完成（共 ${res?.totalIndexed ?? 0} 条）`);
       } catch (err) {
-        this.setStatus(`重建索引失败：${err.message}`);
+        if (/已取消/.test(String(err?.message || ''))) {
+          this.setStatus('已停止向量同步，已完成批次已保留，可随时点击「补齐缺漏」继续');
+        } else {
+          this.setStatus(`重建索引失败：${err.message}`);
+        }
       }
       this.render();
     });
