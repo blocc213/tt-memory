@@ -10,7 +10,7 @@ import {
 } from './hide-manager.js';
 import {
   getActiveFactsAtTurn,
-  getRelationTimeline,
+  normalizePredicate,
   resolveCanonicalName,
 } from './state.js';
 
@@ -158,25 +158,58 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   for (const name of focusSet) {
     if (userCanon && name === userCanon) continue;
     const d = Object.hasOwn(ledger.dossiers || {}, name) ? ledger.dossiers[name] : null;
-    if (d && d.summary && !addedDossiers.has(name)) {
+    const dosText = d
+      ? (d.core && d.summary && d.core !== d.summary ? `${d.core}；近况：${d.summary}` : (d.core || d.summary))
+      : '';
+    if (d && dosText && !addedDossiers.has(name)) {
       if (Number.isInteger(d.updatedAtTurn) && d.updatedAtTurn > currentTurn) continue;
       if (chat && Number.isInteger(d.updatedAtTurn) && isUserManuallyHidden(chat[d.updatedAtTurn])) continue;
       addedDossiers.add(name);
       const tagText = d.tags?.length ? ` [${d.tags.join('/')}]` : '';
-      lines.push(`- ${name}${tagText}：${d.summary}`);
+      lines.push(`- ${name}${tagText}：${dosText}`);
     }
   }
 
-  for (const { fact, subj, tgt } of scoredFacts) {
+  // Pre-index relation history once in O(F) instead of scanning ledger.facts inside each relation row
+  const prevByRelKey = new Map();
+  for (const h of ledger.facts || []) {
+    if (!h?.isRelation || !h.target || h.validFromTurn > currentTurn) continue;
+    if (chat && Number.isInteger(h.validFromTurn) && isUserManuallyHidden(chat[h.validFromTurn])) continue;
+    const hs = resolveCanonicalName(ledger.aliases, h.subject);
+    const ht = resolveCanonicalName(ledger.aliases, h.target);
+    const hp = normalizePredicate(h.predicate, ht, ledger.aliases);
+    const key = `${hs}|${ht}|${hp}`;
+    let list = prevByRelKey.get(key);
+    if (!list) prevByRelKey.set(key, list = []);
+    list.push(h);
+  }
+  for (const list of prevByRelKey.values()) {
+    list.sort((a, b) => (a.validFromTurn - b.validFromTurn) || String(a.id).localeCompare(String(b.id)));
+  }
+
+  // Deduplicate legacy ledgers that may still contain multiple active paraphrased relation facts for the same canonical key
+  const newestRelByKey = new Map();
+  for (const entry of scoredFacts) {
+    if (!entry.fact.isRelation || !entry.tgt) continue;
+    const rk = `${entry.subj}|${entry.tgt}|${normalizePredicate(entry.fact.predicate, entry.tgt, ledger.aliases)}`;
+    const prevBest = newestRelByKey.get(rk);
+    if (!prevBest || entry.fact.validFromTurn > prevBest.fact.validFromTurn) {
+      newestRelByKey.set(rk, entry);
+    }
+  }
+
+  for (const entry of scoredFacts) {
+    const { fact, subj, tgt } = entry;
     if (fact.isRelation && tgt) {
-      const history = getRelationTimeline(ledger, subj, tgt, currentTurn)
-        .filter((h) => h.subject === fact.subject && h.predicate === fact.predicate && h.id !== fact.id)
-        .filter((h) => !(chat && Number.isInteger(h.validFromTurn) && isUserManuallyHidden(chat[h.validFromTurn])));
+      const normPred = normalizePredicate(fact.predicate, tgt, ledger.aliases);
+      const rk = `${subj}|${tgt}|${normPred}`;
+      if (newestRelByKey.get(rk) !== entry) continue;
+      const history = (prevByRelKey.get(rk) || []).filter((h) => h.id !== fact.id && h.validFromTurn <= fact.validFromTurn);
       const prevNote = history.length > 0
         ? `（曾：${history[history.length - 1].object} → 第${fact.validFromTurn + 1}楼起变为现态）`
         : '';
       const trendStr = fact.trend ? `[${fact.trend}] ` : '';
-      lines.push(`- ${subj} → ${tgt}（${fact.predicate}）：${trendStr}${fact.object}${prevNote}`);
+      lines.push(`- ${subj} → ${tgt}（${normPred}）：${trendStr}${fact.object}${prevNote}`);
     } else {
       lines.push(`- ${subj}·${fact.predicate}：${fact.object}`);
     }
@@ -205,28 +238,72 @@ function formatSingleEpisodeLine(ep) {
  * (pinned -> mid-term hidden seam bridge -> recalled associative hits),
  * then outputs the budget-approved lines sorted chronologically so narrative causality stays intact!
  */
-function formatEpisodesBlockWithMeta(episodes, currentTurn, maxTokens = 1300) {
+/**
+ * Selects episodes with guaranteed current-turn recall budget reservation so heavy pinning
+ * can never starve participant-keyed promises or Rank-1 recalled episodes, then sorts chronologically.
+ */
+function formatEpisodesWithReservation({
+  priorityEpisodes = [],
+  pinnedAndSeamEpisodes = [],
+  currentTurn,
+  maxTokens = 1300,
+}) {
   if (maxTokens <= 0) return { block: '', emittedEpisodes: [] };
   const header = '【相关往事与原话记忆】';
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
   if (bodyBudget <= 1) return { block: '', emittedEpisodes: [] };
-  const valid = (episodes || [])
-    .filter((ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn);
-  if (valid.length === 0) return { block: '', emittedEpisodes: [] };
+
+  const validPriority = (priorityEpisodes || []).filter((ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn);
+  const validPinSeam = (pinnedAndSeamEpisodes || []).filter((ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn);
+  if (validPriority.length === 0 && validPinSeam.length === 0) return { block: '', emittedEpisodes: [] };
 
   const selected = [];
+  const selectedIds = new Set();
   let used = 0;
-  for (const ep of valid) {
+
+  const tryAdd = (ep, cap, allowClip = false) => {
+    if (!ep || selectedIds.has(ep.id)) return false;
     const line = formatSingleEpisodeLine(ep);
     const cost = estimateTokens(line) + 1;
-    if (used + cost > bodyBudget && selected.length > 0) continue;
-    if (cost > bodyBudget && selected.length === 0) {
-      const clipped = truncateLineToBudget(line, Math.max(0, bodyBudget - 1));
-      if (clipped) selected.push({ ep, line: clipped });
-      break;
+    if (used + cost <= cap) {
+      selected.push({ ep, line });
+      selectedIds.add(ep.id);
+      used += cost;
+      return true;
     }
-    selected.push({ ep, line });
-    used += cost;
+    if (allowClip && selected.length === 0 && cap > 2) {
+      const clipped = truncateLineToBudget(line, Math.max(0, cap - 1));
+      if (clipped) {
+        selected.push({ ep, line: clipped });
+        selectedIds.add(ep.id);
+        used += estimateTokens(clipped) + 1;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Pass 1: Reserve up to 55% of episode budget for active participant promises + Rank-1+ recall when pins exist
+  // (do not hard-clip inside Pass 1 so an oversized first priority episode can fit cleanly in Pass 3 under full bodyBudget)
+  const priorityCap = validPinSeam.length > 0 ? Math.max(1, Math.floor(bodyBudget * 0.55)) : bodyBudget;
+  const overflowPriority = [];
+  for (const ep of validPriority) {
+    if (!tryAdd(ep, priorityCap, false)) overflowPriority.push(ep);
+  }
+
+  // Pass 2: Admit pinned + hidden-seam bridge episodes into remaining budget (automatically absorbing unused reserve)
+  for (const ep of validPinSeam) {
+    tryAdd(ep, bodyBudget, false);
+  }
+
+  // Pass 3: Fill any remaining budget with overflow recalled episodes, clipping only if nothing fit at all
+  for (const ep of overflowPriority) {
+    tryAdd(ep, bodyBudget, selected.length === 0);
+  }
+  if (selected.length === 0) {
+    for (const ep of validPinSeam) {
+      if (tryAdd(ep, bodyBudget, true)) break;
+    }
   }
 
   if (selected.length === 0) return { block: '', emittedEpisodes: [] };
@@ -238,7 +315,12 @@ function formatEpisodesBlockWithMeta(episodes, currentTurn, maxTokens = 1300) {
 }
 
 export function formatEpisodesBlock(episodes, currentTurn, maxTokens = 1300) {
-  return formatEpisodesBlockWithMeta(episodes, currentTurn, maxTokens).block;
+  return formatEpisodesWithReservation({
+    priorityEpisodes: episodes,
+    pinnedAndSeamEpisodes: [],
+    currentTurn,
+    maxTokens,
+  }).block;
 }
 
 /**
@@ -349,6 +431,7 @@ export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460, {
 export function assembleMemoryInjection({
   ledger,
   recalledEpisodes = [],
+  participantHooks = [],
   recalledRawChunks = [],
   focusEntities = [],
   currentTurn,
@@ -372,25 +455,33 @@ export function assembleMemoryInjection({
     { userName },
   );
 
-  // Priority order for budget fitting: 1) Pinned -> 2) Mid-term hidden seam bridge -> 3) Recalled associative hits
-  const episodeMap = new Map();
-  const available = (ep) => (ep.endTurn ?? ep.startTurn) <= currentTurn
+  const available = (ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn
     && !(chat && isEpisodeManuallyHidden(ep, chat));
-  for (const ep of ledger.episodes || []) {
-    if (available(ep) && ep.pinned) episodeMap.set(ep.id, ep);
-  }
-  for (const ep of selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2)) {
-    if (ep && available(ep) && !episodeMap.has(ep.id)) episodeMap.set(ep.id, ep);
+
+  // Priority pool: participant-keyed open promises + recalled episodes (protected by budget reservation!)
+  const priorityMap = new Map();
+  for (const ep of participantHooks || []) {
+    if (available(ep)) priorityMap.set(ep.id, ep);
   }
   for (const ep of recalledEpisodes || []) {
-    if (ep && available(ep) && !episodeMap.has(ep.id)) episodeMap.set(ep.id, ep);
+    if (available(ep) && !priorityMap.has(ep.id)) priorityMap.set(ep.id, ep);
   }
 
-  const episodesFormatted = formatEpisodesBlockWithMeta(
-    Array.from(episodeMap.values()),
+  // Background continuity pool: user-pinned episodes + hidden-seam bridge episodes
+  const pinSeamMap = new Map();
+  for (const ep of ledger.episodes || []) {
+    if (available(ep) && ep.pinned && !priorityMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
+  }
+  for (const ep of selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2)) {
+    if (available(ep) && !priorityMap.has(ep.id) && !pinSeamMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
+  }
+
+  const episodesFormatted = formatEpisodesWithReservation({
+    priorityEpisodes: Array.from(priorityMap.values()),
+    pinnedAndSeamEpisodes: Array.from(pinSeamMap.values()),
     currentTurn,
-    budget.episodes ?? 1300,
-  );
+    maxTokens: budget.episodes ?? 1300,
+  });
   const episodesBlock = episodesFormatted.block;
 
   const rawChunkFormatted = settings.enableRawChunkFallback !== false

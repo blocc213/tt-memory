@@ -4,7 +4,7 @@
 import { cleanSourceMessageText } from '../ai/extractor.js';
 import { embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEligibleForMemory, isEpisodeManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
+import { isEligibleForMemory, isEpisodeManuallyHidden, isUserManuallyHidden, OWNED_HIDE_FLAG } from '../core/hide-manager.js';
 import { assembleMemoryInjection } from '../core/prompt-assembler.js';
 import {
   getEffectiveKeepVisible,
@@ -15,6 +15,164 @@ const RECALL_EMBED_TIMEOUT_MS = 3500;
 const RECALL_DB_TIMEOUT_MS = 2000;
 const RECALL_RERANK_TIMEOUT_MS = 3500;
 const RECALL_TOTAL_BUDGET_MS = 5000;
+
+// Warm-path WeakMap caches keyed by chat/ledger identity + live revision signature so 2,000-floor recall stays <15ms
+const ARCHIVE_CHUNK_CACHE = new WeakMap();
+const EPISODE_INDEX_CACHE = new WeakMap();
+
+function archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName) {
+  if (!cached || cached.maxArchiveTurn !== maxArchiveTurn || cached.userName !== userName || cached.charName !== charName) {
+    return false;
+  }
+  const refs = cached.refs;
+  const limit = Math.min(maxArchiveTurn, chat.length - 1);
+  if (refs.length !== limit + 1) return false;
+  for (let i = 0; i <= limit; i++) {
+    const m = chat[i];
+    const r = refs[i];
+    if (!m) {
+      if (r !== null) return false;
+      continue;
+    }
+    if (
+      r === null
+      || m.mes !== r.mes
+      || Boolean(m.is_system) !== r.is_system
+      || Boolean(m[OWNED_HIDE_FLAG]) !== r.owned
+      || Boolean(m.is_user) !== r.is_user
+      || (m.name || '') !== r.name
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', charName = '角色' } = {}) {
+  if (!Array.isArray(chat) || maxArchiveTurn < 0) {
+    return { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
+  }
+  const cached = ARCHIVE_CHUNK_CACHE.get(chat);
+  if (archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName)) return cached.value;
+
+  const limit = Math.min(maxArchiveTurn, chat.length - 1);
+  const refs = new Array(limit + 1);
+  for (let i = 0; i <= limit; i++) {
+    const m = chat[i];
+    refs[i] = m
+      ? {
+        mes: m.mes,
+        is_system: Boolean(m.is_system),
+        owned: Boolean(m[OWNED_HIDE_FLAG]),
+        is_user: Boolean(m.is_user),
+        name: m.name || '',
+      }
+      : null;
+  }
+
+  const chunks = buildArchivedRawChunks(chat, maxArchiveTurn, { userName, charName });
+  const chunkTokensMap = new Map();
+  const chunkTokenLenMap = new Map();
+  const chunkDf = new Map();
+  const tokenToChunks = new Map();
+  for (const c of chunks) {
+    const toks = tokenizeForRecall(c.text);
+    chunkTokensMap.set(c.key, toks);
+    chunkTokenLenMap.set(c.key, toks.length);
+    // Count document frequency once per chunk and maintain an inverted posting list for O(hits) warm recall
+    const uniq = new Set(toks);
+    for (const tok of uniq) {
+      chunkDf.set(tok, (chunkDf.get(tok) || 0) + 1);
+      let list = tokenToChunks.get(tok);
+      if (!list) tokenToChunks.set(tok, list = []);
+      list.push(c);
+    }
+  }
+  const value = { chunks, chunkTokensMap, chunkTokenLenMap, chunkDf, tokenToChunks };
+  ARCHIVE_CHUNK_CACHE.set(chat, { maxArchiveTurn, userName, charName, refs, value });
+  return value;
+}
+
+function episodeInputsMatch(cached, episodes, aliases) {
+  if (!cached || cached.epSnaps.length !== episodes.length) return false;
+  const aliasEntries = Object.entries(aliases || {});
+  if (cached.aliasEntries.length !== aliasEntries.length) return false;
+  for (let i = 0; i < aliasEntries.length; i++) {
+    if (aliasEntries[i][0] !== cached.aliasEntries[i][0] || aliasEntries[i][1] !== cached.aliasEntries[i][1]) {
+      return false;
+    }
+  }
+  for (let i = 0; i < episodes.length; i++) {
+    const ep = episodes[i];
+    const s = cached.epSnaps[i];
+    if (
+      ep.id !== s.id
+      || ep.title !== s.title
+      || ep.summary !== s.summary
+      || ep.hook !== s.hook
+      || ep.startTurn !== s.startTurn
+      || ep.endTurn !== s.endTurn
+      || (ep.quotes || []).join('\0') !== s.quotesKey
+      || (ep.entities || []).join('\0') !== s.entsKey
+      || (ep.concepts || []).join('\0') !== s.conceptsKey
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getCachedEpisodeIndex(ledger) {
+  const episodes = ledger?.episodes || [];
+  const aliases = ledger?.aliases || {};
+  const cached = EPISODE_INDEX_CACHE.get(ledger);
+  if (episodeInputsMatch(cached, episodes, aliases)) return cached.value;
+
+  const epSnaps = episodes.map((ep) => ({
+    id: ep.id,
+    title: ep.title,
+    summary: ep.summary,
+    hook: ep.hook,
+    startTurn: ep.startTurn,
+    endTurn: ep.endTurn,
+    quotesKey: (ep.quotes || []).join('\0'),
+    entsKey: (ep.entities || []).join('\0'),
+    conceptsKey: (ep.concepts || []).join('\0'),
+  }));
+  const aliasEntries = Object.entries(aliases);
+
+  const episodeTokensMap = new Map();
+  const episodeEntityDf = new Map();
+  const episodeTokensByTurn = new Map();
+  for (const ep of episodes) {
+    const epToks = tokenizeForRecall(
+      `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
+    );
+    episodeTokensMap.set(ep.id, epToks);
+
+    const seenEnts = new Set();
+    for (const ent of ep.entities || []) {
+      const canon = resolveCanonicalName(aliases, ent);
+      if (canon && !seenEnts.has(canon)) {
+        seenEnts.add(canon);
+        episodeEntityDf.set(canon, (episodeEntityDf.get(canon) || 0) + 1);
+      }
+    }
+
+    const bodyToks = tokenizeForRecall(`${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')}`);
+    const lo = Math.max(0, ep.startTurn ?? 0);
+    const hi = Math.max(lo, ep.endTurn ?? lo);
+    for (let t = lo; t <= hi; t++) {
+      let set = episodeTokensByTurn.get(t);
+      if (!set) episodeTokensByTurn.set(t, set = new Set());
+      for (const tok of bodyToks) set.add(tok);
+    }
+  }
+
+  const value = { episodeTokensMap, episodeEntityDf, episodeTokensByTurn };
+  EPISODE_INDEX_CACHE.set(ledger, { epSnaps, aliasEntries, value });
+  return value;
+}
 
 function raceWithTimeout(promise, ms, label) {
   let timer = null;
@@ -64,6 +222,8 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   }
 
   const rawQueryText = recentMessages.map((m) => m.text).join('\n');
+  const latestTurnText = recentMessages.at(-1)?.text || '';
+  const earlierRecentText = recentMessages.slice(0, -1).map((m) => m.text).join('\n');
   const focusEntities = new Set();
 
   // 1. Present scene characters provide continuity even when dialogue uses pronouns ("她/那把伞")
@@ -71,37 +231,52 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     if (p?.name) focusEntities.add(resolveCanonicalName(ledger.aliases, p.name));
   }
 
-  // 2. Match known canonical names & aliases mentioned in recent dialogue
+  // 2. Match known canonical names & aliases mentioned in recent dialogue (require >=2 chars for substring match to avoid noise)
   const knownAliases = Object.entries(ledger.aliases || {});
   for (const [alias, canon] of knownAliases) {
-    if (alias && rawQueryText.includes(alias)) {
-      focusEntities.add(canon);
+    if (alias && [...alias].length >= 2 && rawQueryText.includes(alias)) {
+      focusEntities.add(resolveCanonicalName(ledger.aliases, canon));
     }
   }
   for (const name of Object.keys(ledger.dossiers || {})) {
-    if (name && rawQueryText.includes(name)) {
+    if (name && [...name].length >= 2 && rawQueryText.includes(name)) {
       focusEntities.add(resolveCanonicalName(ledger.aliases, name));
     }
   }
   for (const ep of ledger.episodes || []) {
     for (const ent of ep.entities || []) {
-      if (ent && rawQueryText.includes(ent)) {
+      if (ent && [...ent].length >= 2 && rawQueryText.includes(ent)) {
         focusEntities.add(resolveCanonicalName(ledger.aliases, ent));
       }
     }
   }
 
   const entityList = Array.from(focusEntities).filter(Boolean);
-  const augmentedQueryText = [
-    rawQueryText.slice(-900),
+  // Keep latest turn + active roster + hooks at the front so 600-char DB/embed/rerank queries never drown in T-2/T-1 boilerplate.
+  // Only pull earlier turn text into focusedQueryText when the latest message is very short (e.g. "嗯？" / "然后呢？").
+  const needEarlierContext = latestTurnText.trim().length < 25;
+  const focusedQueryText = [
+    latestTurnText.slice(-500),
+    needEarlierContext ? earlierRecentText.slice(-220) : '',
     entityList.join(' '),
     ...(ledger.scene?.immediateHooks || []),
   ].filter(Boolean).join(' ');
 
+  const augmentedQueryText = [
+    latestTurnText.slice(-450),
+    entityList.join(' '),
+    ...(ledger.scene?.immediateHooks || []),
+    earlierRecentText.slice(-240),
+  ].filter(Boolean).join(' ');
+
   return {
     rawQueryText,
+    latestTurnText,
+    focusedQueryText,
     augmentedQueryText,
     focusEntities: entityList,
+    latestTurnTokens: new Set(tokenizeForRecall(latestTurnText)),
+    dialogueTokens: new Set(tokenizeForRecall(rawQueryText)),
     queryTokens: new Set(tokenizeForRecall(augmentedQueryText)),
   };
 }
@@ -114,7 +289,61 @@ function canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) {
 }
 
 /**
- * Fast local associative scorer (entity match + CJK bigram + 1-hop entity/concept diffusion)
+ * Participant-keyed lookup for open commitments/promises (immune to age/semantic-similarity drift at 2,000+ floors).
+ * Ranks by highest entity specificity (IDF) so returning NPCs surface their dormant promises ahead of omnipresent protagonist noise.
+ */
+function selectParticipantOpenHooks(ledger, queryInfo, {
+  currentTurn,
+  visibleStartTurn,
+  chat = null,
+  epIndex = null,
+  limit = 2,
+} = {}) {
+  const focusEntities = queryInfo?.focusEntities || [];
+  if (focusEntities.length === 0 || limit <= 0) return [];
+  const episodes = ledger?.episodes || [];
+  const totalEps = Math.max(1, episodes.length);
+  const idx = epIndex || getCachedEpisodeIndex(ledger);
+  const focusSet = new Set(focusEntities);
+  const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
+
+  const scored = [];
+  for (const ep of episodes) {
+    if (!ep.hook || ep.hookResolved) continue;
+    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) continue;
+    let bestEntityIdf = 0;
+    let matchedSpecific = false;
+    let matchedAny = false;
+    for (const ent of ep.entities || []) {
+      const canon = resolveCanonicalName(ledger.aliases, ent);
+      if (!focusSet.has(canon)) continue;
+      matchedAny = true;
+      const df = idx.episodeEntityDf.get(canon) || 1;
+      const idf = Math.log((totalEps + 1) / (df + 1)) + 0.5;
+      // Treat entity as specific if it appears in <= 45% of episodes (or total episodes is still small)
+      if (totalEps <= 12 || (df / totalEps) <= 0.45) {
+        matchedSpecific = true;
+        if (idf > bestEntityIdf) bestEntityIdf = idf;
+      }
+    }
+    if (!matchedAny) continue;
+    const hookToks = tokenizeForRecall(`${ep.title} ${ep.hook}`);
+    let lexicalOverlap = 0;
+    for (const t of hookToks) {
+      if (dialogueToks.has(t)) lexicalOverlap++;
+    }
+    if (!matchedSpecific && lexicalOverlap === 0) continue;
+    const score = bestEntityIdf * 2.0 + lexicalOverlap * 1.4 + (ep.importance === 'milestone' ? 0.5 : 0);
+    scored.push({ ep, score });
+  }
+  return scored
+    .sort((a, b) => (b.score - a.score) || (a.ep.startTurn - b.ep.startTurn))
+    .slice(0, limit)
+    .map((x) => x.ep);
+}
+
+/**
+ * Fast local associative scorer (IDF-weighted entity match + CJK bigram + 1-hop entity/concept diffusion)
  * acting both as zero-API recall engine and RRF partner to TriviumDB's Rust searchAdvanced.
  */
 export function scoreEpisodesLocally(ledger, queryInfo, {
@@ -122,33 +351,48 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
   visibleStartTurn,
   chat = null,
   topK = 8,
+  epIndex = null,
 }) {
   const candidates = (ledger.episodes || []).filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
 
   if (candidates.length === 0) return [];
 
+  const idx = epIndex || getCachedEpisodeIndex(ledger);
+  const totalEps = Math.max(1, (ledger.episodes || []).length);
   const focusSet = new Set(queryInfo.focusEntities);
   const qTokens = queryInfo.queryTokens;
+  const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
 
-  // Stage 1: Direct lexical + entity + hook score
+  // Stage 1: Direct lexical + IDF-weighted entity + grounded hook score
   const directScores = new Map();
   for (const ep of candidates) {
     let score = 0;
+    let hasSpecificFocusEntity = false;
     for (const ent of ep.entities || []) {
       const canon = resolveCanonicalName(ledger.aliases, ent);
-      if (focusSet.has(canon)) score += 2.4;
+      if (focusSet.has(canon)) {
+        const df = idx.episodeEntityDf.get(canon) || 1;
+        const idfWeight = 2.4 / (1 + Math.log2(1 + df / 8));
+        score += idfWeight;
+        if (totalEps <= 12 || (df / totalEps) <= 0.45) hasSpecificFocusEntity = true;
+      }
     }
-    const epTokens = tokenizeForRecall(
+    const epTokens = idx.episodeTokensMap.get(ep.id) || tokenizeForRecall(
       `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
     );
     let hits = 0;
+    let dialogueHits = 0;
     for (const tok of epTokens) {
       if (qTokens.has(tok)) hits++;
+      if (dialogueToks.has(tok)) dialogueHits++;
     }
     if (epTokens.length > 0) {
       score += (hits / Math.sqrt(epTokens.length + 6)) * 4.2;
     }
-    if (ep.hook && !ep.hookResolved) score += 0.9;
+    // Only boost open hooks that relate to an active specific participant or actual dialogue tokens (never self-match or flood)
+    if (ep.hook && !ep.hookResolved && (hasSpecificFocusEntity || dialogueHits > 0)) {
+      score += 0.9;
+    }
     if (ep.importance === 'milestone') score += 0.75;
     else if (ep.importance === 'high') score += 0.35;
     if (ep.pinned) score += 10.0;
@@ -211,55 +455,135 @@ function canRecallRawChunk(chunk, currentTurn, fullVisibleStartTurn, chat) {
  * Requires specific content token overlap (beyond omnipresent scene character names) and boosts
  * details that were omitted by the turn's L2 episode summary.
  */
-export function scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, { topK = 8 } = {}) {
+export function scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, {
+  topK = 8,
+  chunkTokensMap = null,
+  chunkTokenLenMap = null,
+  chunkDf = null,
+  tokenToChunks = null,
+  totalCorpusChunks = 0,
+  episodeTokensByTurn = null,
+} = {}) {
   if (!Array.isArray(eligibleChunks) || eligibleChunks.length === 0) return [];
-  const rawTokens = new Set(tokenizeForRecall(queryInfo.rawQueryText));
+  const rawTokens = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
   if (rawTokens.size === 0) return [];
+  const latestTokens = queryInfo.latestTurnTokens || rawTokens;
 
   const rosterNameTokens = new Set();
   for (const p of ledger.scene?.presentRoster || []) {
     for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
   }
   const specificQueryTokens = new Set([...rawTokens].filter((t) => !rosterNameTokens.has(t)));
+  if (specificQueryTokens.size === 0) return [];
 
-  // Pre-tokenize L2 episodes by covered turn so missed details get a novelty boost
-  const episodeTokensByTurn = new Map();
-  for (const ep of ledger.episodes || []) {
-    const epToks = tokenizeForRecall(`${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')}`);
-    for (let t = ep.startTurn; t <= ep.endTurn; t++) {
-      let set = episodeTokensByTurn.get(t);
-      if (!set) episodeTokensByTurn.set(t, set = new Set());
-      for (const tok of epToks) set.add(tok);
+  const epTokByTurn = episodeTokensByTurn || getCachedEpisodeIndex(ledger).episodeTokensByTurn;
+  const corpusSize = Math.max(totalCorpusChunks, eligibleChunks.length);
+  const useDfStats = Boolean(chunkDf && corpusSize >= 10);
+  const rareDfCeiling = Math.max(3, Math.ceil(corpusSize * 0.02));
+  const latestTextLen = (queryInfo.latestTurnText || '').trim().length;
+  const preferLatestOnly = latestTextLen >= 25 && [...latestTokens].some((t) => specificQueryTokens.has(t));
+
+  // Fast O(queryTokens × postingList) inverted-index accumulation on large corpora (avoids scanning 2,000+ chunks × 150 tokens)
+  if (tokenToChunks && chunkTokenLenMap && useDfStats && eligibleChunks.length > 64) {
+    const eligibleSet = new Set(eligibleChunks);
+    const accMap = new Map();
+    const activeTokens = preferLatestOnly
+      ? [...specificQueryTokens].filter((tok) => latestTokens.has(tok) || (chunkDf.get(tok) || 0) <= rareDfCeiling)
+      : [...specificQueryTokens];
+
+    for (const tok of activeTokens) {
+      const df = chunkDf.get(tok) || 0;
+      if (!df || (df / corpusSize) > 0.25) continue;
+      const list = tokenToChunks.get(tok);
+      if (!list) continue;
+      const idf = Math.log((corpusSize + 1) / (df + 0.5));
+      const ratio = df / corpusSize;
+      const isRare = tok.length >= 2 && df <= rareDfCeiling && ratio <= 0.10;
+      const isLong = tok.length >= 3;
+      const turnWeight = latestTokens.has(tok) ? 1.8 : 0.4;
+
+      for (const chunk of list) {
+        if (!eligibleSet.has(chunk)) continue;
+        let acc = accMap.get(chunk);
+        if (!acc) {
+          acc = { idfSum: 0, specificHits: 0, novelHits: 0, hasLongTokenHit: false, hasRarePropHit: false };
+          accMap.set(chunk, acc);
+        }
+        const covered = Boolean(epTokByTurn.get(chunk.turn)?.has(tok));
+        const noveltyWeight = covered ? 0.30 : 1.75;
+        acc.idfSum += idf * turnWeight * noveltyWeight;
+        acc.specificHits++;
+        if (isLong) acc.hasLongTokenHit = true;
+        if (!covered) {
+          acc.novelHits++;
+          if (isRare) acc.hasRarePropHit = true;
+        }
+      }
     }
+
+    const scored = [];
+    for (const [chunk, acc] of accMap.entries()) {
+      if (acc.specificHits < 2 && !acc.hasLongTokenHit && !acc.hasRarePropHit) continue;
+      const tokLen = chunkTokenLenMap.get(chunk.key) || 1;
+      const score = (acc.idfSum / Math.sqrt(tokLen + 8)) * 3.5
+        + (acc.hasRarePropHit ? 2.6 : 0)
+        + (acc.novelHits > 0 ? 0.6 : 0);
+      if (score >= 0.85) scored.push({ chunk, score });
+    }
+    return scored
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK)
+      .map((x) => x.chunk);
   }
 
   const scored = [];
   for (const chunk of eligibleChunks) {
-    const cTokens = tokenizeForRecall(chunk.text);
+    const cTokens = chunkTokensMap?.get(chunk.key) || tokenizeForRecall(chunk.text);
     if (cTokens.length === 0) continue;
     const matchedRaw = new Set();
     const matchedSpecific = new Set();
     const novelSpecific = new Set();
+    let idfSum = 0;
     let hasLongTokenHit = false;
-    const coveredEpToks = episodeTokensByTurn.get(chunk.turn);
+    let hasRarePropHit = false;
+    const coveredEpToks = epTokByTurn.get(chunk.turn);
 
     for (const tok of cTokens) {
-      if (rawTokens.has(tok)) {
-        matchedRaw.add(tok);
-        if (specificQueryTokens.has(tok)) {
-          matchedSpecific.add(tok);
-          if (tok.length >= 3) hasLongTokenHit = true;
-          if (!coveredEpToks || !coveredEpToks.has(tok)) novelSpecific.add(tok);
+      if (!rawTokens.has(tok)) continue;
+      matchedRaw.add(tok);
+      if (!specificQueryTokens.has(tok) || matchedSpecific.has(tok)) continue;
+      matchedSpecific.add(tok);
+      if (tok.length >= 3) hasLongTokenHit = true;
+
+      let idf = 1.6;
+      let isRare = false;
+      if (useDfStats) {
+        const df = chunkDf.get(tok) || 1;
+        const ratio = df / corpusSize;
+        if (ratio > 0.25) {
+          idf = 0.08;
+        } else {
+          idf = Math.log((corpusSize + 1) / (df + 0.5));
+          isRare = tok.length >= 2 && df <= rareDfCeiling && ratio <= 0.10;
         }
+      }
+      const covered = Boolean(coveredEpToks && coveredEpToks.has(tok));
+      const turnWeight = latestTokens.has(tok) ? 1.8 : 0.45;
+      const noveltyWeight = covered ? 0.35 : 1.7;
+      idfSum += idf * turnWeight * noveltyWeight;
+      if (!covered) {
+        novelSpecific.add(tok);
+        if (isRare) hasRarePropHit = true;
       }
     }
 
     const rawHits = matchedRaw.size;
     const specificHits = matchedSpecific.size;
     const novelHits = novelSpecific.size;
-    if (specificHits < 2 && !hasLongTokenHit) continue;
-    const score = ((rawHits + specificHits * 0.6) / Math.sqrt(cTokens.length + 8)) * 4.0
-      + (novelHits > 0 ? 0.45 : 0);
+    if (specificHits < 2 && !hasLongTokenHit && !hasRarePropHit) continue;
+    const score = ((idfSum + rawHits * 0.2) / Math.sqrt(cTokens.length + 8)) * 3.5
+      + (hasRarePropHit ? 2.6 : 0)
+      + (novelHits > 0 ? 0.6 : 0);
     if (score >= 0.85) {
       scored.push({ chunk, score });
     }
@@ -328,23 +652,43 @@ export async function recallRelevantEpisodes({
   const rawCandidateLimit = rerankEnabled ? Math.max(8, maxRawChunks * 3) : Math.max(6, maxRawChunks * 2);
 
   const queryInfo = buildRecallQuery(chat, ledger, currentTurn);
+  const epIndex = getCachedEpisodeIndex(ledger);
+  const participantHooks = selectParticipantOpenHooks(ledger, queryInfo, {
+    currentTurn,
+    visibleStartTurn,
+    chat,
+    epIndex,
+    limit: 2,
+  });
+
   const localHits = scoreEpisodesLocally(ledger, queryInfo, {
     currentTurn,
     visibleStartTurn,
     chat,
     topK: candidateLimit,
+    epIndex,
   });
 
-  const allArchivedChunks = (enableRawChunks && Array.isArray(chat) && ledger.lastExtractedTurn >= 0)
-    ? buildArchivedRawChunks(chat, Math.min(currentTurn, ledger.lastExtractedTurn), {
+  const manualHideFp = buildManualHideFingerprint(chat, currentTurn);
+  const archiveIndex = (enableRawChunks && Array.isArray(chat) && ledger.lastExtractedTurn >= 0)
+    ? getCachedArchiveIndex(chat, Math.min(currentTurn, ledger.lastExtractedTurn), {
       userName: userName || '玩家',
       charName: charName || '角色',
+      manualHideFp,
     })
-    : [];
-  const eligibleChunks = allArchivedChunks.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
+    : { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
+  const eligibleChunks = archiveIndex.chunks.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
   const chunkByKey = new Map(eligibleChunks.map((c) => [c.key, c]));
   const localChunkHits = enableRawChunks
-    ? scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, { topK: rawCandidateLimit })
+    ? scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, {
+      topK: rawCandidateLimit,
+      chunkTokensMap: archiveIndex.chunkTokensMap,
+      chunkTokenLenMap: archiveIndex.chunkTokenLenMap,
+      chunkDf: archiveIndex.chunkDf,
+      tokenToChunks: archiveIndex.tokenToChunks,
+      totalCorpusChunks: archiveIndex.chunks.length,
+      episodeTokensByTurn: epIndex.episodeTokensByTurn,
+    })
     : [];
 
   let dbEpisodeIds = [];
@@ -354,9 +698,9 @@ export async function recallRelevantEpisodes({
       let queryVec = null;
       const expectedDim = Number(db.dim) || Number(ledger.indexMeta?.dim) || 0;
       const embTimeout = Math.min(RECALL_EMBED_TIMEOUT_MS, deadline - Date.now());
-      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && queryInfo.augmentedQueryText.trim() && embTimeout >= 400) {
+      if (effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && (queryInfo.focusedQueryText || queryInfo.augmentedQueryText).trim() && embTimeout >= 400) {
         try {
-          const vecs = await embedTexts([queryInfo.augmentedQueryText], effectiveEmbApi, {
+          const vecs = await embedTexts([queryInfo.focusedQueryText || queryInfo.augmentedQueryText], effectiveEmbApi, {
             timeoutMs: embTimeout,
           });
           if (vecs[0]?.length === expectedDim) queryVec = vecs[0];
@@ -365,35 +709,52 @@ export async function recallRelevantEpisodes({
         }
       }
 
-      const payloadFilter = eligibleChunks.length > 0
-        ? { recallable: true, startTurn: { $lte: currentTurn } }
-        : { kind: 'episode', startTurn: { $lte: currentTurn } };
-
+      // Split TriviumDB searchAdvanced per kind so raw_chunks and episodes have separate quotas and never starve each other
       const dbTimeout = Math.min(RECALL_DB_TIMEOUT_MS, deadline - Date.now());
-      const adv = dbTimeout >= 250
-        ? await raceWithTimeout(
-          db.searchAdvanced(queryVec, {
-            queryText: queryInfo.augmentedQueryText.slice(0, 600),
-            topK: eligibleChunks.length > 0 ? candidateLimit + rawCandidateLimit : candidateLimit,
-            recallK: Math.max(24, topK * 6),
-            rerankK: Math.max(16, topK * 4),
-            expandDepth: 2,
-            edgeDirection: 'both',
-            enableAdvancedPipeline: true,
-            enableTextHybridSearch: true,
-            enableDpp: true,
-            enableRefractoryFatigue: true,
-            payloadFilter,
-          }),
-          dbTimeout,
-          'TriviumDB 检索超时',
-        )
-        : null;
-
-      const hits = Array.isArray(adv?.hits) ? adv.hits : [];
-      dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
-      if (eligibleChunks.length > 0) {
-        dbChunkKeys = [...new Set(hits.map((h) => h?.payload?.chunkKey).filter(Boolean))];
+      if (dbTimeout >= 250) {
+        const searchCommon = {
+          queryText: queryInfo.augmentedQueryText.slice(0, 600),
+          recallK: Math.max(24, topK * 6),
+          rerankK: Math.max(16, topK * 4),
+          expandDepth: 2,
+          edgeDirection: 'both',
+          enableAdvancedPipeline: true,
+          enableTextHybridSearch: true,
+          enableDpp: true,
+          enableRefractoryFatigue: true,
+        };
+        const queries = [];
+        if ((ledger.episodes?.length || 0) > 0) {
+          queries.push(
+            db.searchAdvanced(queryVec, {
+              ...searchCommon,
+              topK: candidateLimit,
+              payloadFilter: { kind: 'episode', recallable: true, startTurn: { $lte: currentTurn } },
+            }).then((adv) => ({ kind: 'episode', adv })),
+          );
+        }
+        if (eligibleChunks.length > 0) {
+          const rawQueryText = (queryInfo.latestTurnText || queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-500);
+          queries.push(
+            db.searchAdvanced(queryVec, {
+              ...searchCommon,
+              queryText: rawQueryText,
+              topK: rawCandidateLimit,
+              payloadFilter: { kind: 'raw_chunk', recallable: true, startTurn: { $lte: currentTurn } },
+            }).then((adv) => ({ kind: 'raw_chunk', adv })),
+          );
+        }
+        const settled = await raceWithTimeout(Promise.allSettled(queries), dbTimeout, 'TriviumDB 检索超时');
+        for (const item of settled) {
+          if (item.status !== 'fulfilled') continue;
+          const r = item.value;
+          const hits = Array.isArray(r?.adv?.hits) ? r.adv.hits : [];
+          if (r.kind === 'episode') {
+            dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
+          } else if (r.kind === 'raw_chunk') {
+            dbChunkKeys = [...new Set(hits.map((h) => h?.payload?.chunkKey).filter(Boolean))];
+          }
+        }
       }
     } catch (err) {
       console.warn('[TT-Memory] TriviumDB searchAdvanced fallback to local recall:', err?.message || err);
@@ -424,10 +785,10 @@ export async function recallRelevantEpisodes({
   const chunkRrfScores = new Map();
   dbChunkKeys.forEach((key, rank) => {
     if (!chunkByKey.has(key)) return;
-    chunkRrfScores.set(key, (chunkRrfScores.get(key) || 0) + 1.15 / (K + rank + 1));
+    chunkRrfScores.set(key, (chunkRrfScores.get(key) || 0) + 1.0 / (K + rank + 1));
   });
   localChunkHits.forEach((c, rank) => {
-    chunkRrfScores.set(c.key, (chunkRrfScores.get(c.key) || 0) + 1.0 / (K + rank + 1));
+    chunkRrfScores.set(c.key, (chunkRrfScores.get(c.key) || 0) + 1.2 / (K + rank + 1));
   });
   const rrfChunkCandidates = Array.from(chunkRrfScores.entries())
     .sort((a, b) => b[1] - a[1])
@@ -490,7 +851,8 @@ export async function recallRelevantEpisodes({
         model: effectiveRerankApi.model,
       });
       try {
-        const rerankQuery = (queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-1200);
+        // Unified focused reranker query leads with latest turn + active roster/hooks so T-2/T-1 boilerplate cannot dilute current-turn props
+        const rerankQuery = (queryInfo.focusedQueryText || queryInfo.latestTurnText || queryInfo.rawQueryText).slice(0, 600);
         const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
         const hasLiveChunks = liveCombined.some((x) => x.type === 'chunk');
         const requestTopN = hasLiveChunks
@@ -518,10 +880,22 @@ export async function recallRelevantEpisodes({
           .slice(0, desiredTop)
           .map((r) => liveCombined[r.index].item);
 
+        // Preserve RRF omitted-detail rank as a bounded tie-breaker when cross-encoder scores on L1 chunks are close
+        const chunkRrfRank = new Map(rrfChunkCandidates.map((c, idx) => [c.key, idx]));
+        const scoreSpan = valid.length >= 2 ? Math.max(0, valid[0].score - valid[valid.length - 1].score) : 0;
+        const tieScale = (valid[0].score > 1.5 || valid[valid.length - 1].score < 0)
+          ? Math.max(0.08, scoreSpan * 0.08)
+          : 0.08;
         rankedChunkPool = valid
           .filter((r) => liveCombined[r.index].type === 'chunk' && r.score >= minScore)
+          .map((r) => {
+            const item = liveCombined[r.index].item;
+            const rank = chunkRrfRank.get(item.key) ?? rrfChunkCandidates.length;
+            return { item, fused: r.score + tieScale / (1 + rank) };
+          })
+          .sort((a, b) => b.fused - a.fused)
           .slice(0, maxRawChunks + 3)
-          .map((r) => liveCombined[r.index].item);
+          .map((x) => x.item);
 
         rerankReport.status = 'applied';
         rerankReport.topScore = Number(valid[0].score.toFixed(4));
@@ -534,7 +908,12 @@ export async function recallRelevantEpisodes({
   }
 
   // Re-validate against live chat in case manual-hide flags changed while awaiting async DB/Reranker
-  finalEpisodes = finalEpisodes.filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
+  const liveParticipantHooks = participantHooks.filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
+  const seenEpIds = new Set(liveParticipantHooks.map((ep) => ep.id));
+  finalEpisodes = [
+    ...liveParticipantHooks,
+    ...finalEpisodes.filter((ep) => !seenEpIds.has(ep.id) && canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)),
+  ].slice(0, topK);
   rankedChunkPool = rankedChunkPool.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
   const finalRawChunks = rankedChunkPool.slice(0, maxRawChunks);
   rerankReport.keptEpisodes = finalEpisodes.length;
@@ -542,6 +921,7 @@ export async function recallRelevantEpisodes({
 
   return {
     episodes: finalEpisodes,
+    participantHooks: liveParticipantHooks,
     rawChunks: finalRawChunks,
     rawChunkPool: rankedChunkPool,
     rerankReport,
@@ -677,6 +1057,7 @@ export class RecallCoordinator {
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodes,
+      participantHooks: recalled.participantHooks || [],
       recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,
       focusEntities: recalled.focusEntities,
       currentTurn,

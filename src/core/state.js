@@ -134,12 +134,14 @@ export function createEmptyLedger(mode = 'story') {
     rpg: createEmptyRpgState(),
     turnHashes: {}, // { [turnIndex]: fnv1aHex } for detecting mid-chat single-message deletions
     undoLog: [], // [{ endTurn, prevLastExtractedTurn, snapshot }]
+    sparseCheckpoints: [], // [{ endTurn, snapshot }] every ~100 floors for deep rollback recovery
     indexMeta: {
       namespace: '',
       dim: 1,
       profileHash: 'lexical',
       dirty: true,
       rebuild: false,
+      commitId: '',
       nodeMap: {}, // { logicalKey: nodeId }
       fingerprints: {},
       aliasesFingerprint: '',
@@ -258,8 +260,9 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       if (!isSafeKey(k) || !isRecord(v)) continue;
       out[k] = {
         name: cleanName(v.name || k) || k,
+        core: typeof v.core === 'string' ? v.core.trim() : '',
         summary: String(v.summary ?? '').trim(),
-        tags: Array.isArray(v.tags) ? v.tags.map(cleanName).filter(Boolean).slice(0, 12) : [],
+        tags: Array.isArray(v.tags) ? v.tags.map(cleanName).filter(Boolean).slice(-12) : [],
         updatedAtTurn: Number.isInteger(v.updatedAtTurn) ? v.updatedAtTurn : null,
       };
     }
@@ -299,6 +302,14 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     });
   }
 
+  const safeSparse = [];
+  let prevSparseEnd = -Infinity;
+  for (const cp of (Array.isArray(raw.sparseCheckpoints) ? raw.sparseCheckpoints : [])) {
+    if (!isRecord(cp) || !Number.isInteger(cp.endTurn) || cp.endTurn < 0 || cp.endTurn <= prevSparseEnd || !isRecord(cp.snapshot)) continue;
+    prevSparseEnd = cp.endTurn;
+    safeSparse.push({ endTurn: cp.endTurn, snapshot: normalizeSnapshot(cp.snapshot) });
+  }
+
   const rpgInv = Array.isArray(raw.rpg?.inventory)
     ? raw.rpg.inventory
       .filter((it) => it && typeof it === 'object' && String(it.name ?? '').trim())
@@ -336,6 +347,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     },
     turnHashes: normalizeDictionary(raw.turnHashes),
     undoLog: safeUndoLog,
+    sparseCheckpoints: safeSparse,
     indexMeta: {
       ...indexMeta,
       nodeMap: normalizeDictionary(indexMeta.nodeMap),
@@ -414,9 +426,28 @@ function allocId(ledger, prefix) {
   return `${prefix}-${seq}`;
 }
 
-export function normalizePredicate(predicate, target = null) {
-  const p = cleanName(predicate).replace(/^当前/, '');
-  if (!p) return target ? `对${target}的态度` : '状态';
+export function normalizePredicate(predicate, target = null, aliases = null) {
+  const p = cleanName(predicate).replace(/^(?:当前|目前|现行)/, '');
+  if (!p) return target ? '态度' : '状态';
+  if (target) {
+    const cleanTarget = aliases ? resolveCanonicalName(aliases, target) : cleanName(target);
+    let inner = p;
+    const targetPrefixMatch = inner.match(/^对(.+?)的(.+)$/);
+    if (targetPrefixMatch) {
+      const mentioned = targetPrefixMatch[1];
+      const mentionedCanon = aliases ? resolveCanonicalName(aliases, mentioned) : cleanName(mentioned);
+      if (
+        (cleanTarget && mentionedCanon === cleanTarget)
+        || /^(?:其|对方|Ta|TA|他|她)$/.test(mentioned)
+      ) {
+        inner = targetPrefixMatch[2];
+      }
+    }
+    if (['态度', '看法', '印象', '评价', '态度变化', '关系态度'].includes(inner)) return '态度';
+    if (['信任', '信赖', '信任度'].includes(inner)) return '信任';
+    if (['关系', '关系定位', '彼此关系'].includes(inner)) return '关系';
+    if (['感情', '情感', '好感'].includes(inner)) return '情感';
+  }
   return p;
 }
 
@@ -430,19 +461,20 @@ export function applyFactUpdate(ledger, rawFact, turn) {
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
   const target = rawFact.target ? resolveCanonicalName(ledger.aliases, rawFact.target) : null;
   const isRelation = Boolean(rawFact.isRelation || target);
-  const predicate = normalizePredicate(rawFact.predicate, target);
+  const predicate = normalizePredicate(rawFact.predicate, target, ledger.aliases);
   const object = String(rawFact.object ?? '').trim();
   const trend = rawFact.trend ? cleanName(rawFact.trend) : null;
 
   if (!subject || !predicate || (!object && !rawFact.retract)) return null;
 
-  // Match ALL currently active facts for the canonical (subject, predicate, target) key so post-alias duplicates never coexist
-  const matchingActive = ledger.facts.filter((f) => (
-    f.validUntilTurn === null
-    && resolveCanonicalName(ledger.aliases, f.subject) === subject
-    && f.predicate === predicate
-    && (f.target ? resolveCanonicalName(ledger.aliases, f.target) : null) === target
-  ));
+  // Match ALL currently active facts for the canonical (subject, normalizedPredicate, target) key
+  const matchingActive = ledger.facts.filter((f) => {
+    const fTarget = f.target ? resolveCanonicalName(ledger.aliases, f.target) : null;
+    return f.validUntilTurn === null
+      && resolveCanonicalName(ledger.aliases, f.subject) === subject
+      && normalizePredicate(f.predicate, fTarget, ledger.aliases) === predicate
+      && fTarget === target;
+  });
 
   if (rawFact.retract) {
     if (matchingActive.length > 0) {
@@ -629,18 +661,30 @@ export function applyExtractionBatch(ledger, extraction, {
     for (const d of extraction.dossiers) {
       const name = resolveCanonicalName(ledger.aliases, d?.name);
       if (!name || !isSafeKey(name)) continue;
-      const prev = Object.hasOwn(ledger.dossiers, name)
+      const hadPrev = Object.hasOwn(ledger.dossiers, name);
+      const prev = hadPrev
         ? ledger.dossiers[name]
-        : { name, summary: '', tags: [], updatedAtTurn: endTurn };
-      const mergedTags = Array.from(new Set([
-        ...(prev.tags || []),
-        ...(Array.isArray(d.tags) ? d.tags.map(cleanName).filter(Boolean) : []),
-      ])).slice(0, 12);
+        : { name, core: '', summary: '', tags: [], updatedAtTurn: endTurn };
+      const incomingTags = Array.isArray(d.tags)
+        ? Array.from(new Set(d.tags.map(cleanName).filter(Boolean)))
+        : [];
+      const incomingTagSet = new Set(incomingTags);
+      // Rolling 12-tag LRU: refresh repeated tags to the tail and admit new tags instead of freezing the first 12
+      const mergedTags = [
+        ...(Array.isArray(prev.tags) ? prev.tags : []).filter((t) => !incomingTagSet.has(t)),
+        ...incomingTags,
+      ].slice(-12);
+      const incomingSummary = typeof d.summary === 'string' ? d.summary.trim() : '';
+      const incomingCore = typeof d.core === 'string' ? d.core.trim() : '';
+      const allowSummaryUpdate = !isHistoricalRepair || endTurn >= (prev.updatedAtTurn ?? -1);
+      // Preserve initial established core identity; historical repairs may backfill empty core but never overwrite newer core
+      const nextCore = prev.core
+        ? ((allowSummaryUpdate && incomingCore) ? incomingCore : prev.core)
+        : (incomingCore || (!hadPrev ? incomingSummary : ''));
       ledger.dossiers[name] = {
         name,
-        summary: (!isHistoricalRepair || endTurn >= (prev.updatedAtTurn ?? -1)) && typeof d.summary === 'string' && d.summary.trim()
-          ? d.summary.trim()
-          : prev.summary,
+        core: nextCore,
+        summary: (allowSummaryUpdate && incomingSummary) ? incomingSummary : prev.summary,
         tags: mergedTags,
         updatedAtTurn: isHistoricalRepair ? (prev.updatedAtTurn ?? endTurn) : endTurn,
       };
@@ -733,6 +777,23 @@ export function applyExtractionBatch(ledger, extraction, {
       ledger.undoLog.splice(0, ledger.undoLog.length - 60);
     }
     ledger.lastExtractedTurn = Math.max(prevWatermark, endTurn);
+    // Persist sparse post-batch checkpoints every ~100 floors (up to 40 -> 4,000+ floors) for deep rollback recovery
+    ledger.sparseCheckpoints ||= [];
+    const lastSparse = ledger.sparseCheckpoints.at(-1);
+    if (!lastSparse || (ledger.lastExtractedTurn - lastSparse.endTurn) >= 100) {
+      ledger.sparseCheckpoints.push({
+        endTurn: ledger.lastExtractedTurn,
+        snapshot: {
+          scene: cloneJson(ledger.scene),
+          aliases: cloneJson(ledger.aliases),
+          dossiers: cloneJson(ledger.dossiers),
+          rpg: cloneJson(ledger.rpg),
+        },
+      });
+      if (ledger.sparseCheckpoints.length > 40) {
+        ledger.sparseCheckpoints.splice(0, ledger.sparseCheckpoints.length - 40);
+      }
+    }
   }
   ledger.indexMeta.dirty = true;
 
@@ -784,6 +845,11 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
     ledger.facts = keptFacts;
   };
 
+  // Always prune sparse checkpoints past targetTurn so discarded future branches cannot survive
+  if (Array.isArray(ledger.sparseCheckpoints)) {
+    ledger.sparseCheckpoints = ledger.sparseCheckpoints.filter((cp) => cp && Number.isInteger(cp.endTurn) && cp.endTurn <= targetTurn);
+  }
+
   if (!missingCheckpoint && restoredSnapshot) {
     filterByCut(newLastTurn);
     ledger.scene = cloneJson(restoredSnapshot.scene);
@@ -798,25 +864,41 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
     ledger.rpg = createEmptyRpgState();
     newLastTurn = -1;
     ledger.undoLog = [];
+    ledger.sparseCheckpoints = [];
   } else {
-    // Even if >60-batch undoLog evicted the scene/RPG checkpoint, preserve all valid historical episodes & facts <= targetTurn!
-    filterByCut(targetTurn);
-    if (missingCheckpoint) {
-      ledger.scene = createEmptySceneState();
-      ledger.rpg = createEmptyRpgState();
-      // Drop dossiers stamped from rolled-back future turns
-      for (const [k, d] of Object.entries(ledger.dossiers || {})) {
-        if (Number.isInteger(d?.updatedAtTurn) && d.updatedAtTurn > targetTurn) {
-          delete ledger.dossiers[k];
-        }
-      }
+    const nearestSparse = missingCheckpoint && Array.isArray(ledger.sparseCheckpoints) && ledger.sparseCheckpoints.length > 0
+      ? ledger.sparseCheckpoints.at(-1)
+      : null;
+    if (nearestSparse && nearestSparse.snapshot) {
+      newLastTurn = nearestSparse.endTurn;
+      filterByCut(newLastTurn);
+      ledger.scene = cloneJson(nearestSparse.snapshot.scene);
+      ledger.aliases = cloneJson(nearestSparse.snapshot.aliases);
+      ledger.dossiers = cloneJson(nearestSparse.snapshot.dossiers);
+      ledger.rpg = cloneJson(nearestSparse.snapshot.rpg);
       ledger.undoLog = [];
-      newLastTurn = (ledger.episodes.length > 0 || ledger.facts.length > 0) ? targetTurn : -1;
+    } else {
+      // Even if no checkpoint exists, preserve all valid historical episodes & facts <= targetTurn!
+      filterByCut(targetTurn);
+      if (missingCheckpoint) {
+        ledger.scene = createEmptySceneState();
+        ledger.rpg = createEmptyRpgState();
+        for (const [k, d] of Object.entries(ledger.dossiers || {})) {
+          if (Number.isInteger(d?.updatedAtTurn) && d.updatedAtTurn > targetTurn) {
+            delete ledger.dossiers[k];
+          }
+        }
+        ledger.undoLog = [];
+        newLastTurn = (ledger.episodes.length > 0 || ledger.facts.length > 0) ? targetTurn : -1;
+      }
     }
   }
 
-  // Prune turnHashes beyond effective cut
+  // Prune turnHashes & sparse checkpoints beyond effective cut (after all branches determine newLastTurn)
   const effectiveCut = newLastTurn;
+  if (Array.isArray(ledger.sparseCheckpoints)) {
+    ledger.sparseCheckpoints = ledger.sparseCheckpoints.filter((cp) => cp && Number.isInteger(cp.endTurn) && cp.endTurn <= effectiveCut);
+  }
   if (ledger.turnHashes && typeof ledger.turnHashes === 'object') {
     for (const k of Object.keys(ledger.turnHashes)) {
       const t = Number(k);

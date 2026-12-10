@@ -621,7 +621,8 @@ test('older out-of-order recalls cannot replace the newest committed turn', asyn
   const params = { db, ledger, stableId: 'chat', chat: Array.from({ length: 21 }, () => ({ mes: '雨夜借伞' })), settings: DEFAULT_GLOBAL_SETTINGS };
   const old = coordinator.executeRecall({ ...params, currentTurn: 19 });
   const recent = coordinator.executeRecall({ ...params, currentTurn: 20 });
-  releases[1]({ hits: [] });
+  // currentTurn=19 issues 1 DB query (episode); currentTurn=20 issues 2 split queries (episode + raw_chunk)
+  for (const r of releases.slice(1)) r({ hits: [] });
   const expected = await recent;
   releases[0]({ hits: [] });
   await old;
@@ -797,11 +798,11 @@ test('Astra audit fixes: manual-hide invalidates same-turn cache & mid-flight re
   // its verbatim raw chunk at turn 1 must NOT be falsely deduped away!
   ledger.episodes[0].pinned = true;
   chat[29].mes = '竹林石桌下的玄铁虎符与青玉古卷切莫外传还记得吗？';
-  let observedFilter = null;
+  const observedFilters = [];
   const mockDb = {
     dim: 1,
     async searchAdvanced(_vec, cfg) {
-      observedFilter = cfg.payloadFilter;
+      observedFilters.push(cfg.payloadFilter);
       return { hits: [] };
     },
   };
@@ -820,7 +821,10 @@ test('Astra audit fixes: manual-hide invalidates same-turn cache & mid-flight re
     settings: tightBudgetSettings,
     setPromptFn: (txt) => { promptOut = txt; },
   });
-  assert.deepEqual(observedFilter, { recallable: true, startTurn: { $lte: 29 } });
+  assert.deepEqual(observedFilters, [
+    { kind: 'episode', recallable: true, startTurn: { $lte: 29 } },
+    { kind: 'raw_chunk', recallable: true, startTurn: { $lte: 29 } },
+  ]);
   // Episode 2 was truncated out of episodesBlock, so rawChunksBlock preserves "青玉古卷切莫外传"
   assert.doesNotMatch(coord.lastCommit.sections.episodes, /青玉古卷/);
   assert.match(coord.lastCommit.sections.rawChunks, /青玉古卷切莫外传/);
@@ -1394,4 +1398,142 @@ test('v1.1.3 cross-audit backend hardening: cross-protocol key isolation, o3 400
   });
   assert.equal(injected.text.includes('{{setvar'), false);
   assert.equal(injected.text.includes('{\u200b{setvar'), true);
+});
+
+test('v1.2.0 2000-floor hardening: attitude synonyms, dossier core/LRU tags, participant hooks, sparse checkpoints, warm-sync fast path, and pin reservation', async () => {
+  const { getActiveFactsAtTurn } = await import('../src/core/state.js');
+  const { assembleMemoryInjection } = await import('../src/core/prompt-assembler.js');
+
+  // 1. Paraphrased relation predicates ("态度" / "对林晚的态度" / "看法") supersede cleanly into 1 active fact
+  const ledger = createEmptyLedger('rpg');
+  applyExtractionBatch(ledger, {
+    facts: [{ subject: '沈清秋', isRelation: true, predicate: '态度', target: '林晚', object: '愿以性命相护', trend: '信赖' }],
+    dossiers: [{ name: '沈清秋', summary: '清静峰峰主，幼年曾救过林晚', tags: ['t1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9', 't10', 't11', 't12'] }],
+    episodes: [{ title: '立冬之约', summary: '承诺立冬前归还青铜虎符', hook: '将青铜虎符在立冬前交还给林晚', entities: ['沈清秋', '林晚'], startTurn: 0, endTurn: 3 }],
+    scene: { timeAndPlace: '初夜·山门', presentRoster: [{ name: '沈清秋' }, { name: '林晚' }] },
+    rpgPatch: { worldLabel: '行囊', stats: { 灵石: '10' } },
+  }, { startTurn: 0, endTurn: 3 });
+
+  applyExtractionBatch(ledger, {
+    facts: [{ subject: '沈清秋', isRelation: true, predicate: '对林晚的态度', target: '林晚', object: '视作仇敌', trend: '敌视' }],
+    dossiers: [{ name: '沈清秋', summary: '在茶棚留下了新的批注', tags: ['叛出师门'] }],
+  }, { startTurn: 100, endTurn: 103 });
+
+  applyExtractionBatch(ledger, {
+    facts: [{ subject: '沈清秋', isRelation: true, predicate: '看法', target: '林晚', object: '只当素不相识的路人', trend: '陌生' }],
+  }, { startTurn: 200, endTurn: 203 });
+
+  const active = getActiveFactsAtTurn(ledger, 203).filter((f) => f.isRelation && f.subject === '沈清秋' && f.target === '林晚');
+  assert.equal(active.length, 1);
+  assert.equal(active[0].predicate, '态度');
+  assert.equal(active[0].object, '只当素不相识的路人');
+
+  // 2. Dossier preserves initial core identity AND rolls 12-tag LRU so new tag is not silently dropped
+  assert.equal(ledger.dossiers['沈清秋'].core, '清静峰峰主，幼年曾救过林晚');
+  assert.equal(ledger.dossiers['沈清秋'].summary, '在茶棚留下了新的批注');
+  assert.equal(ledger.dossiers['沈清秋'].tags.length, 12);
+  assert.equal(ledger.dossiers['沈清秋'].tags.includes('叛出师门'), true);
+
+  // 3. Sparse checkpoints preserve scene & RPG on deep rollback beyond 12-entry undoLog
+  for (let t = 204; t <= 420; t += 4) {
+    applyExtractionBatch(ledger, {
+      episodes: [{ title: `第${t}案`, summary: `案卷${t}`, entities: ['顾寒舟', '林晚'], hook: t % 20 === 0 ? `钩子${t}` : '', startTurn: t, endTurn: t + 3 }],
+      scene: { timeAndPlace: `夜·${t}`, presentRoster: [{ name: '顾寒舟' }, { name: '林晚' }] },
+      rpgPatch: { stats: { 层数: String(t) } },
+    }, { startTurn: t, endTurn: t + 3 });
+  }
+  assert.ok(ledger.sparseCheckpoints.length >= 2);
+  const rolled = structuredClone(ledger);
+  rollbackLedgerToTurn(rolled, 299);
+  assert.ok(rolled.scene.timeAndPlace.startsWith('夜·'));
+  assert.ok(Number(rolled.rpg.stats['层数']) <= 299);
+
+  // 4. Participant-keyed hooks survive >20 noisy open hooks in both extractor prompt & recall under heavy pins
+  const chat = Array.from({ length: 440 }, (_, i) => ({
+    mes: `日常寒暄第${i}楼`,
+    is_user: i % 2 === 0,
+    is_system: i < 420,
+    tt_memory_hidden: i < 420,
+  }));
+  chat[439] = { mes: '沈清秋重返山门，问起当年那件事。', is_user: true, is_system: false };
+  const extMsgs = buildExtractionMessages(ledger, [{ turn: 439, msg: chat[439] }], { startTurn: 439, endTurn: 439, userName: '林晚', charName: '沈清秋' });
+  assert.equal(JSON.stringify(extMsgs).includes('青铜虎符'), true);
+
+  // Pin 6 bulky episodes and verify participant hook (立冬之约) is still reserved & emitted!
+  for (const ep of ledger.episodes.slice(5, 11)) {
+    ep.pinned = true;
+    ep.summary = '超长置顶内容反复占位。'.repeat(28);
+  }
+  const rec = await recallRelevantEpisodes({
+    db: null,
+    ledger,
+    chat,
+    currentTurn: 439,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+    userName: '林晚',
+    charName: '沈清秋',
+  });
+  assert.equal(rec.episodes[0].title, '立冬之约');
+  const inj = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: rec.episodes,
+    participantHooks: rec.participantHooks,
+    focusEntities: rec.focusEntities,
+    currentTurn: 439,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+    chat,
+  });
+  assert.equal(inj.text.includes('青铜虎符'), true);
+
+  // 5. TriviumMemoryGraph warm sync uses commit-marker fast path (1 db.get, 0 db.link)
+  let getCount = 0;
+  let linkCount = 0;
+  const fixture = createMockGraphDbApi();
+  const origOpen = fixture.api.open;
+  fixture.api.open = async (...args) => {
+    const db = await origOpen(...args);
+    const origGet = db.get.bind(db);
+    const origLink = db.link.bind(db);
+    db.get = async (...a) => { getCount++; return origGet(...a); };
+    db.link = async (...a) => { linkCount++; return origLink(...a); };
+    return db;
+  };
+  const graph = new TriviumMemoryGraph(fixture.api);
+  await graph.syncLedgerToDb('chat-fast-sync', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, { chat });
+  getCount = 0;
+  linkCount = 0;
+  await graph.syncLedgerToDb('chat-fast-sync', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, { chat });
+  assert.equal(getCount, 1);
+  assert.equal(linkCount, 0);
+
+  // 6. Astra & Opus cross-audit fixes:
+  // (a) Historical repair cannot overwrite newer dossier.core
+  applyExtractionBatch(ledger, {
+    dossiers: [{ name: '沈清秋', core: '旧时代被修补的错误核心', summary: '旧近况' }],
+  }, { startTurn: 10, endTurn: 13, isMidRangeRepair: true });
+  assert.equal(ledger.dossiers['沈清秋'].core, '清静峰峰主，幼年曾救过林晚');
+
+  // (b) In-place archived floor edit invalidates ARCHIVE_CHUNK_CACHE immediately (no stale text)
+  chat[50].mes = '密室石壁上刻着独一无二的星辰星盘。';
+  chat[439] = { mes: '那张独一无二的星辰星盘在哪？', is_user: true, is_system: false };
+  const rec1 = await recallRelevantEpisodes({ db: null, ledger, chat, currentTurn: 439, settings: DEFAULT_GLOBAL_SETTINGS, userName: '林晚', charName: '沈清秋' });
+  assert.equal(rec1.rawChunks.some((c) => c.text.includes('星辰星盘')), true);
+  chat[50].mes = '密室石壁上只有一片空白青苔。';
+  const rec2 = await recallRelevantEpisodes({ db: null, ledger, chat, currentTurn: 439, settings: DEFAULT_GLOBAL_SETTINGS, userName: '林晚', charName: '沈清秋' });
+  assert.equal(rec2.rawChunks.some((c) => c.text.includes('星辰星盘')), false);
+
+  // (c) DB snapshot mismatch (deleted/wrong _ttm_meta) triggers clean full rebuild instead of accepting stale nodes
+  const metaId = ledger.indexMeta.nodeMap._ttm_meta;
+  const nsNodes = fixture.databases.get(ledger.indexMeta.namespace);
+  nsNodes.delete(metaId);
+  const ep0Id = ledger.indexMeta.nodeMap[`ep:${ledger.episodes[0].id}`];
+  nsNodes.get(ep0Id).payload.summary = '陈旧快照里的旧摘要';
+  await graph.syncLedgerToDb('chat-fast-sync', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi, null, { chat });
+  const rebuiltEp0Id = ledger.indexMeta.nodeMap[`ep:${ledger.episodes[0].id}`];
+  assert.equal(nsNodes.get(rebuiltEp0Id).payload.summary, ledger.episodes[0].summary);
+
+  // (d) Extractor strictly bounds openHooks <= 20 even with >20 protagonist-matching hooks
+  const capMsgs = buildExtractionMessages(ledger, [{ turn: 439, msg: { is_user: true, mes: '林晚与顾寒舟商议案卷。' } }], { startTurn: 439, endTurn: 439, userName: '林晚', charName: '沈清秋' });
+  const hookLines = JSON.stringify(capMsgs).match(/ep-\d+: /g) || [];
+  assert.ok(hookLines.length <= 20);
 });

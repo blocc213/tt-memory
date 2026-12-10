@@ -353,6 +353,25 @@ export class TriviumMemoryGraph {
       }
       ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     }
+    const META_KEY = '_ttm_meta';
+    let trustMarker = false;
+    let verifiedMetaId = null;
+    if (!needsFullRebuild && !ledger.indexMeta.rebuild && ledger.indexMeta.commitId) {
+      const existingMetaId = ledger.indexMeta.nodeMap[META_KEY];
+      if (Number.isSafeInteger(existingMetaId)) {
+        const metaNode = await db.get(existingMetaId);
+        if (metaNode?.payload?.kind === 'meta' && metaNode.payload.commitId === ledger.indexMeta.commitId) {
+          trustMarker = true;
+          verifiedMetaId = existingMetaId;
+        }
+      }
+      // A previously published commit marker failed DB verification (e.g. DB restored to older snapshot/reset):
+      // trigger clean full rebuild instead of trusting old nodeMap IDs or accepting stale node versions.
+      if (!trustMarker) {
+        ledger.indexMeta.rebuild = true;
+      }
+    }
+
     const didFullRebuild = Boolean(needsFullRebuild || ledger.indexMeta.rebuild);
     if (didFullRebuild) {
       options.signal?.throwIfAborted();
@@ -367,12 +386,25 @@ export class TriviumMemoryGraph {
       }
       ledger.indexMeta.nodeMap = {};
       ledger.indexMeta.fingerprints = {};
+      ledger.indexMeta.commitId = '';
+      verifiedMetaId = null;
+      trustMarker = false;
       ledger.indexMeta.rebuild = false;
       ledger.indexMeta.schemaVer = 2;
       ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
     }
+
     let deletedAny = false;
     const fingerprints = ledger.indexMeta.fingerprints ||= {};
+    const invalidateCommitMarker = async () => {
+      if (Number.isSafeInteger(verifiedMetaId)) {
+        try { await db.delete(verifiedMetaId); } catch { /* ignore */ }
+        verifiedMetaId = null;
+      }
+      delete ledger.indexMeta.nodeMap[META_KEY];
+      ledger.indexMeta.commitId = '';
+    };
+
     // Payload, text and vector must all describe the same canonical version.
     const versionedEntries = [
       ...ledger.episodes.map((ep) => [`ep:${ep.id}`, JSON.stringify(ep)]),
@@ -382,6 +414,7 @@ export class TriviumMemoryGraph {
     for (const [key, fp] of versionedEntries) {
       const id = ledger.indexMeta.nodeMap[key];
       if (Number.isSafeInteger(id) && fingerprints[key] !== fp) {
+        if (ledger.indexMeta.commitId) await invalidateCommitMarker();
         await db.delete(id);
         delete ledger.indexMeta.nodeMap[key];
         delete fingerprints[key];
@@ -399,6 +432,7 @@ export class TriviumMemoryGraph {
 
     // Delete nodes removed by rollback or manual deletion (skip unloaded null chat floors so history isn't wiped)
     for (const [key, nodeId] of Object.entries(ledger.indexMeta.nodeMap)) {
+      if (key === META_KEY) continue;
       if (key.startsWith('chk:')) {
         const turnIdx = Number(key.split(':')[1]);
         if (Array.isArray(options.chat) && Number.isInteger(turnIdx) && turnIdx >= 0 && turnIdx < options.chat.length && options.chat[turnIdx] == null) {
@@ -409,6 +443,7 @@ export class TriviumMemoryGraph {
         || key.startsWith('fact:')
         || (rawChunks !== null && key.startsWith('chk:'));
       if (isManagedRecord && !desiredKeys.has(key)) {
+        if (ledger.indexMeta.commitId) await invalidateCommitMarker();
         await db.delete(nodeId);
         delete ledger.indexMeta.nodeMap[key];
         delete fingerprints[key];
@@ -416,23 +451,44 @@ export class TriviumMemoryGraph {
       }
     }
 
-    // Collect episodes & facts missing from nodeMap (or all if full rebuild)
+    // Collect episodes, facts & chunks missing or version-mismatched in DB
+    // (fast path via verified commit marker; full content-hash verification on partial-resume without marker)
     const missingEpisodes = [];
     for (const ep of ledger.episodes) {
       const key = `ep:${ep.id}`;
+      const epJson = JSON.stringify(ep);
       const existingId = ledger.indexMeta.nodeMap[key];
-      const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
-      const present = Boolean(node && node.payload?.kind === 'episode' && node.payload?.epId === ep.id);
-      if (!present) missingEpisodes.push(ep);
+      if (trustMarker && Number.isSafeInteger(existingId) && fingerprints[key] === epJson) continue;
+      const expectedFp = fnv1aHex(epJson);
+      const node = !didFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+      const owned = Boolean(node && node.payload?.kind === 'episode' && node.payload?.epId === ep.id);
+      const present = owned && node.payload?.fp === expectedFp;
+      if (!present) {
+        if (owned) {
+          await db.delete(existingId);
+          delete ledger.indexMeta.nodeMap[key];
+          deletedAny = true;
+        }
+        missingEpisodes.push(ep);
+      }
     }
 
     const missingFacts = [];
     for (const f of ledger.facts) {
       const key = `fact:${f.id}`;
+      const factJson = JSON.stringify(f);
       const existingId = ledger.indexMeta.nodeMap[key];
-      const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
-      const present = Boolean(node && node.payload?.kind === 'fact' && node.payload?.factId === f.id);
+      if (trustMarker && Number.isSafeInteger(existingId) && fingerprints[key] === factJson) continue;
+      const expectedFp = fnv1aHex(factJson);
+      const node = !didFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+      const owned = Boolean(node && node.payload?.kind === 'fact' && node.payload?.factId === f.id);
+      const present = owned && node.payload?.fp === expectedFp;
       if (!present) {
+        if (owned) {
+          await db.delete(existingId);
+          delete ledger.indexMeta.nodeMap[key];
+          deletedAny = true;
+        }
         missingFacts.push(f);
       }
     }
@@ -441,10 +497,33 @@ export class TriviumMemoryGraph {
     if (rawChunks) {
       for (const c of rawChunks) {
         const existingId = ledger.indexMeta.nodeMap[c.key];
-        const node = !needsFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
-        const present = Boolean(node && node.payload?.kind === 'raw_chunk' && node.payload?.chunkKey === c.key);
-        if (!present) missingChunks.push(c);
+        if (trustMarker && Number.isSafeInteger(existingId) && fingerprints[c.key] === c.hash) continue;
+        const node = !didFullRebuild && Number.isInteger(existingId) ? await db.get(existingId) : null;
+        const owned = Boolean(node && node.payload?.kind === 'raw_chunk' && node.payload?.chunkKey === c.key);
+        const present = owned && node.payload?.fp === c.hash;
+        if (!present) {
+          if (owned) {
+            await db.delete(existingId);
+            delete ledger.indexMeta.nodeMap[c.key];
+            deletedAny = true;
+          }
+          missingChunks.push(c);
+        }
       }
+    }
+
+    // Warm no-op fast return: commit marker matched & zero deletions/insertions -> zero redundant links/rebuilds!
+    if (trustMarker && !deletedAny && missingEpisodes.length === 0 && missingFacts.length === 0 && missingChunks.length === 0) {
+      ledger.indexMeta.dirty = false;
+      ledger.indexMeta.rebuild = false;
+      ledger.indexMeta.schemaVer = 2;
+      ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
+      return db;
+    }
+
+    // Invalidate previous commit marker before mutating DB so partial crashes always trigger full verification next time
+    if (ledger.indexMeta.commitId) {
+      await invalidateCommitMarker();
     }
 
     const batchSize = Math.max(1, Math.floor(Number(options.batchSize) || 32));
@@ -477,6 +556,7 @@ export class TriviumMemoryGraph {
 
     let indexedAnyText = false;
     const insertedEpisodeIds = new Set();
+    const insertedFactIds = new Set();
     const insertedChunkKeys = new Set();
 
     const finalizeEdgesAndTextIndex = async () => {
@@ -484,7 +564,7 @@ export class TriviumMemoryGraph {
       for (const ep of ledger.episodes) {
         const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
         for (const causeId of ep.causedBy || []) {
-          if (!insertedEpisodeIds.has(ep.id) && !insertedEpisodeIds.has(causeId)) continue;
+          if (trustMarker && !insertedEpisodeIds.has(ep.id) && !insertedEpisodeIds.has(causeId)) continue;
           const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
           if (Number.isInteger(epNodeId) && Number.isInteger(causeNodeId)) {
             await db.link(epNodeId, causeNodeId, 'caused_by', 0.9);
@@ -493,8 +573,10 @@ export class TriviumMemoryGraph {
         }
       }
 
-      // Replacing a predecessor removes incoming edges from unchanged descendants too.
+      // Link fact evolution edges (for newly inserted facts, or all facts during full verification / non-marker repair)
       for (const f of ledger.facts) {
+        if (!f.evolvedFrom) continue;
+        if (trustMarker && !insertedFactIds.has(f.id) && !insertedFactIds.has(f.evolvedFrom)) continue;
         const id = ledger.indexMeta.nodeMap[`fact:${f.id}`];
         const previousId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
         if (Number.isSafeInteger(id) && Number.isSafeInteger(previousId)) {
@@ -503,22 +585,33 @@ export class TriviumMemoryGraph {
         }
       }
 
-      // Reconnect episode <-> raw_chunk evidence edges whenever either side was inserted/recreated
-      if (insertedEpisodeIds.size > 0 || insertedChunkKeys.size > 0) {
-        const chunkEntries = Object.entries(ledger.indexMeta.nodeMap)
-          .filter(([k, id]) => k.startsWith('chk:') && Number.isSafeInteger(id))
-          .map(([key, id]) => ({ key, id, turn: Number(key.split(':')[1]) }))
-          .filter((c) => Number.isInteger(c.turn));
+      // Reconnect episode <-> raw_chunk evidence edges indexed by turn bucket (O(E * span) instead of O(E * C)!).
+      // When !trustMarker (e.g. crash/partial resume), repair all evidence edges instead of pruning to inserted endpoints only.
+      if (!trustMarker || insertedEpisodeIds.size > 0 || insertedChunkKeys.size > 0) {
+        const chunksByTurn = new Map();
+        for (const [key, id] of Object.entries(ledger.indexMeta.nodeMap)) {
+          if (!key.startsWith('chk:') || !Number.isSafeInteger(id)) continue;
+          const turn = Number(key.split(':')[1]);
+          if (!Number.isInteger(turn)) continue;
+          let bucket = chunksByTurn.get(turn);
+          if (!bucket) chunksByTurn.set(turn, bucket = []);
+          bucket.push({ key, id, turn });
+        }
 
         for (const ep of ledger.episodes) {
           const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
           if (!Number.isSafeInteger(epNodeId)) continue;
           const epIsNew = insertedEpisodeIds.has(ep.id);
-          for (const c of chunkEntries) {
-            if (c.turn < ep.startTurn || c.turn > ep.endTurn) continue;
-            if (!epIsNew && !insertedChunkKeys.has(c.key)) continue;
-            await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
-            await db.link(c.id, epNodeId, 'in_episode', 0.8);
+          const lo = Math.max(0, ep.startTurn ?? 0);
+          const hi = Math.max(lo, ep.endTurn ?? lo);
+          for (let t = lo; t <= hi; t++) {
+            const bucket = chunksByTurn.get(t);
+            if (!bucket) continue;
+            for (const c of bucket) {
+              if (trustMarker && !epIsNew && !insertedChunkKeys.has(c.key)) continue;
+              await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
+              await db.link(c.id, epNodeId, 'in_episode', 0.8);
+            }
           }
         }
       }
@@ -543,10 +636,12 @@ export class TriviumMemoryGraph {
           const vec = (epVectors && Array.isArray(epVectors[i]) && epVectors[i].length === dim)
             ? epVectors[i]
             : this.zeroOrUnitVector(dim);
+          const epJson = JSON.stringify(ep);
           const id = await db.insert(vec, {
             kind: 'episode',
             recallable: true,
             epId: ep.id,
+            fp: fnv1aHex(epJson),
             title: ep.title,
             summary: ep.summary,
             quotes: ep.quotes || [],
@@ -560,7 +655,7 @@ export class TriviumMemoryGraph {
             pinned: Boolean(ep.pinned),
           });
           ledger.indexMeta.nodeMap[`ep:${ep.id}`] = id;
-          fingerprints[`ep:${ep.id}`] = JSON.stringify(ep);
+          fingerprints[`ep:${ep.id}`] = epJson;
           insertedEpisodeIds.add(ep.id);
 
           await db.indexText(id, this.episodeIndexText(ep));
@@ -596,9 +691,11 @@ export class TriviumMemoryGraph {
           const vec = (factVectors && Array.isArray(factVectors[i]) && factVectors[i].length === dim)
             ? factVectors[i]
             : this.zeroOrUnitVector(dim);
+          const factJson = JSON.stringify(f);
           const id = await db.insert(vec, {
             kind: 'fact',
             factId: f.id,
+            fp: fnv1aHex(factJson),
             subject: f.subject,
             predicate: f.predicate,
             object: f.object,
@@ -613,7 +710,8 @@ export class TriviumMemoryGraph {
             pinned: Boolean(f.pinned),
           });
           ledger.indexMeta.nodeMap[`fact:${f.id}`] = id;
-          fingerprints[`fact:${f.id}`] = JSON.stringify(f);
+          insertedFactIds.add(f.id);
+          fingerprints[`fact:${f.id}`] = factJson;
 
           await db.indexText(id, this.factIndexText(f));
           await db.indexKeyword(id, f.subject);
@@ -664,6 +762,7 @@ export class TriviumMemoryGraph {
             kind: 'raw_chunk',
             recallable: true,
             chunkKey: c.key,
+            fp: c.hash,
             startTurn: c.turn,
             turn: c.turn,
             partIdx: c.partIdx,
@@ -720,6 +819,17 @@ export class TriviumMemoryGraph {
       ...ledger.episodes.map((ep) => [`ep:${ep.id}`, JSON.stringify(ep)]),
       ...ledger.facts.map((f) => [`fact:${f.id}`, JSON.stringify(f)]),
     ]);
+
+    // Publish verified commit marker ONLY after all nodes, edges, and text index succeeded
+    const nextCommitId = fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${ledger.episodes.length}:${ledger.facts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
+    const metaNodeId = await db.insert(this.zeroOrUnitVector(dim), {
+      kind: 'meta',
+      commitId: nextCommitId,
+    });
+    ledger.indexMeta.nodeMap[META_KEY] = metaNodeId;
+    ledger.indexMeta.commitId = nextCommitId;
+    await db.flush();
+
     ledger.indexMeta.rebuild = false;
     ledger.indexMeta.dirty = false;
     ledger.indexMeta.schemaVer = 2;

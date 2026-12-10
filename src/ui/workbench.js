@@ -1063,7 +1063,11 @@ export class MemoryWorkbenchUI {
       ${this.dossierEditing ? `
         <div class="ttm-dos-edit-box">
           <div class="ttm-field">
-            <label for="ttm-dos-sum">一句话画像 / 当前处境</label>
+            <label for="ttm-dos-core">核心身份（常驻记忆，不被日常近况覆盖）</label>
+            <input type="text" id="ttm-dos-core" value="${esc(dossier.core || '')}" placeholder="如：清静峰峰主，幼年曾救过主角">
+          </div>
+          <div class="ttm-field" style="margin-top:8px;">
+            <label for="ttm-dos-sum">当前处境 / 最新近况</label>
             <input type="text" id="ttm-dos-sum" value="${esc(dossier.summary)}" placeholder="如：主动守护母亲的边界">
           </div>
           <div class="ttm-field" style="margin-top:8px;">
@@ -1075,7 +1079,11 @@ export class MemoryWorkbenchUI {
           </div>
         </div>
       ` : `
-        <p class="ttm-dos-sum">${esc(dossier.summary || (dossier.tags?.length ? dossier.tags.join(' · ') : '暂无人物核心画像'))}</p>
+        <p class="ttm-dos-sum">${esc(
+          dossier.core && dossier.summary && dossier.core !== dossier.summary
+            ? `${dossier.core}｜近况：${dossier.summary}`
+            : (dossier.core || dossier.summary || (dossier.tags?.length ? dossier.tags.join(' · ') : '暂无人物核心画像'))
+        )}</p>
       `}
 
       ${keyMoments.length > 0 ? `
@@ -1164,10 +1172,13 @@ export class MemoryWorkbenchUI {
     box.querySelector('#ttm-dos-save')?.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       try {
+        const nextCore = box.querySelector('#ttm-dos-core')?.value.trim() ?? (dossier.core || '');
+        const nextSum = box.querySelector('#ttm-dos-sum').value.trim();
         ledger.dossiers[name] = {
           name,
-          summary: box.querySelector('#ttm-dos-sum').value.trim(),
-          tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+          core: nextCore,
+          summary: nextSum,
+          tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(-12),
           updatedAtTurn: Math.max(0, currentTurn),
         };
         await this.ctrl.persistLedger();
