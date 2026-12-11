@@ -12,7 +12,10 @@ import {
   registerAlias,
   resolveCanonicalName,
   rollbackLedgerToTurn,
+  undoConsolidationRun,
 } from '../src/core/state.js';
+import { applyConsolidationProposals, buildConsolidationCandidates } from '../src/core/consolidation.js';
+import { buildExtractionMessages } from '../src/ai/extractor.js';
 import {
   OWNED_HIDE_FLAG,
   adoptHiddenFloorsInRange,
@@ -22,7 +25,8 @@ import {
   restoreAllAutoHidden,
 } from '../src/core/hide-manager.js';
 import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
-import { assembleMemoryInjection, estimateTokens, formatEpisodesBlock } from '../src/core/prompt-assembler.js';
+import { assembleMemoryInjection, assembleStablePrefix, estimateTokens, formatEpisodesBlock } from '../src/core/prompt-assembler.js';
+import { polishChapterWithLlm, syncLocalChapters } from '../src/core/chapters.js';
 import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
 
 test('bi-temporal facts preserve evolution history instead of overwriting', () => {
@@ -413,4 +417,373 @@ test('v1.6.0 core hardening: prototype keys rejected, negative inventory blocked
   assert.equal(safeNorm.episodes.length, 2);
   assert.equal(safeNorm.episodes[0].quotes.length, 8);
   assert.equal(safeNorm.episodes[1].id, 'ep-1');
+});
+
+test('v2.0 Stage 1-2: autoHide hysteresis, RPG per-item truncation + lastChangedTurn, dossier 45% cap & recalledFactIds', () => {
+  // 1. Auto-hide hysteresis establishes initial frontier, then batches subsequent advances
+  const chat = Array.from({ length: 35 }, (_, i) => ({ is_user: i % 2 === 0, mes: `第${i + 1}楼`, is_system: false }));
+  const r1 = reconcileAutoHide(chat, { enabled: true, keepVisibleTurns: 20, lastExtractedTurn: 30, hysteresis: 12 });
+  assert.equal(r1.changedCount, 11, 'initial pass establishes frontier through turn 10');
+  // Advance 5 floors (< hysteresis 12): frontier must stay frozen to preserve prompt cache
+  for (let i = 35; i < 40; i++) chat.push({ is_user: i % 2 === 0, mes: `第${i + 1}楼`, is_system: false });
+  const r2 = reconcileAutoHide(chat, { enabled: true, keepVisibleTurns: 20, lastExtractedTurn: 35, hysteresis: 12 });
+  assert.equal(r2.changedCount, 0, '5 new floors < hysteresis 12 should freeze frontier');
+  // Advance past hysteresis (12+ floors past turn 10 -> hideThroughTurn = 43 - 20 = 23): advances cleanly
+  for (let i = 40; i < 45; i++) chat.push({ is_user: i % 2 === 0, mes: `第${i + 1}楼`, is_system: false });
+  const r3 = reconcileAutoHide(chat, { enabled: true, keepVisibleTurns: 20, lastExtractedTurn: 43, hysteresis: 12 });
+  assert.equal(r3.changedCount, 13, 'once excess reaches hysteresis, frontier advances in one batch');
+
+  // 2. RPG inventory stamps lastChangedTurn, prioritizes mentioned & recent items, and never drops active quests
+  const ledger = createEmptyLedger('rpg');
+  for (let i = 0; i < 15; i++) {
+    applyExtractionBatch(ledger, {
+      rpgPatch: {
+        worldLabel: '玄幻行囊',
+        inventoryChanges: [{ name: `杂物${i}`, op: 'set', qty: 1, desc: '一长段用来占满行囊预算的冗余描述文字内容'.repeat(3) }],
+      },
+    }, { startTurn: i, endTurn: i });
+  }
+  applyExtractionBatch(ledger, {
+    rpgPatch: {
+      inventoryChanges: [{ name: '玄铁令牌', op: 'set', qty: 1, desc: '师门信物' }],
+      questChanges: [{ name: '寻找失落剑鞘', status: 'active', desc: '线索指向落霞谷' }],
+    },
+  }, { startTurn: 20, endTurn: 20 });
+  const tokenItem = ledger.rpg.inventory.find((x) => x.name === '玄铁令牌');
+  assert.equal(tokenItem.lastChangedTurn, 20);
+
+  // Also test dossier 45% cap & recalledFactIds priority
+  for (let i = 0; i < 6; i++) {
+    ledger.dossiers[`角色${i}`] = {
+      name: `角色${i}`,
+      identity: `超级长的一段身份档案背景说明用来尝试挤爆人物档案预算${i}`.repeat(2),
+      tags: ['标签甲', '标签乙', '标签丙'],
+      status: '活跃',
+      lastSeenTurn: 20,
+    };
+  }
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '冷门角色', predicate: '秘密', object: '藏着青铜钥匙', isRelation: false },
+      { subject: '角色0', predicate: '位置', object: '客栈二楼', isRelation: false },
+    ],
+  }, { startTurn: 21, endTurn: 21 });
+  const targetFact = ledger.facts.find((f) => f.object === '藏着青铜钥匙');
+
+  const assembled = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: [],
+    recalledFactIds: [targetFact.id],
+    focusEntities: ['角色0', '角色1', '角色2', '角色3'],
+    recentQueryText: '我想查一下杂物0和玄铁令牌在哪里',
+    currentTurn: 25,
+    settings: {
+      ...DEFAULT_GLOBAL_SETTINGS,
+      tokenBudget: { scene: 200, rpg: 180, relations: 240, episodes: 400, rawChunks: 200 },
+    },
+    chat: Array.from({ length: 26 }, (_, i) => ({ is_user: i % 2 === 0, mes: `m${i}` })),
+  });
+  assert.equal(assembled.text.includes('寻找失落剑鞘'), true, 'active quests must be preserved even under tight RPG budget');
+  assert.equal(assembled.text.includes('杂物0'), true, 'query-mentioned inventory item must be prioritized');
+  assert.equal(assembled.text.includes('藏着青铜钥匙'), true, 'recalledFactIds must be injected despite many focus dossiers');
+});
+
+test('v2.0 Stage 3: L3 chapters, LLM hallucination guard, /hide & rollback invalidation, byte-identical stable prefix & dedupe', async () => {
+  const ledger = createEmptyLedger('story');
+  const chat = Array.from({ length: 140 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: `第${i + 1}楼剧情对话内容`,
+    is_system: i < 115,
+    tt_memory_hidden: i < 115 ? true : undefined,
+  }));
+  // Populate 26 batches (4 floors each => 0..103), forming 2 sealed chapters + unsealed D4 seam (104..115)
+  for (let b = 0; b < 29; b++) {
+    const s = b * 4;
+    const e = s + 3;
+    applyExtractionBatch(ledger, {
+      episodes: [{
+        title: `剧情事件${b + 1}`,
+        summary: `第${b + 1}阶段在青云山发生的关键推进。`,
+        entities: ['林辰', '苏瑶'],
+        importance: b % 6 === 0 ? 'milestone' : 'normal',
+        hook: b === 2 ? '青铜密钥的下落' : '',
+        startTurn: s,
+        endTurn: e,
+      }],
+    }, { startTurn: s, endTurn: e });
+  }
+  ledger.dossiers['林辰'] = { name: '林辰', core: '剑修', summary: '在青云山', tags: [], updatedAtTurn: 10 };
+  ledger.dossiers['域外魔王'] = { name: '域外魔王', core: '未出场反派', summary: '远在天边', tags: [], updatedAtTurn: 10 };
+  ledger.indexMeta.dirty = false;
+  const seqBefore = ledger.nextSeq;
+  const undoLenBefore = ledger.undoLog.length;
+
+  // 1. Deterministic local chapter build: 0 API cost, 0 nextSeq/undoLog/indexMeta.dirty mutation!
+  const syncRes = syncLocalChapters(ledger, chat);
+  assert.equal(ledger.nextSeq, seqBefore, 'syncLocalChapters must never consume nextSeq');
+  assert.equal(ledger.undoLog.length, undoLenBefore, 'syncLocalChapters must never touch undoLog');
+  assert.equal(ledger.indexMeta.dirty, false, 'syncLocalChapters must never dirty TriviumDB indexMeta');
+  assert.ok(syncRes.chapters.length >= 2, `expected >=2 sealed chapters, got ${syncRes.chapters.length}`);
+  assert.equal(syncRes.chapters[0].status, 'local');
+
+  // 2. LLM chapter polish rejects hallucinated out-of-chapter entity & bad epId, accepts grounded JSON
+  const ch0 = ledger.chapters[0];
+  const fakeSettings = {
+    ...DEFAULT_GLOBAL_SETTINGS,
+    logisticsApi: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k' },
+  };
+  const badHallucination = await polishChapterWithLlm(ch0, ledger, fakeSettings, {
+    chat,
+    llmFn: async () => JSON.stringify({
+      title: '青云初遇',
+      synopsis: '林辰与苏瑶在青云山遭遇了域外魔王的伏击，展开激烈决战并夺回古剑。',
+      turningPoints: [{ epId: ch0.sourceEpIds[0], text: '初次遇险' }],
+    }),
+  });
+  assert.equal(badHallucination.ok, false, 'must reject synopsis introducing out-of-chapter entity 域外魔王');
+
+  const badEpId = await polishChapterWithLlm(ch0, ledger, fakeSettings, {
+    chat,
+    llmFn: async () => JSON.stringify({
+      title: '青云初遇',
+      synopsis: '林辰与苏瑶在青云山历经多番试炼，逐步揭开了青铜密钥的线索并结下同盟。',
+      turningPoints: [{ epId: 'ep-99999', text: '不存在的转折' }],
+    }),
+  });
+  assert.equal(badEpId.ok, false, 'must reject ungrounded turningPoint epId');
+
+  const goodPolish = await polishChapterWithLlm(ch0, ledger, fakeSettings, {
+    chat,
+    llmFn: async () => JSON.stringify({
+      title: '青云山风云',
+      synopsis: '林辰与苏瑶在青云山完成初期探查与多轮试炼，留下了关于青铜密钥下落的重要伏笔。',
+      turningPoints: [{ epId: ch0.sourceEpIds[0], text: '青云山初探启动' }],
+    }),
+  });
+  assert.equal(goodPolish.ok, true);
+  assert.equal(goodPolish.chapter.status, 'llm');
+  ledger.chapters[0] = goodPolish.chapter;
+
+  // 3. Stable prefix byte-equality across adjacent turns & cross-section pin dedupe + D4 current-chapter seam
+  const pinnedEp = ledger.episodes[0];
+  pinnedEp.pinned = true;
+  const stableT1 = assembleStablePrefix({ ledger, settings: DEFAULT_GLOBAL_SETTINGS, chat });
+  const stableT2 = assembleStablePrefix({ ledger, settings: DEFAULT_GLOBAL_SETTINGS, chat });
+  assert.equal(stableT1.text, stableT2.text, 'tt_memory_stable must be byte-identical across turns');
+  assert.equal(stableT1.hash, stableT2.hash);
+  assert.equal(stableT1.text.includes('青云山风云'), true);
+  assert.equal(stableT1.pinnedEpisodeIds.includes(pinnedEp.id), true);
+
+  const dyn = assembleMemoryInjection({
+    ledger,
+    recalledEpisodes: [],
+    stablePinnedEpisodeIds: stableT1.pinnedEpisodeIds,
+    stablePinnedFactIds: stableT1.pinnedFactIds,
+    stableText: stableT1.text,
+    currentTurn: 135,
+    settings: DEFAULT_GLOBAL_SETTINGS,
+    chat,
+  });
+  assert.equal(dyn.emittedEpisodes.some((e) => e.id === pinnedEp.id), false, 'pinned ep in stable prefix must not duplicate in dynamic context');
+  // Unsealed chapter episodes (after last sealed chapter endTurn and before visible tail 115) should appear in D4 seam!
+  const lastSealedEnd = ledger.chapters[ledger.chapters.length - 1].endTurn;
+  assert.equal(dyn.emittedEpisodes.some((e) => e.startTurn > lastSealedEnd), true, 'D4 current-chapter seam must include unsealed hidden episodes');
+
+  // 4. Manual /hide on a member floor immediately invalidates the LLM chapter and scrubs its title!
+  const hiddenTurn = ch0.startTurn;
+  chat[hiddenTurn] = { is_user: true, mes: '私密楼层', is_system: true }; // manual hide (no tt_memory_hidden)
+  syncLocalChapters(ledger, chat);
+  assert.equal(ledger.chapters.some((c) => c.title === '青云山风云'), false, 'manual /hide must invalidate old LLM chapter title');
+
+  // 5. Rollback prunes chapters past effectiveCut
+  const beforeRbCount = ledger.chapters.length;
+  rollbackLedgerToTurn(ledger, 20);
+  assert.equal(ledger.chapters.length, 0, `rollback to turn 20 must prune all chapters (was ${beforeRbCount})`);
+});
+
+test('v2.0 Stage 4: entity-grouped facts, expectedFactId & slot norm, grounded hooks, sleep consolidation immunity/fuse/undo/rollback', () => {
+  const ledger = createEmptyLedger('story');
+  // 1. Returning NPC facts survive 30 protagonist facts thanks to 6x4 entity grouping with [factId]
+  ledger.dossiers['林辰'] = { name: '林辰', core: '主角', summary: '', tags: [], updatedAtTurn: 0 };
+  ledger.dossiers['陆老掌柜'] = { name: '陆老掌柜', core: '客栈掌柜', summary: '', tags: [], updatedAtTurn: 0 };
+  applyExtractionBatch(ledger, {
+    facts: [{ subject: '陆老掌柜', predicate: '秘密', object: '地窖藏着旧密道', isRelation: false }],
+    episodes: [{
+      title: '客栈密约',
+      summary: '陆老掌柜提到地窖密道',
+      entities: ['陆老掌柜'],
+      hook: '地窖密道通向何处',
+      startTurn: 0,
+      endTurn: 1,
+    }],
+  }, { startTurn: 0, endTurn: 1 });
+  for (let i = 2; i <= 32; i++) {
+    applyExtractionBatch(ledger, {
+      facts: [{ subject: '林辰', predicate: `琐事${i}`, object: `第${i}件琐事`, isRelation: false }],
+    }, { startTurn: i, endTurn: i });
+  }
+  const msgs = buildExtractionMessages(ledger, [{ turn: 33, msg: { is_user: true, mes: '林辰再次回到客栈询问陆老掌柜。' } }], {
+    startTurn: 33,
+    endTurn: 33,
+    userName: '林辰',
+    charName: '苏瑶',
+  });
+  assert.equal(msgs[1].content.includes('地窖藏着旧密道'), true, 'returning NPC fact must not be drowned out by 30 protagonist facts');
+  const npcFact = ledger.facts.find((f) => f.subject === '陆老掌柜');
+  assert.equal(msgs[1].content.includes(`[${npcFact.id}]`), true, 'reference fact must carry [factId] for expectedFactId');
+
+  // 2. expectedFactId retract & pinned/userLocked immunity + grounded resolvedHooks
+  npcFact.pinned = true;
+  applyExtractionBatch(ledger, {
+    facts: [{ subject: '陆老掌柜', predicate: '秘密', object: '', expectedFactId: npcFact.id, retract: true }],
+    resolvedHooks: [ledger.episodes[0].id],
+  }, { startTurn: 34, endTurn: 34, sliceText: '今天天气晴朗，我们在山脚下买了两斤梨子。' });
+  assert.equal(npcFact.validUntilTurn, null, 'pinned fact must be immune to AI retract');
+  assert.equal(ledger.episodes[0].hookResolved, false, 'ungrounded resolvedHooks must be rejected');
+
+  // Grounded hook resolution succeeds when unlocked and sliceText matches entity/hook
+  applyExtractionBatch(ledger, {
+    resolvedHooks: [ledger.episodes[0].id],
+  }, { startTurn: 35, endTurn: 35, sliceText: '陆老掌柜打开了地窖密道，带我们走了出去。' });
+  assert.equal(ledger.episodes[0].hookResolved, true, 'grounded hook resolution must succeed');
+  // Reopen for consolidation tests
+  ledger.episodes[0].hookResolved = false;
+  ledger.episodes[0].hookResolvedAtTurn = null;
+
+  // 3. Sleep consolidation: pinned/userLocked immunity, batch fuse, quote check, undo & rollback reversal
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '苏瑶', predicate: '真实身份', object: '青云派外门弟子', isRelation: false },
+    ],
+    episodes: [
+      { title: '旧誓言', summary: '苏瑶约定百日后重逢', entities: ['苏瑶'], hook: '百日重逢之约', startTurn: 36, endTurn: 36 },
+      { title: '客栈揭秘', summary: '陆老掌柜亲手打开地窖密道并指出出口就在城西破庙。', entities: ['陆老掌柜'], startTurn: 200, endTurn: 200 },
+    ],
+  }, { startTurn: 36, endTurn: 200 });
+  const lockedFact = ledger.facts.find((f) => f.subject === '苏瑶');
+  assert.equal(lockedFact.predicate, '身份', 'slot normalization maps 真实身份 -> 身份');
+  lockedFact.userLocked = true;
+
+  // Add duplicate unlocked facts for 张三
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '张三', predicate: '旧称呼', object: '铁匠铺学徒', isRelation: false },
+      { subject: '张三', predicate: '身份', object: '铁匠铺学徒', isRelation: false },
+    ],
+  }, { startTurn: 201, endTurn: 201 });
+  const zFacts = ledger.facts.filter((f) => f.subject === '张三');
+
+  // Candidates must exclude pinned/userLocked
+  const cands = buildConsolidationCandidates(ledger);
+  assert.equal(cands.candidateFacts.some((f) => f.id === lockedFact.id || f.id === npcFact.id), false);
+
+  // Batch anomaly fuse (>8 valid duplicate retires aborts entire batch with 0 changes)
+  for (let i = 0; i < 10; i++) {
+    applyExtractionBatch(ledger, {
+      facts: [{ subject: '路人乙', predicate: `旧槽${i}`, object: '完全一致的重复值', isRelation: false }],
+    }, { startTurn: 202 + i, endTurn: 202 + i });
+  }
+  const bFacts = ledger.facts.filter((f) => f.subject === '路人乙');
+  const fuseRes = applyConsolidationProposals(
+    ledger,
+    bFacts.slice(0, 9).map((f) => ({ op: 'retire_duplicate', targetFactId: f.id, keepFactId: bFacts[9].id })),
+    { atTurn: 215 },
+  );
+  assert.equal(fuseRes.applied, 0);
+  assert.equal(fuseRes.abortedReason, 'too_many_retires');
+  assert.equal(bFacts[0].validUntilTurn, null, 'aborted fuse batch must not touch any record');
+
+  // Valid consolidation batch: retire duplicate + grounded resolve_hook + mark_dormant + ignore locked & bad quote
+  const epInnHook = ledger.episodes[0];
+  const epSwearHook = ledger.episodes.find((e) => e.title === '旧誓言');
+  const epEvidence = ledger.episodes.find((e) => e.title === '客栈揭秘');
+  const res = applyConsolidationProposals(ledger, [
+    { op: 'retire_duplicate', targetFactId: lockedFact.id, keepFactId: zFacts[1].id }, // must reject locked
+    { op: 'retire_duplicate', targetFactId: zFacts[0].id, keepFactId: zFacts[1].id }, // valid
+    { op: 'resolve_hook', targetEpId: epInnHook.id, evidenceEpId: epEvidence.id, quote: '根本不存在的假引文' }, // reject fake quote
+    { op: 'resolve_hook', targetEpId: epInnHook.id, evidenceEpId: epEvidence.id, quote: '亲手打开地窖密道并指出出口' }, // valid
+    { op: 'mark_dormant', targetEpId: epSwearHook.id }, // valid (age 215 - 36 >= 150)
+  ], { atTurn: 215 });
+  assert.equal(res.applied, 3);
+  assert.equal(lockedFact.validUntilTurn, null, 'userLocked fact immune');
+  assert.equal(zFacts[0].validUntilTurn, 215);
+  assert.equal(epInnHook.hookResolved, true);
+  assert.equal(epSwearHook.dormant, true);
+
+  // 1-click Undo restores everything cleanly
+  const undone = undoConsolidationRun(ledger, res.runId);
+  assert.equal(undone.undone, true);
+  assert.equal(undone.restoredCount, 3);
+  assert.equal(zFacts[0].validUntilTurn, null);
+  assert.equal(epInnHook.hookResolved, false);
+  assert.equal(epSwearHook.dormant, undefined);
+
+  // 2. Re-apply consolidation at turn 215, then rollbackLedgerToTurn(210) must automatically reverse it!
+  const res2 = applyConsolidationProposals(ledger, [
+    { op: 'retire_duplicate', targetFactId: zFacts[0].id, keepFactId: zFacts[1].id },
+    { op: 'mark_dormant', targetEpId: epSwearHook.id },
+  ], { atTurn: 215 });
+  assert.equal(res2.applied, 2);
+  rollbackLedgerToTurn(ledger, 210);
+  assert.equal(zFacts[0].validUntilTurn, null, 'rollback must automatically undo consolidation runs past effectiveCut');
+  assert.equal(epSwearHook.dormant, undefined);
+  assert.equal(ledger.consolidationLog.length, 0);
+});
+
+test('v2.0 Astra audit hardening: consolidationLog XSS sanitization, strict expectedFactId, coexisting slots, mutual-retire guard & hook grounding', () => {
+  // 1. P0-2: normalizeLedger strips malformed/HTML-injected consolidationLog entries
+  const dirty = normalizeLedger({
+    consolidationLog: [
+      { runId: 'r1', atTurn: '<img src=x onerror=alert(1)>', ops: [{ kind: 'mark_dormant', targetId: 'ep-1', prev: {} }] },
+      { runId: 'r2', atTurn: 10, ops: { not: 'an-array' } },
+      { runId: 'r3', atTurn: 12, ops: [{ kind: 'mark_dormant', targetId: 'ep-1', prev: { dormant: false } }] },
+    ],
+  });
+  assert.equal(dirty.consolidationLog.length, 1);
+  assert.equal(dirty.consolidationLog[0].runId, 'r3');
+
+  // 2. P1-11 & P1-12: invalid expectedFactId causes 0 changes; string "false" doesn't retract; 职业 & 真实身份 coexist!
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '甲', predicate: '真实身份', object: '皇室继承人', isRelation: false },
+      { subject: '甲', predicate: '职业', object: '游方郎中', isRelation: false },
+    ],
+    episodes: [
+      { title: '暗巷密约', summary: '甲答应找回断剑', entities: ['甲'], hook: '找回丢失的断剑', startTurn: 0, endTurn: 2 },
+    ],
+  }, { startTurn: 0, endTurn: 2 });
+  assert.equal(getActiveFactsAtTurn(ledger, 2).length, 2, '职业 and 真实身份 must coexist instead of collapsing');
+  // Non-existent expectedFactId must perform 0 changes; retract: "false" must NOT retract
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '甲', predicate: '身份', object: '冒牌货', expectedFactId: 'fact-nonexistent', isRelation: false },
+      { subject: '甲', predicate: '职业', object: '', retract: 'false', isRelation: false },
+    ],
+    resolvedHooks: [ledger.episodes[0].id],
+  }, { startTurn: 3, endTurn: 3, sliceText: '甲今天在集市上买了两个包子，心情不错。' });
+  assert.equal(getActiveFactsAtTurn(ledger, 3).length, 2, 'invalid expectedFactId and string retract:"false" must not modify facts');
+  assert.equal(ledger.episodes[0].hookResolved, false, 'bare character co-occurrence must NOT resolve unrelated hook');
+
+  // 3. P1-15: mutual A->B + B->A double-retire and unrelated cross-slot duplicate retirement are both rejected!
+  const fId = ledger.facts[0].id;
+  const fJob = ledger.facts[1].id;
+  const badCross = applyConsolidationProposals(ledger, [
+    { op: 'retire_duplicate', targetFactId: fId, keepFactId: fJob },
+  ], { atTurn: 10 });
+  assert.equal(badCross.applied, 0, 'unrelated cross-slot facts with distinct objects must not retire as duplicates');
+
+  applyExtractionBatch(ledger, {
+    facts: [
+      { subject: '丙', predicate: '旧槽1', object: '剑客', isRelation: false },
+      { subject: '丙', predicate: '旧槽2', object: '剑客', isRelation: false },
+    ],
+  }, { startTurn: 4, endTurn: 4 });
+  const cFacts = ledger.facts.filter((f) => f.subject === '丙');
+  const mutual = applyConsolidationProposals(ledger, [
+    { op: 'retire_duplicate', targetFactId: cFacts[0].id, keepFactId: cFacts[1].id },
+    { op: 'retire_duplicate', targetFactId: cFacts[1].id, keepFactId: cFacts[0].id },
+  ], { atTurn: 10 });
+  assert.equal(mutual.applied, 1, 'mutual A->B + B->A must keep the keeper active instead of retiring both');
+  assert.equal(cFacts[1].validUntilTurn, null);
 });

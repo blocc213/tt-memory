@@ -207,47 +207,84 @@ export function buildExtractionMessages(ledger, chatSlice, {
     .filter(Boolean)
     .join('\n\n');
 
-  // Collect known entities & filter active facts to those appearing in slice or present scene
+  // Collect known entities & split into slice-mentioned vs scene-present so returning NPCs are never drowned out
   const knownNames = new Set(Object.keys(ledger.dossiers || {}));
-  const relevantNames = new Set();
+  const mentionedNames = new Set();
+  const presentNames = new Set();
   for (const [alias, canon] of Object.entries(ledger.aliases || {})) {
     knownNames.add(canon);
     if (alias && [...alias].length >= 2 && sliceText.includes(alias)) {
-      relevantNames.add(resolveCanonicalName(ledger.aliases, canon));
+      mentionedNames.add(resolveCanonicalName(ledger.aliases, canon));
     }
   }
   for (const p of ledger.scene?.presentRoster || []) {
-    if (p?.name) knownNames.add(resolveCanonicalName(ledger.aliases, p.name));
+    if (p?.name) {
+      const c = resolveCanonicalName(ledger.aliases, p.name);
+      knownNames.add(c);
+      presentNames.add(c);
+    }
   }
-
   for (const name of knownNames) {
-    if (sliceText.includes(name)) relevantNames.add(name);
+    if (name && sliceText.includes(name)) mentionedNames.add(name);
   }
-  for (const p of ledger.scene?.presentRoster || []) {
-    if (p?.name) relevantNames.add(resolveCanonicalName(ledger.aliases, p.name));
-  }
+  const relevantNames = new Set([...mentionedNames, ...presentNames]);
 
   const filterHiddenRefs = Array.isArray(chat) && !includeHidden;
   const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter((f) => (
     !filterHiddenRefs || !isFactManuallyHidden(f, chat)
   ));
-  const referenceFacts = activeFacts
-    .filter((f) => {
-      if (relevantNames.size === 0) return true;
-      const subj = resolveCanonicalName(ledger.aliases, f.subject);
-      const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
-      return relevantNames.has(subj) || (tgt && relevantNames.has(tgt));
-    })
-    .slice(-30)
+  // Entity-grouped reference facts: up to 6 entity groups × 4 most recent facts per entity (with [factId])
+  // Mentioned entities come first (rarer/specific before protagonists) so returning NPCs never lose their facts.
+  const factsByEntity = new Map();
+  for (const f of activeFacts) {
+    const subj = resolveCanonicalName(ledger.aliases, f.subject);
+    const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
+    if (subj) {
+      if (!factsByEntity.has(subj)) factsByEntity.set(subj, []);
+      factsByEntity.get(subj).push(f);
+    }
+    if (tgt && tgt !== subj) {
+      if (!factsByEntity.has(tgt)) factsByEntity.set(tgt, []);
+      factsByEntity.get(tgt).push(f);
+    }
+  }
+  const orderedEntities = [
+    ...[...mentionedNames].sort((a, b) => ((factsByEntity.get(a)?.length || 0) - (factsByEntity.get(b)?.length || 0))),
+    ...[...presentNames].filter((n) => !mentionedNames.has(n)),
+  ];
+  const selectedFacts = [];
+  const seenFactIds = new Set();
+  if (orderedEntities.length > 0) {
+    let groupsUsed = 0;
+    for (const ent of orderedEntities) {
+      if (groupsUsed >= 6) break;
+      const list = factsByEntity.get(ent);
+      if (!list || list.length === 0) continue;
+      groupsUsed++;
+      for (const f of list.slice(-4)) {
+        if (!seenFactIds.has(f.id)) {
+          seenFactIds.add(f.id);
+          selectedFacts.push(f);
+        }
+      }
+    }
+  } else {
+    for (const f of activeFacts.slice(-24)) {
+      seenFactIds.add(f.id);
+      selectedFacts.push(f);
+    }
+  }
+  const referenceFacts = selectedFacts
+    .slice(-24)
     .map((f) => (f.isRelation && f.target
-      ? `${resolveCanonicalName(ledger.aliases, f.subject)} -> ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}${f.trend ? ` [${f.trend}]` : ''}`
-      : `${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`));
+      ? `[${f.id}] ${resolveCanonicalName(ledger.aliases, f.subject)} -> ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}${f.trend ? ` [${f.trend}]` : ''}`
+      : `[${f.id}] ${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`));
 
   // Prioritize unresolved hooks matching active slice participants while enforcing a strict 20-hook ceiling.
   // Within relevantHooks, prefer hooks matching rarer (non-omnipresent) participants so returning NPCs never drown in protagonist hooks.
   const MAX_OPEN_HOOKS = 20;
   const allOpenHooks = (ledger.episodes || []).filter((ep) => (
-    ep.hook && !ep.hookResolved && ep.startTurn < startTurn
+    ep.hook && !ep.hookResolved && ep.hookStatus !== 'abandoned' && ep.startTurn < startTurn
     && (!filterHiddenRefs || !isEpisodeManuallyHidden(ep, chat))
   ));
   const entFreq = new Map();
@@ -308,13 +345,19 @@ export function buildExtractionMessages(ledger, chatSlice, {
     return out;
   };
   const formatCompactRpg = (rpg) => {
-    const invAll = Array.isArray(rpg?.inventory)
-      ? rpg.inventory.slice(-30).map((it) => ({
-        name: clipStr(it?.name, 40),
-        qty: it?.qty ?? 1,
-        ...(it?.desc ? { desc: clipStr(it.desc, 80) } : {}),
-      }))
-      : [];
+    const rawInv = Array.isArray(rpg?.inventory) ? rpg.inventory : [];
+    const rankedInv = [...rawInv].sort((a, b) => {
+      const aHit = a?.name && sliceText.includes(a.name) ? 1 : 0;
+      const bHit = b?.name && sliceText.includes(b.name) ? 1 : 0;
+      if (bHit !== aHit) return bHit - aHit;
+      return (Number.isInteger(b?.lastChangedTurn) ? b.lastChangedTurn : -1)
+        - (Number.isInteger(a?.lastChangedTurn) ? a.lastChangedTurn : -1);
+    });
+    const invAll = rankedInv.slice(0, 30).map((it) => ({
+      name: clipStr(it?.name, 40),
+      qty: it?.qty ?? 1,
+      ...(it?.desc ? { desc: clipStr(it.desc, 80) } : {}),
+    }));
     const questAll = Array.isArray(rpg?.quests)
       ? rpg.quests.filter((q) => q.status === 'active').slice(-20).map((q) => ({
         name: clipStr(q?.name, 40),
@@ -327,7 +370,7 @@ export function buildExtractionMessages(ledger, chatSlice, {
       worldLabel: clipStr(rpg?.worldLabel || '', 40),
       stats: capObj(rpg?.stats, 24, 60),
       resources: capObj(rpg?.resources, 24, 60),
-      inventory: invAll.slice(-invLim),
+      inventory: invAll.slice(0, invLim),
       quests: questAll.slice(-qLim),
     });
     let invLim = invAll.length;
@@ -419,7 +462,7 @@ ${sliceText}
 可选数组项格式（仅在原文有明确依据时填入）：
 - aliases 项: { "alias": "原文逐字出现的专有身份代号(非昵称/调侃/固定主角名)", "canonical": "对应标准真名" }
 - dossiers 项: { "name": "非主角的标准人名", "summary": "基于原文的一句话处境更新", "tags": ["身份标签"] }
-- facts 项: { "subject": "主体标准名", "isRelation": true/false, "target": "对象标准名或null", "predicate": "具体属性", "object": "原文明确内容", "trend": "破裂|敌视|戒备|陌生|缓和|信赖|亲密|生死相托|null" }`;
+- facts 项: { "subject": "主体标准名", "isRelation": true/false, "target": "对象标准名或null", "predicate": "优先用标准槽位(态度/信任/关系/情感/身份/处境/能力/秘密/持有物)", "object": "原文明确内容", "trend": "破裂|敌视|戒备|陌生|缓和|信赖|亲密|生死相托|null", "expectedFactId": "仅当精准更新或撤回上方某条[fact-ID]时填写，未提及绝不撤回", "retract": false }`;
 
   return [
     { role: 'system', content: systemPrompt },
@@ -577,6 +620,7 @@ export async function extractRangeIntoLedger({
       endTurn,
       isMidRangeRepair,
       protectedNames,
+      sliceText: cleanedSliceText,
     });
     return {
       skipped: false,

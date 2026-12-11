@@ -4,6 +4,7 @@
 
 import {
   OWNED_HIDE_FLAG,
+  hasUnloadedFloorInRange,
   isEpisodeManuallyHidden,
   isFactManuallyHidden,
   isSystemArtifactMessage,
@@ -14,6 +15,18 @@ import {
   normalizePredicate,
   resolveCanonicalName,
 } from './state.js';
+import {
+  getEffectiveChapters,
+  getLastSealedChapterEndTurn,
+} from './chapters.js';
+import { fnv1aHex } from '../host/tt-host.js';
+
+export function getMemoryScaleFactor(settings) {
+  const scale = settings?.memoryScale;
+  if (scale === 'compact') return 0.7;
+  if (scale === 'rich') return 1.35;
+  return 1.0;
+}
 
 /**
  * Fast, deterministic CJK + Latin token estimator (~1 CJK char ≈ 0.7–1 token, 1 English word ≈ 1.3 tokens).
@@ -44,10 +57,18 @@ function truncateLineToBudget(line, maxTokens) {
   return lo > 0 ? `${line.slice(0, lo)}…` : '';
 }
 
-function fitLinesWithinBudget(lines, maxTokens) {
+function fitLinesWithinBudget(lines, maxTokens, { maxSingleLineRatio = 0 } = {}) {
   const out = [];
   let used = 0;
-  for (const line of lines) {
+  const nonEmptyCount = (lines || []).filter(Boolean).length;
+  const singleCap = (maxSingleLineRatio > 0 && nonEmptyCount > 1 && maxTokens >= 120)
+    ? Math.max(40, Math.floor(maxTokens * maxSingleLineRatio))
+    : 0;
+  for (const rawLine of lines) {
+    if (!rawLine) continue;
+    const line = (singleCap > 0 && estimateTokens(rawLine) > singleCap)
+      ? truncateLineToBudget(rawLine, singleCap)
+      : rawLine;
     if (!line) continue;
     const cost = estimateTokens(line) + 1;
     if (used + cost > maxTokens && out.length > 0) break;
@@ -92,7 +113,7 @@ export function formatSceneBlock(scene, maxTokens = 360) {
   return `${header}\n${fitted.lines.join('\n')}`;
 }
 
-export function formatRpgBlock(rpg, maxTokens = 460) {
+export function formatRpgBlock(rpg, maxTokens = 460, { recentQueryText = '' } = {}) {
   if (!rpg || !rpg.initialized || maxTokens <= 0) return '';
   const header = rpg.worldLabel ? `【${String(rpg.worldLabel).slice(0, 32)}·状态栏】` : '【角色状态与行囊】';
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
@@ -106,16 +127,68 @@ export function formatRpgBlock(rpg, maxTokens = 460) {
   if (resEntries.length > 0) {
     lines.push(`- 资源/数值：${resEntries.map(([k, v]) => `${k}: ${v}`).join(' | ')}`);
   }
-  if (Array.isArray(rpg.inventory) && rpg.inventory.length > 0) {
-    const items = rpg.inventory.map((it) => {
-      const qtyStr = it.qty !== undefined && it.qty !== 1 ? `×${it.qty}` : '';
-      return `${it.name}${qtyStr}${it.desc ? `(${it.desc})` : ''}`;
-    });
-    lines.push(`- 随身物品：${items.join('、')}`);
-  }
+
+  // Reserve budget for active quests so a large inventory can never wipe out quests or get dropped wholesale
   const activeQuests = (rpg.quests || []).filter((q) => q.status === 'active');
-  if (activeQuests.length > 0) {
-    lines.push(`- 进行中目标：${activeQuests.map((q) => `${q.name}${q.desc ? `（${q.desc}）` : ''}`).join('；')}`);
+  const rawQuestLine = activeQuests.length > 0
+    ? `- 进行中目标：${activeQuests.map((q) => `${q.name}${q.desc ? `（${q.desc}）` : ''}`).join('；')}`
+    : '';
+  const fixedCost = lines.reduce((sum, l) => sum + estimateTokens(l) + 1, 0);
+  const availAfterFixed = Math.max(0, bodyBudget - fixedCost);
+  const maxQuestBudget = rawQuestLine ? Math.min(availAfterFixed, Math.max(24, Math.floor(bodyBudget * 0.35))) : 0;
+  const questLine = rawQuestLine && maxQuestBudget > 4
+    ? (estimateTokens(rawQuestLine) + 1 <= maxQuestBudget ? rawQuestLine : truncateLineToBudget(rawQuestLine, maxQuestBudget - 1))
+    : '';
+  const questReserve = questLine ? (estimateTokens(questLine) + 1) : 0;
+
+  if (Array.isArray(rpg.inventory) && rpg.inventory.length > 0) {
+    const qText = String(recentQueryText || '');
+    const ranked = rpg.inventory.map((it, origIdx) => ({
+      it,
+      origIdx,
+      mentioned: Boolean(qText && it?.name && qText.includes(it.name)),
+      changed: Number.isInteger(it?.lastChangedTurn) ? it.lastChangedTurn : -1,
+    })).sort((a, b) => (
+      (Number(b.mentioned) - Number(a.mentioned))
+      || (b.changed - a.changed)
+      || (a.origIdx - b.origIdx)
+    ));
+
+    const invPrefix = '- 随身物品：';
+    const invBudget = Math.max(0, bodyBudget - fixedCost - questReserve);
+    let invTokens = estimateTokens(invPrefix) + 1;
+    const fittedItems = [];
+    for (const { it } of ranked) {
+      const qtyStr = it.qty !== undefined && it.qty !== 1 ? `×${it.qty}` : '';
+      const baseItem = `${it.name}${qtyStr}`;
+      const fullItem = it.desc ? `${baseItem}(${it.desc})` : baseItem;
+      const sepCost = fittedItems.length > 0 ? 1 : 0;
+      const fullCost = estimateTokens(fullItem) + sepCost;
+      if (invTokens + fullCost <= invBudget) {
+        fittedItems.push(fullItem);
+        invTokens += fullCost;
+        continue;
+      }
+      // Shrink long item description before skipping, and keep trying shorter items after it!
+      const shortDesc = it.desc && it.desc.length > 18 ? `${baseItem}(${it.desc.slice(0, 16)}…)` : baseItem;
+      const shortCost = estimateTokens(shortDesc) + sepCost;
+      if (invTokens + shortCost <= invBudget) {
+        fittedItems.push(shortDesc);
+        invTokens += shortCost;
+        continue;
+      }
+      const baseCost = estimateTokens(baseItem) + sepCost;
+      if (invTokens + baseCost <= invBudget) {
+        fittedItems.push(baseItem);
+        invTokens += baseCost;
+      }
+    }
+    if (fittedItems.length > 0) {
+      lines.push(`${invPrefix}${fittedItems.join('、')}`);
+    }
+  }
+  if (questLine) {
+    lines.push(questLine);
   }
   if (lines.length === 0) return '';
   const fitted = fitLinesWithinBudget(lines, bodyBudget);
@@ -123,13 +196,20 @@ export function formatRpgBlock(rpg, maxTokens = 460) {
   return `${header}\n${fitted.lines.join('\n')}`;
 }
 
-export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn, maxTokens = 560, chat = null, { userName = '' } = {}) {
+export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn, maxTokens = 560, chat = null, {
+  userName = '',
+  recalledFactIds = [],
+  excludeFactIds = null,
+} = {}) {
   if (maxTokens <= 0) return '';
   const header = '【人物印象与既定事实】';
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
   if (bodyBudget <= 1) return '';
-  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => !(
-    chat && isFactManuallyHidden(f, chat)
+  const excludedFacts = excludeFactIds instanceof Set
+    ? excludeFactIds
+    : new Set(Array.isArray(excludeFactIds) ? excludeFactIds : []);
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => (
+    !excludedFacts.has(f.id) && !(chat && isFactManuallyHidden(f, chat))
   ));
   if (activeFacts.length === 0 && Object.keys(ledger.dossiers || {}).length === 0) return '';
 
@@ -139,22 +219,29 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   for (const p of ledger.scene?.presentRoster || []) {
     if (p?.name) focusSet.add(resolveCanonicalName(ledger.aliases, p.name));
   }
+  const recalledRank = new Map();
+  (recalledFactIds || []).forEach((id, idx) => {
+    if (id && !recalledRank.has(id)) recalledRank.set(id, idx);
+  });
 
-  // Prioritize lexicographically: pinned -> focus -> relation -> recency (prevents high turn numbers overtaking pinned/focus)
+  // Prioritize: pinned -> direct query-recalled fact -> focus entity -> relation -> recency
   const scoredFacts = activeFacts.map((f) => {
     const subj = resolveCanonicalName(ledger.aliases, f.subject);
     const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
     const isFocus = focusSet.size === 0 || focusSet.has(subj) || (tgt && focusSet.has(tgt));
-    return { fact: f, isFocus, subj, tgt };
+    const rRank = recalledRank.has(f.id) ? recalledRank.get(f.id) : Infinity;
+    return { fact: f, isFocus, isRecalled: rRank < Infinity, rRank, subj, tgt };
   }).sort((a, b) => (
     (Number(Boolean(b.fact.pinned)) - Number(Boolean(a.fact.pinned)))
+    || (Number(b.isRecalled) - Number(a.isRecalled))
+    || (a.rRank - b.rRank)
     || (Number(Boolean(b.isFocus)) - Number(Boolean(a.isFocus)))
     || (Number(Boolean(b.fact.isRelation)) - Number(Boolean(a.fact.isRelation)))
     || ((b.fact.validFromTurn || 0) - (a.fact.validFromTurn || 0))
   ));
 
   const userCanon = userName ? resolveCanonicalName(ledger.aliases, userName) : '';
-  const lines = [];
+  const dossierLines = [];
   const addedDossiers = new Set();
   for (const name of focusSet) {
     if (userCanon && name === userCanon) continue;
@@ -167,7 +254,7 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
       if (chat && Number.isInteger(d.updatedAtTurn) && isUserManuallyHidden(chat[d.updatedAtTurn])) continue;
       addedDossiers.add(name);
       const tagText = d.tags?.length ? ` [${d.tags.join('/')}]` : '';
-      lines.push(`- ${name}${tagText}：${dosText}`);
+      dossierLines.push(`- ${name}${tagText}：${dosText}`);
     }
   }
 
@@ -199,6 +286,7 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
     }
   }
 
+  const factLines = [];
   for (const entry of scoredFacts) {
     const { fact, subj, tgt } = entry;
     if (fact.isRelation && tgt) {
@@ -210,16 +298,21 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
         ? `（曾：${history[history.length - 1].object} → 第${fact.validFromTurn + 1}楼起变为现态）`
         : '';
       const trendStr = fact.trend ? `[${fact.trend}] ` : '';
-      lines.push(`- ${subj} → ${tgt}（${normPred}）：${trendStr}${fact.object}${prevNote}`);
+      factLines.push(`- ${subj} → ${tgt}（${normPred}）：${trendStr}${fact.object}${prevNote}`);
     } else {
-      lines.push(`- ${subj}·${fact.predicate}：${fact.object}`);
+      factLines.push(`- ${subj}·${fact.predicate}：${fact.object}`);
     }
   }
 
-  if (lines.length === 0) return '';
-  const fitted = fitLinesWithinBudget(lines, bodyBudget);
-  if (fitted.lines.length === 0) return '';
-  return `${header}\n${fitted.lines.join('\n')}`;
+  if (dossierLines.length === 0 && factLines.length === 0) return '';
+  // Cap dossiers at 45% of bodyBudget when facts exist (strictly bounded by bodyBudget so small budgets never overflow)
+  const dossierCap = factLines.length > 0 ? Math.min(bodyBudget, Math.max(0, Math.floor(bodyBudget * 0.45))) : bodyBudget;
+  const fittedDossiers = fitLinesWithinBudget(dossierLines, dossierCap, { maxSingleLineRatio: 0.35 });
+  const remainingForFacts = Math.max(0, bodyBudget - fittedDossiers.tokens);
+  const fittedFacts = fitLinesWithinBudget(factLines, remainingForFacts, { maxSingleLineRatio: 0.25 });
+  const combinedLines = [...fittedDossiers.lines, ...fittedFacts.lines];
+  if (combinedLines.length === 0) return '';
+  return `${header}\n${combinedLines.join('\n')}`;
 }
 
 function formatSingleEpisodeLine(ep) {
@@ -427,37 +520,280 @@ export function formatRawChunksBlock(rawChunks, currentTurn, maxTokens = 460, {
 }
 
 /**
- * Assembles the final memory prompt block to inject into generation.
+ * Finds archived episodes after the last sealed L3 chapter and before the currently visible chat tail
+ * (D4 current-chapter seam). Replaces the old 2-episode seam once sealed chapters exist so the
+ * 50~300 floor mid-term continuity window is seamlessly covered.
+ */
+export function selectCurrentChapterSeamEpisodes(ledger, chat, currentTurn, limit = 6) {
+  if (!Array.isArray(chat) || chat.length === 0 || limit <= 0) return [];
+  const lastSealedEnd = getLastSealedChapterEndTurn(ledger, currentTurn, chat);
+  if (lastSealedEnd < 0) return selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2);
+
+  const hi = Math.min(chat.length - 1, currentTurn);
+  let visibleTailStart = hi + 1;
+  for (let t = hi; t >= 0; t--) {
+    const m = chat[t];
+    if (isSystemArtifactMessage(m)) continue;
+    if (m?.is_system) break;
+    visibleTailStart = t;
+  }
+  if (visibleTailStart <= 0) return [];
+
+  const seamCandidates = (ledger?.episodes || []).filter((ep) => {
+    if (!ep) return false;
+    const endT = ep.endTurn ?? ep.startTurn;
+    if (ep.startTurn <= lastSealedEnd) return false;
+    if (endT > currentTurn || endT >= visibleTailStart) return false;
+    if (isEpisodeManuallyHidden(ep, chat)) return false;
+    return true;
+  });
+  if (seamCandidates.length === 0) return [];
+  return [...seamCandidates]
+    .sort((a, b) => ((b.endTurn ?? b.startTurn) - (a.endTurn ?? a.startTurn)) || (b.startTurn - a.startTurn))
+    .slice(0, limit);
+}
+
+/**
+ * Formats a compact deterministic volume line folding 8 chapters into 1 directory line when S1 overflows.
+ */
+function formatFoldedChapterDirectory(chapters, maxTokens) {
+  if (!Array.isArray(chapters) || chapters.length === 0 || maxTokens <= 10) return [];
+  const rawLines = chapters.map((ch, idx) => (
+    `- 第${idx + 1}章 (#${ch.startTurn + 1}-${ch.endTurn + 1})：《${ch.title}》`
+  ));
+  const totalCost = rawLines.reduce((s, l) => s + estimateTokens(l) + 1, 0);
+  if (totalCost <= maxTokens) return rawLines;
+
+  // Deterministically fold older chapters in blocks of 8 while keeping the latest 6 chapters unfolded
+  const keepTail = Math.min(6, chapters.length);
+  const splitIdx = Math.max(0, chapters.length - keepTail);
+  const foldedLines = [];
+  for (let i = 0; i < splitIdx; i += 8) {
+    const group = chapters.slice(i, Math.min(splitIdx, i + 8));
+    const first = group[0];
+    const last = group[group.length - 1];
+    const titles = group.map((c) => c.title).filter(Boolean).slice(0, 6).join(' / ');
+    foldedLines.push(`- 卷${Math.floor(i / 8) + 1} (第${i + 1}-${i + group.length}章 #${first.startTurn + 1}-${last.endTurn + 1})：${titles}`);
+  }
+  for (let i = splitIdx; i < chapters.length; i++) {
+    const ch = chapters[i];
+    foldedLines.push(`- 第${i + 1}章 (#${ch.startTurn + 1}-${ch.endTurn + 1})：《${ch.title}》`);
+  }
+  return fitLinesWithinBudget(foldedLines, maxTokens).lines;
+}
+
+/**
+ * Assembles the prefix-cache-friendly stable memory prompt (`tt_memory_stable`).
+ * CRITICAL INVARIANT: Output MUST NOT depend on `currentTurn`, `Date`, or dynamic recall results,
+ * so adjacent turns T and T+1 produce byte-identical output and maximize LLM prompt-cache hits.
+ */
+export function assembleStablePrefix({
+  ledger,
+  settings = {},
+  chat = null,
+  maxTurn = Infinity,
+} = {}) {
+  const scale = getMemoryScaleFactor(settings);
+  const rawBudget = settings?.tokenBudget?.stable ?? 1100;
+  const maxTokens = Math.max(0, Math.round(rawBudget * scale));
+  const wrapperText = '<memory_chronicle>\n以下为已封口的长期剧情编年史与用户置顶核心（稳定背景参考，勿生硬复述）：\n\n\n</memory_chronicle>';
+  const wrapperOverhead = estimateTokens(wrapperText) + 2;
+  if (!ledger || maxTokens <= wrapperOverhead + 12) {
+    return { text: '', tokens: 0, hash: '', pinnedEpisodeIds: [], pinnedFactIds: [], budgetTokens: maxTokens };
+  }
+
+  const watermark = Number.isInteger(ledger.lastExtractedTurn) ? ledger.lastExtractedTurn : -1;
+  // On swipe, maxTurn caps stable visibility to pre-swipe turn without baking currentTurn into prompt text
+  const upperBound = Number.isFinite(maxTurn)
+    ? (watermark >= 0 ? Math.min(watermark, maxTurn) : maxTurn)
+    : watermark;
+  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: upperBound, excludeUnloaded: true });
+
+  const pinnedEpisodes = (ledger.episodes || [])
+    .filter((ep) => (
+      ep?.pinned
+      && (upperBound < 0 || (ep.endTurn ?? ep.startTurn) <= upperBound)
+      && !(chat && isEpisodeManuallyHidden(ep, chat))
+      && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
+    ))
+    .sort((a, b) => (a.startTurn - b.startTurn) || String(a.id).localeCompare(String(b.id)));
+
+  const pinnedFacts = (ledger.facts || [])
+    .filter((f) => (
+      f?.pinned
+      && f.validUntilTurn === null
+      && (upperBound < 0 || f.validFromTurn <= upperBound)
+      && !(chat && isFactManuallyHidden(f, chat))
+      && !(chat && hasUnloadedFloorInRange(chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn))
+    ))
+    .sort((a, b) => (a.validFromTurn - b.validFromTurn) || String(a.id).localeCompare(String(b.id)));
+
+  if (safeChapters.length === 0 && pinnedEpisodes.length === 0 && pinnedFacts.length === 0) {
+    return { text: '', tokens: 0, hash: '', pinnedEpisodeIds: [], pinnedFactIds: [], budgetTokens: maxTokens };
+  }
+
+  const bodyBudget = Math.max(0, maxTokens - wrapperOverhead);
+  const blocks = [];
+  let usedTokens = 0;
+
+  // S1: Chapter Directory (up to 30% of bodyBudget, strictly bounded by remaining budget)
+  if (safeChapters.length > 0 && bodyBudget - usedTokens > 16) {
+    const dirHeader = '【剧情章节目录】';
+    const rem = bodyBudget - usedTokens;
+    const dirCap = Math.min(rem, Math.max(0, Math.floor(bodyBudget * 0.30)));
+    const dirLines = formatFoldedChapterDirectory(safeChapters, dirCap - estimateTokens(dirHeader) - 1);
+    if (dirLines.length > 0) {
+      const block = `${dirHeader}\n${dirLines.join('\n')}`;
+      blocks.push(block);
+      usedTokens += estimateTokens(block) + 2;
+    }
+  }
+
+  // S2: Latest 3 Sealed Chapters Synopsis (up to 45% of bodyBudget + unused S1 if no pins; strictly <= remaining!)
+  if (safeChapters.length > 0 && bodyBudget - usedTokens > 16) {
+    const synHeader = '【近期章节梗概】';
+    const recentChapters = safeChapters.slice(-3);
+    const hasPins = pinnedEpisodes.length > 0 || pinnedFacts.length > 0;
+    const rem = Math.max(0, bodyBudget - usedTokens);
+    const synBudget = hasPins
+      ? Math.min(rem, Math.max(0, Math.floor(bodyBudget * 0.45)))
+      : rem;
+    const synLines = recentChapters.map((ch) => {
+      const idx = safeChapters.indexOf(ch) + 1;
+      const tpPart = Array.isArray(ch.turningPoints) && ch.turningPoints.length > 0
+        ? ` 关键转折：${ch.turningPoints.slice(0, 2).map((t) => t.text).join('；')}`
+        : '';
+      const threadPart = Array.isArray(ch.openThreads) && ch.openThreads.length > 0
+        ? ` [未完伏笔：${ch.openThreads.slice(0, 2).map((t) => t.text).join('；')}]`
+        : '';
+      return `- 第${idx}章《${ch.title}》(#${ch.startTurn + 1}-${ch.endTurn + 1})：${ch.synopsis}${tpPart}${threadPart}`;
+    });
+    const fitted = fitLinesWithinBudget(synLines, synBudget - estimateTokens(synHeader) - 1, { maxSingleLineRatio: 0.45 });
+    if (fitted.lines.length > 0) {
+      const block = `${synHeader}\n${fitted.lines.join('\n')}`;
+      blocks.push(block);
+      usedTokens += estimateTokens(block) + 2;
+    }
+  }
+
+  // S3: Pinned Core Memory (takes remaining bodyBudget; emitted IDs are returned for cross-section dedupe)
+  const emittedPinnedEpIds = [];
+  const emittedPinnedFactIds = [];
+  const remForPins = Math.max(0, bodyBudget - usedTokens);
+  if ((pinnedEpisodes.length > 0 || pinnedFacts.length > 0) && remForPins >= 24) {
+    const pinHeader = '【置顶核心记忆】';
+    const pinCap = remForPins - estimateTokens(pinHeader) - 1;
+    const pinEntries = [];
+    for (const f of pinnedFacts) {
+      const subj = resolveCanonicalName(ledger.aliases, f.subject);
+      const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
+      const line = (f.isRelation && tgt)
+        ? `- 📌 ${subj} → ${tgt}（${normalizePredicate(f.predicate, tgt, ledger.aliases)}）：${f.object}`
+        : `- 📌 ${subj}·${f.predicate}：${f.object}`;
+      pinEntries.push({ kind: 'fact', id: f.id, line });
+    }
+    for (const ep of pinnedEpisodes) {
+      pinEntries.push({ kind: 'ep', id: ep.id, line: formatSingleEpisodeLine(ep) });
+    }
+    const singleCap = pinEntries.length > 1 && pinCap >= 160 ? Math.max(48, Math.floor(pinCap * 0.25)) : 0;
+    const pinLines = [];
+    let pinUsed = 0;
+    for (const entry of pinEntries) {
+      const line = (singleCap > 0 && estimateTokens(entry.line) > singleCap)
+        ? truncateLineToBudget(entry.line, singleCap)
+        : entry.line;
+      if (!line) continue;
+      const cost = estimateTokens(line) + 1;
+      if (pinUsed + cost > pinCap && pinLines.length > 0) break;
+      if (cost > pinCap && pinLines.length === 0) {
+        const clipped = truncateLineToBudget(line, Math.max(0, pinCap - 1));
+        if (!clipped) break;
+        pinLines.push(clipped);
+        pinUsed += estimateTokens(clipped) + 1;
+      } else {
+        pinLines.push(line);
+        pinUsed += cost;
+      }
+      if (entry.kind === 'ep') emittedPinnedEpIds.push(entry.id);
+      else emittedPinnedFactIds.push(entry.id);
+    }
+    if (pinLines.length > 0) {
+      blocks.push(`${pinHeader}\n${pinLines.join('\n')}`);
+    }
+  }
+
+  const cleanBlocks = blocks
+    .filter(Boolean)
+    .map((b) => b.replace(/<\/?memory_chronicle>/gi, '').replace(/\{\{/g, '{\u200b{'));
+  if (cleanBlocks.length === 0) {
+    return { text: '', tokens: 0, hash: '', pinnedEpisodeIds: [], pinnedFactIds: [], budgetTokens: maxTokens };
+  }
+
+  const text = `<memory_chronicle>\n以下为已封口的长期剧情编年史与用户置顶核心（稳定背景参考，勿生硬复述）：\n\n${cleanBlocks.join('\n\n')}\n</memory_chronicle>`;
+  return {
+    text,
+    tokens: estimateTokens(text),
+    hash: fnv1aHex(text),
+    pinnedEpisodeIds: emittedPinnedEpIds,
+    pinnedFactIds: emittedPinnedFactIds,
+    budgetTokens: maxTokens,
+  };
+}
+
+/**
+ * Assembles the final dynamic memory prompt block (`tt_memory_context`) to inject into generation.
  */
 export function assembleMemoryInjection({
   ledger,
   recalledEpisodes = [],
   participantHooks = [],
   recalledRawChunks = [],
+  recalledFactIds = [],
+  stablePinnedEpisodeIds = [],
+  stablePinnedFactIds = [],
+  stableText = '',
+  stableSurplusTokens = 0,
   focusEntities = [],
+  recentQueryText = '',
   currentTurn,
   settings,
   chat = null,
   userName = '',
 }) {
+  const scale = getMemoryScaleFactor(settings);
+  const rawBudget = settings?.tokenBudget || {};
+  const scaled = (val, fallback) => Math.max(0, Math.round((val ?? fallback) * scale));
 
-  const budget = settings.tokenBudget || {};
-  const sceneBlock = formatSceneBlock(ledger.scene, budget.scene ?? 360);
+  const sceneBudget = scaled(rawBudget.scene, 320);
+  const rpgBudget = ledger.mode === 'rpg' ? scaled(rawBudget.rpg, 420) : 0;
+  const relBudget = scaled(rawBudget.relations, 520);
+  const epBaseBudget = scaled(rawBudget.episodes, 1300);
+  const rawBaseBudget = scaled(rawBudget.rawChunks, 420);
+
+  const sceneBlock = formatSceneBlock(ledger.scene, sceneBudget);
   // Key mode separation: switching back to 'story' hides RPG tracker without deleting ledger.rpg!
   const rpgBlock = ledger.mode === 'rpg'
-    ? formatRpgBlock(ledger.rpg, budget.rpg ?? 460)
+    ? formatRpgBlock(ledger.rpg, rpgBudget, { recentQueryText })
     : '';
   const relationsBlock = formatRelationsAndFactsBlock(
     ledger,
     focusEntities,
     currentTurn,
-    budget.relations ?? 560,
+    relBudget,
     chat,
-    { userName },
+    { userName, recalledFactIds, excludeFactIds: stablePinnedFactIds },
   );
 
-  const available = (ep) => ep && (ep.endTurn ?? ep.startTurn) <= currentTurn
-    && !(chat && isEpisodeManuallyHidden(ep, chat));
+  // Unidirectional surplus flow: unused stable prefix surplus -> episodes -> rawChunks (capped so total stays bounded)
+  const stableSurplus = Math.min(Math.max(0, Number(stableSurplusTokens) || 0), Math.round(epBaseBudget * 0.35));
+  const epBudget = epBaseBudget > 0 ? epBaseBudget + stableSurplus : 0;
+
+  const excludedEpIds = new Set(Array.isArray(stablePinnedEpisodeIds) ? stablePinnedEpisodeIds : []);
+  const available = (ep) => ep
+    && !excludedEpIds.has(ep.id)
+    && (ep.endTurn ?? ep.startTurn) <= currentTurn
+    && !(chat && isEpisodeManuallyHidden(ep, chat))
+    && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn));
 
   // Priority pool: participant-keyed open promises + recalled episodes (protected by budget reservation!)
   const priorityMap = new Map();
@@ -468,12 +804,12 @@ export function assembleMemoryInjection({
     if (available(ep) && !priorityMap.has(ep.id)) priorityMap.set(ep.id, ep);
   }
 
-  // Background continuity pool: user-pinned episodes + hidden-seam bridge episodes
+  // Background continuity pool: user-pinned episodes (not already in stable block) + D4 current-chapter seam
   const pinSeamMap = new Map();
   for (const ep of ledger.episodes || []) {
     if (available(ep) && ep.pinned && !priorityMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
   }
-  for (const ep of selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2)) {
+  for (const ep of (stableText ? selectCurrentChapterSeamEpisodes(ledger, chat, currentTurn, 6) : selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2))) {
     if (available(ep) && !priorityMap.has(ep.id) && !pinSeamMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
   }
 
@@ -481,14 +817,17 @@ export function assembleMemoryInjection({
     priorityEpisodes: Array.from(priorityMap.values()),
     pinnedAndSeamEpisodes: Array.from(pinSeamMap.values()),
     currentTurn,
-    maxTokens: budget.episodes ?? 1300,
+    maxTokens: epBudget,
   });
   const episodesBlock = episodesFormatted.block;
+  const epUsed = episodesBlock ? estimateTokens(episodesBlock) : 0;
+  const epSurplus = epBudget > 0 ? Math.min(Math.max(0, epBudget - epUsed), Math.round(rawBaseBudget * 0.5)) : 0;
+  const rawBudgetEffective = rawBaseBudget > 0 ? rawBaseBudget + epSurplus : 0;
 
   const rawChunkFormatted = settings.enableRawChunkFallback !== false
-    ? formatRawChunksBlock(recalledRawChunks, currentTurn, budget.rawChunks ?? 460, {
+    ? formatRawChunksBlock(recalledRawChunks, currentTurn, rawBudgetEffective, {
       chat,
-      emittedEpisodesText: episodesBlock,
+      emittedEpisodesText: stableText ? `${stableText}\n${episodesBlock}` : episodesBlock,
       maxChunks: 3,
     })
     : { block: '', emittedChunks: [] };

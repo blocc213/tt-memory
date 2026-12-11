@@ -31,6 +31,7 @@ import { TriviumMemoryGraph } from '../src/host/tt-host.js';
 import {
   RecallCoordinator,
   buildRecallQuery,
+  findMatchedEntitiesInText,
   recallRelevantEpisodes,
 } from '../src/recall/recall-engine.js';
 import { buildGraphData } from '../src/ui/relation-graph.js';
@@ -1746,4 +1747,244 @@ test('v1.2.2 update/reload & cross-audit hardening: parity, 0-reembed alias chai
   await graph.syncLedgerToDb('chat-v122', resetLedger, vecCfg, async (t) => t.map(() => [1, 0]), { chat });
   const purgedNodes = [...fixture.databases.get(resetLedger.indexMeta.namespace).values()].filter((n) => n.payload?.kind !== 'meta');
   assert.equal(purgedNodes.length, 0, 'explicit rebuild=true across namespace switch must purge stale entities too');
+});
+
+test('v2.0 Stage 2 recall: entity word/CJK boundary matching, per-branch DPP, kind=fact retrieval, and DB-only raw chunk two-gate', async () => {
+  // 1. Entity boundary matching: Ann must NOT match Anna; 青云宗主 must mask 青云
+  const ledger = createEmptyLedger('story');
+  ledger.dossiers['Ann'] = { name: 'Ann', identity: 'A' };
+  ledger.dossiers['Anna'] = { name: 'Anna', identity: 'B' };
+  ledger.dossiers['青云'] = { name: '青云', identity: '宗门' };
+  ledger.dossiers['青云宗主'] = { name: '青云宗主', identity: '人物' };
+  const candidatesMap = new Map([
+    ['Ann', 'Ann'],
+    ['Anna', 'Anna'],
+    ['José', 'José'],
+    ['青云', '青云'],
+    ['青云宗主', '青云宗主'],
+  ]);
+  const latinMatches = findMatchedEntitiesInText('Anna and Joséfine walked past éAnn at the gate', candidatesMap);
+  assert.equal(latinMatches.has('Anna'), true);
+  assert.equal(latinMatches.has('Ann'), false, 'Latin prefix Ann must not match Anna or éAnn');
+  assert.equal(latinMatches.has('José'), false, 'Unicode Latin José must not match Joséfine');
+  const cjkMatches = findMatchedEntitiesInText('今日见到了青云宗主本人', candidatesMap);
+  assert.equal(cjkMatches.has('青云宗主'), true);
+  assert.equal(cjkMatches.has('青云'), false, 'shorter CJK prefix 青云 must be masked by longer match 青云宗主');
+
+  // 2. Per-branch enableDpp & kind:'fact' query without recallable:true filter & DB-only raw chunk two-gate using REAL chk:turn:0 keys!
+  const chat = Array.from({ length: 35 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: i === 2
+      ? '我们在旧库房的地板下发现了赤铜印章。'
+      : i === 5
+        ? '今天天气真不错，咱们喝杯茶吧。'
+        : i === 34
+          ? '青云宗主的赤铜印章在哪？'
+          : `日常闲聊第${i + 1}句。`,
+    is_system: i < 20,
+    tt_memory_hidden: i < 20 ? true : undefined,
+  }));
+  applyExtractionBatch(ledger, {
+    episodes: [{ title: '旧库房探查', summary: '在地板下找到印章', entities: ['青云宗主'], startTurn: 2, endTurn: 2 }],
+    facts: [{ subject: '青云宗主', predicate: '密藏', object: '藏着一枚赤铜印章', isRelation: false }],
+  }, { startTurn: 2, endTurn: 2 });
+  ledger.lastExtractedTurn = 20;
+
+  const capturedCalls = [];
+  const targetFactId = ledger.facts[0].id;
+  const fakeDb = {
+    dim: 4,
+    searchAdvanced: async (vec, opts) => {
+      capturedCalls.push({ vec, ...opts });
+      if (opts.payloadFilter?.kind === 'fact') {
+        return { hits: [{ payload: { kind: 'fact', factId: targetFactId }, score: 0.9 }] };
+      }
+      if (opts.payloadFilter?.kind === 'raw_chunk') {
+        // Return REAL chunk keys from archiveIndex: chk:5:0 (banter, must be blocked!) & chk:2:0 (matches 赤铜印章, must pass!)
+        return {
+          hits: [
+            { payload: { kind: 'raw_chunk', chunkKey: 'chk:5:0', turn: 5, speaker: 'NPC', text: '今天天气真不错，咱们喝杯茶吧。' }, score: 0.4 },
+            { payload: { kind: 'raw_chunk', chunkKey: 'chk:2:0', turn: 2, speaker: '玩家', text: '我们在旧库房的地板下发现了赤铜印章。' }, score: 0.8 },
+          ],
+        };
+      }
+      return { hits: [] };
+    },
+  };
+
+  // Lexical mode (no real vector): enableDpp must be false on all branches
+  const resLex = await recallRelevantEpisodes({
+    db: fakeDb,
+    chat,
+    currentTurn: chat.length - 1,
+    ledger,
+    settings: { ...DEFAULT_GLOBAL_SETTINGS, keepVisibleTurns: 12, embeddingApi: { enabled: false } },
+  });
+  assert.equal(capturedCalls.every((c) => c.enableDpp === false), true, 'lexical queries must never enable DPP');
+  const factCall = capturedCalls.find((c) => c.payloadFilter?.kind === 'fact');
+  assert.ok(factCall, 'must execute parallel kind:fact search');
+  assert.equal(factCall.payloadFilter.recallable, undefined, 'kind:fact must not filter recallable:true so v1.2.4 nodes work');
+  assert.equal(resLex.recalledFactIds.includes(targetFactId), true, 'recalledFactIds must include matched fact');
+  assert.equal((resLex.rawChunks || []).some((c) => c.key === 'chk:5:0'), false, 'Gate 1 must block real banter chunk chk:5:0');
+  assert.equal((resLex.rawChunks || []).some((c) => c.key === 'chk:2:0'), true, 'Gate 1+2 must admit real matching chunk chk:2:0');
+
+  // Vector mode with real query vector (embedRawChunks: false): DPP true on episode/fact, false on raw_chunk!
+  capturedCalls.length = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ data: [{ index: 0, embedding: [0.5, 0.5, 0.5, 0.5] }] }),
+  });
+  try {
+    await recallRelevantEpisodes({
+      db: fakeDb,
+      chat,
+      currentTurn: chat.length - 1,
+      ledger,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        keepVisibleTurns: 12,
+        embeddingApi: {
+          enabled: true,
+          embedRawChunks: false,
+          dims: 4,
+          provider: 'openai',
+          baseUrl: 'http://127.0.0.1:9999/v1',
+          model: 'test-emb',
+          apiKey: 'sk-test',
+          useHostProxy: false,
+        },
+      },
+    });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const epCall = capturedCalls.find((c) => c.payloadFilter?.kind === 'episode');
+  const fCall = capturedCalls.find((c) => c.payloadFilter?.kind === 'fact');
+  const rawCall = capturedCalls.find((c) => c.payloadFilter?.kind === 'raw_chunk');
+  assert.equal(epCall?.enableDpp, true, 'episode branch with real vector enables DPP');
+  assert.equal(fCall?.enableDpp, true, 'fact branch with real vector enables DPP');
+  assert.equal(rawCall?.enableDpp, false, 'raw_chunk branch without embedRawChunks must disable DPP');
+});
+
+test('v2.0 Stage 5: anaphora earlier-context expansion, local chapter routing, and opt-in ID-whitelist query rewrite', async () => {
+  const ledger = createEmptyLedger('story');
+  ledger.dossiers['沈清秋'] = { name: '沈清秋', core: '峰主', summary: '', tags: [], updatedAtTurn: 0 };
+  ledger.dossiers['冰河'] = { name: '冰河', core: '弟子', summary: '', tags: [], updatedAtTurn: 0 };
+  applyExtractionBatch(ledger, {
+    episodes: [
+      { title: '寒潭立约', summary: '两人在寒潭边约定秋日再见并交出玉佩', entities: ['沈清秋', '冰河'], startTurn: 0, endTurn: 2 },
+      { title: '市集杂谈', summary: '买了糖葫芦和宣纸', entities: ['路人'], startTurn: 3, endTurn: 5 },
+    ],
+  }, { startTurn: 0, endTurn: 5 });
+  ledger.chapters = [{
+    id: 'ch-0-2',
+    startTurn: 0,
+    endTurn: 2,
+    title: '寒潭秋约',
+    synopsis: '寒潭立下玉佩之约的旧章',
+    turningPoints: [],
+    openThreads: [],
+    sourceEpIds: [ledger.episodes[0].id],
+    sourceFp: 'fp1',
+    status: 'llm',
+  }];
+  ledger.lastExtractedTurn = 5;
+
+  // 1. Anaphora expansion pulls turn T-3 into focusedQueryText (even though latest message is >=25 chars!)
+  const chat = Array.from({ length: 20 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: i < 10 ? `旧楼${i}` : `普通对话${i}`,
+    is_system: i < 10,
+    tt_memory_hidden: i < 10 ? true : undefined,
+  }));
+  chat[16] = { is_user: true, mes: '刚刚路过寒潭边，我想起了那块玉佩。', is_system: false };
+  chat[17] = { is_user: false, mes: '你停下脚步回头看着水面。', is_system: false };
+  chat[18] = { is_user: true, mes: '微风吹过芦苇荡，四周安静了下来。', is_system: false };
+  chat[19] = { is_user: true, mes: '其实我一直想问你，关于当初老地方的那件事，你还记得当初是怎么定下来的吗？', is_system: false };
+
+  const q = buildRecallQuery(chat, ledger, 19);
+  assert.equal(q.hasAnaphora, true);
+  assert.equal(q.focusedQueryText.includes('寒潭'), true, 'anaphora must expand window up to 5 turns into focusedQueryText');
+
+  // 2. Opt-in experimentalQueryRewrite: stays OFF by default, ignores st_current, uses whitelist when ON & low confidence
+  const chatVague = Array.from({ length: 20 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: i === 19 ? '对了，上次老地方说好的那件事，你还记得吗？我们现在就动身吧。' : `无关闲聊${i}`,
+    is_system: i < 10,
+    tt_memory_hidden: i < 10 ? true : undefined,
+  }));
+  let rewriteCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    rewriteCalls++;
+    return {
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ entities: ['沈清秋', '不存在的注入词'], chapterIds: ['ch-0-2', 'ch-fake'] }) } }],
+      }),
+    };
+  };
+  try {
+    // Default OFF: 0 LLM calls
+    await recallRelevantEpisodes({
+      db: null,
+      chat: chatVague,
+      currentTurn: 19,
+      ledger,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        experimentalQueryRewrite: false,
+        logisticsApi: { source: 'custom', format: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k', useTtProxy: false },
+      },
+    });
+    assert.equal(rewriteCalls, 0, 'rewrite must stay off by default');
+
+    // st_current: 0 LLM calls even if toggle ON
+    await recallRelevantEpisodes({
+      db: null,
+      chat: chatVague,
+      currentTurn: 19,
+      ledger,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        experimentalQueryRewrite: true,
+        logisticsApi: { source: 'st_current' },
+      },
+    });
+    assert.equal(rewriteCalls, 0, 'rewrite must never invoke st_current');
+
+    // Custom logistics API + toggle ON: fires once, recovers ep-1 via whitelist, then 3-turn cooldown blocks repeat!
+    const resOn = await recallRelevantEpisodes({
+      db: null,
+      chat: chatVague,
+      currentTurn: 19,
+      ledger,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        experimentalQueryRewrite: true,
+        logisticsApi: { source: 'custom', format: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k', useTtProxy: false },
+      },
+    });
+    assert.equal(rewriteCalls, 1);
+    assert.equal(resOn.episodes.some((e) => e.id === ledger.episodes[0].id), true, 'whitelist rewrite must surface matched chapter/entity episode');
+
+    // Immediate next turn (delta < 3) must hit cooldown -> still 1 call
+    await recallRelevantEpisodes({
+      db: null,
+      chat: [...chatVague, { is_user: true, mes: '那件事还是没说完，上次老地方到底怎么回事？', is_system: false }],
+      currentTurn: 20,
+      ledger,
+      settings: {
+        ...DEFAULT_GLOBAL_SETTINGS,
+        experimentalQueryRewrite: true,
+        logisticsApi: { source: 'custom', format: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k', useTtProxy: false },
+      },
+    });
+    assert.equal(rewriteCalls, 1, '3-turn cooldown must prevent consecutive rewrite calls');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

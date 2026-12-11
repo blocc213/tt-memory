@@ -1,12 +1,14 @@
 // Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
-import { cleanSourceMessageText } from '../ai/extractor.js';
-import { embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
+import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
+import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
+import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEligibleForMemory, isEpisodeManuallyHidden, isUserManuallyHidden, OWNED_HIDE_FLAG } from '../core/hide-manager.js';
-import { assembleMemoryInjection } from '../core/prompt-assembler.js';
+import { isEligibleForMemory, isEpisodeManuallyHidden, isFactManuallyHidden, isUserManuallyHidden, OWNED_HIDE_FLAG } from '../core/hide-manager.js';
+import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
 import {
+  getActiveFactsAtTurn,
   getEffectiveKeepVisible,
   resolveCanonicalName,
 } from '../core/state.js';
@@ -15,10 +17,13 @@ const RECALL_EMBED_TIMEOUT_MS = 3500;
 const RECALL_DB_TIMEOUT_MS = 2000;
 const RECALL_RERANK_TIMEOUT_MS = 3500;
 const RECALL_TOTAL_BUDGET_MS = 5000;
+const ANAPHORA_RE = /那次|那天|那件事|上次|当初|还记得|老地方|答应过|说好的|你忘了|之前说的|那个人|那把|那枚|那封/;
 
 // Warm-path WeakMap caches keyed by chat/ledger identity + live revision signature so 2,000-floor recall stays <15ms
 const ARCHIVE_CHUNK_CACHE = new WeakMap();
 const EPISODE_INDEX_CACHE = new WeakMap();
+const REWRITE_COOLDOWN_MAP = new WeakMap();
+const LAST_LOCAL_SCORE_MAP = new WeakMap();
 
 function archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName) {
   if (!cached || cached.maxArchiveTurn !== maxArchiveTurn || cached.userName !== userName || cached.charName !== charName) {
@@ -49,13 +54,13 @@ function archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName) {
 }
 
 function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', charName = '角色' } = {}) {
-  if (!Array.isArray(chat) || maxArchiveTurn < 0) {
+  const limit = Array.isArray(chat) ? Math.min(Number(maxArchiveTurn), chat.length - 1) : -1;
+  if (!(limit >= 0)) {
     return { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
   }
   const cached = ARCHIVE_CHUNK_CACHE.get(chat);
   if (archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName)) return cached.value;
 
-  const limit = Math.min(maxArchiveTurn, chat.length - 1);
   const refs = new Array(limit + 1);
   for (let i = 0; i <= limit; i++) {
     const m = chat[i];
@@ -143,12 +148,18 @@ function getCachedEpisodeIndex(ledger) {
 
   const episodeTokensMap = new Map();
   const episodeEntityDf = new Map();
+  const episodeTokenDf = new Map();
   const episodeTokensByTurn = new Map();
   for (const ep of episodes) {
     const epToks = tokenizeForRecall(
       `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
     );
     episodeTokensMap.set(ep.id, epToks);
+
+    const seenToks = new Set(epToks);
+    for (const tok of seenToks) {
+      episodeTokenDf.set(tok, (episodeTokenDf.get(tok) || 0) + 1);
+    }
 
     const seenEnts = new Set();
     for (const ent of ep.entities || []) {
@@ -169,7 +180,7 @@ function getCachedEpisodeIndex(ledger) {
     }
   }
 
-  const value = { episodeTokensMap, episodeEntityDf, episodeTokensByTurn };
+  const value = { episodeTokensMap, episodeEntityDf, episodeTokenDf, episodeTokensByTurn };
   EPISODE_INDEX_CACHE.set(ledger, { epSnaps, aliasEntries, value });
   return value;
 }
@@ -183,7 +194,9 @@ function raceWithTimeout(promise, ms, label) {
 }
 
 export const EXTENSION_PROMPT_KEY = 'tt_memory_context';
-const IN_CHAT_POSITION = 1;
+export const EXTENSION_STABLE_PROMPT_KEY = 'tt_memory_stable';
+export const STABLE_PROMPT_POSITION = 0; // extension_prompt_types.IN_PROMPT (before chat history -> prefix cache)
+const IN_CHAT_POSITION = 1; // extension_prompt_types.IN_CHAT
 
 /**
  * Extracts CJK bigrams + Latin/digit tokens for fast lexical & entity matching.
@@ -207,22 +220,78 @@ export function tokenizeForRecall(text) {
   return tokens;
 }
 
+function isLatinWordChar(ch) {
+  return Boolean(ch && /[\p{L}\p{M}\p{N}_]/u.test(ch) && !/[\u2e80-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(ch));
+}
+
+function isLatinEntitySurface(surface) {
+  return /\p{Script=Latin}/u.test(surface) && !/[\u2e80-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(surface);
+}
+
+/**
+ * Whole-word Unicode Latin + longest-non-overlapping CJK dictionary matcher:
+ * Prevents `Ann` matching `Anna` / `éAnn`, `José` matching `Joséfine`, and prevents nested CJK prefixes
+ * (e.g. `青云` inside `青云宗主`) from firing false entity matches when the longer entity is known.
+ */
+export function findMatchedEntitiesInText(text, candidatesMap) {
+  const matched = new Set();
+  if (!text || !candidatesMap || candidatesMap.size === 0) return matched;
+  const entries = [...candidatesMap.entries()]
+    .filter(([name]) => name && [...name].length >= 2)
+    .sort((a, b) => b[0].length - a[0].length);
+  if (entries.length === 0) return matched;
+
+  const occupied = new Uint8Array(text.length);
+  const lowerText = text.toLowerCase();
+
+  for (const [surface, canon] of entries) {
+    const isLatin = isLatinEntitySurface(surface);
+    const haystack = isLatin ? lowerText : text;
+    const needle = isLatin ? surface.toLowerCase() : surface;
+    let pos = 0;
+    while (pos <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, pos);
+      if (idx < 0) break;
+      const end = idx + needle.length;
+      pos = idx + 1;
+      if (isLatin) {
+        if (idx > 0 && isLatinWordChar(haystack[idx - 1])) continue;
+        if (end < haystack.length && isLatinWordChar(haystack[end])) continue;
+      }
+      let overlaps = false;
+      for (let i = idx; i < end; i++) {
+        if (occupied[i]) { overlaps = true; break; }
+      }
+      if (overlaps) continue;
+      for (let i = idx; i < end; i++) occupied[i] = 1;
+      matched.add(canon);
+    }
+  }
+  return matched;
+}
+
 /**
  * Builds recall query signals from recent 3 eligible turns + current scene roster & aliases.
  */
 export function buildRecallQuery(chat, ledger, currentTurn) {
   const recentMessages = [];
   const hi = Math.min((chat?.length ?? 0) - 1, currentTurn);
-  for (let i = hi; i >= 0 && recentMessages.length < 3; i--) {
+  // Scan 3 recent eligible turns normally; expand to 5 turns automatically when latest message contains anaphora ("那件事/上次/老地方")
+  let desiredCount = 3;
+  for (let i = hi; i >= 0 && recentMessages.length < desiredCount; i--) {
     const msg = chat[i];
     if (!msg || !isEligibleForMemory(msg, { includeHidden: false })) continue;
     const cleaned = cleanSourceMessageText(msg.mes);
     if (!cleaned) continue;
+    if (recentMessages.length === 0 && ANAPHORA_RE.test(cleaned)) {
+      desiredCount = 5;
+    }
     recentMessages.unshift({ turn: i, text: cleaned, isUser: Boolean(msg.is_user) });
   }
 
   const rawQueryText = recentMessages.map((m) => m.text).join('\n');
   const latestTurnText = recentMessages.at(-1)?.text || '';
+  const hasAnaphora = ANAPHORA_RE.test(latestTurnText);
   const earlierRecentText = recentMessages.slice(0, -1).map((m) => m.text).join('\n');
   const focusEntities = new Set();
 
@@ -231,33 +300,38 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     if (p?.name) focusEntities.add(resolveCanonicalName(ledger.aliases, p.name));
   }
 
-  // 2. Match known canonical names & aliases mentioned in recent dialogue (require >=2 chars for substring match to avoid noise)
-  const knownAliases = Object.entries(ledger.aliases || {});
-  for (const [alias, canon] of knownAliases) {
-    if (alias && [...alias].length >= 2 && rawQueryText.includes(alias)) {
-      focusEntities.add(resolveCanonicalName(ledger.aliases, canon));
-    }
+  // 2. Match known canonical names & aliases using whole-word Latin / longest-non-overlapping CJK dictionary
+  const surfaceToCanon = new Map();
+  for (const [alias, canon] of Object.entries(ledger.aliases || {})) {
+    if (alias) surfaceToCanon.set(alias, resolveCanonicalName(ledger.aliases, canon));
   }
   for (const name of Object.keys(ledger.dossiers || {})) {
-    if (name && [...name].length >= 2 && rawQueryText.includes(name)) {
-      focusEntities.add(resolveCanonicalName(ledger.aliases, name));
-    }
+    if (name && !surfaceToCanon.has(name)) surfaceToCanon.set(name, resolveCanonicalName(ledger.aliases, name));
   }
   for (const ep of ledger.episodes || []) {
+    if (chat && isEpisodeManuallyHidden(ep, chat)) continue;
     for (const ent of ep.entities || []) {
-      if (ent && [...ent].length >= 2 && rawQueryText.includes(ent)) {
-        focusEntities.add(resolveCanonicalName(ledger.aliases, ent));
-      }
+      if (ent && !surfaceToCanon.has(ent)) surfaceToCanon.set(ent, resolveCanonicalName(ledger.aliases, ent));
     }
+  }
+  for (const f of ledger.facts || []) {
+    if (chat && isFactManuallyHidden(f, chat)) continue;
+    if (f?.subject && !surfaceToCanon.has(f.subject)) surfaceToCanon.set(f.subject, resolveCanonicalName(ledger.aliases, f.subject));
+    if (f?.target && !surfaceToCanon.has(f.target)) surfaceToCanon.set(f.target, resolveCanonicalName(ledger.aliases, f.target));
+  }
+  const latestMatchedEntities = findMatchedEntitiesInText(latestTurnText, surfaceToCanon);
+  for (const canon of findMatchedEntitiesInText(rawQueryText, surfaceToCanon)) {
+    focusEntities.add(canon);
   }
 
   const entityList = Array.from(focusEntities).filter(Boolean);
   // Keep latest turn + active roster + hooks at the front so 600-char DB/embed/rerank queries never drown in T-2/T-1 boilerplate.
-  // Only pull earlier turn text into focusedQueryText when the latest message is very short (e.g. "嗯？" / "然后呢？").
-  const needEarlierContext = latestTurnText.trim().length < 25;
+  // Pull earlier turn text into focusedQueryText ONLY when the latest message is very short (<25 chars)
+  // OR contains anaphora ("那件事/上次/老地方") WITHOUT naming an explicit entity in the latest message!
+  const needEarlierContext = latestTurnText.trim().length < 25 || (hasAnaphora && latestMatchedEntities.size === 0);
   const focusedQueryText = [
     latestTurnText.slice(-500),
-    needEarlierContext ? earlierRecentText.slice(-220) : '',
+    needEarlierContext ? earlierRecentText.slice(-260) : '',
     entityList.join(' '),
     ...(ledger.scene?.immediateHooks || []),
   ].filter(Boolean).join(' ');
@@ -266,7 +340,7 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     latestTurnText.slice(-450),
     entityList.join(' '),
     ...(ledger.scene?.immediateHooks || []),
-    earlierRecentText.slice(-240),
+    earlierRecentText.slice(-260),
   ].filter(Boolean).join(' ');
 
   return {
@@ -274,6 +348,8 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     latestTurnText,
     focusedQueryText,
     augmentedQueryText,
+    hasAnaphora,
+    hasDirectEntityInLatest: latestMatchedEntities.size > 0,
     focusEntities: entityList,
     latestTurnTokens: new Set(tokenizeForRecall(latestTurnText)),
     dialogueTokens: new Set(tokenizeForRecall(rawQueryText)),
@@ -328,12 +404,17 @@ function selectParticipantOpenHooks(ledger, queryInfo, {
     }
     if (!matchedAny) continue;
     const hookToks = tokenizeForRecall(`${ep.title} ${ep.hook}`);
+    const tokDf = idx.episodeTokenDf;
     let lexicalOverlap = 0;
-    for (const t of hookToks) {
-      if (dialogueToks.has(t)) lexicalOverlap++;
+    for (const t of new Set(hookToks)) {
+      if (!dialogueToks.has(t)) continue;
+      // Ignore omnipresent high-DF bigrams (e.g. "我们"/"一起") when corpus is large so stale hooks don't hijack banter
+      if (totalEps >= 15 && tokDf && ((tokDf.get(t) || 0) / totalEps) > 0.35) continue;
+      lexicalOverlap++;
     }
     if (!matchedSpecific && lexicalOverlap === 0) continue;
-    const score = bestEntityIdf * 2.0 + lexicalOverlap * 1.4 + (ep.importance === 'milestone' ? 0.5 : 0);
+    const dormantFactor = ep.dormant ? 0.45 : 1.0;
+    const score = (bestEntityIdf * 2.0 + lexicalOverlap * 1.4 + (ep.importance === 'milestone' ? 0.5 : 0)) * dormantFactor;
     scored.push({ ep, score });
   }
   return scored
@@ -362,11 +443,41 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
   const focusSet = new Set(queryInfo.focusEntities);
   const qTokens = queryInfo.queryTokens;
   const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
+  const latestToks = queryInfo.latestTurnTokens || dialogueToks;
+  const tokDf = idx.episodeTokenDf;
+  const useTokIdf = Boolean(tokDf && totalEps >= 6);
 
-  // Stage 1: Direct lexical + IDF-weighted entity + grounded hook score
+  // Stage 1: Direct IDF-weighted lexical + IDF-weighted entity + grounded hook + local L3 chapter routing boost
+  const chapterBoostByEpId = new Map();
+  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: currentTurn });
+  if (safeChapters.length > 0 && dialogueToks.size > 0) {
+    const chScored = [];
+    for (const ch of safeChapters) {
+      const chText = `${ch.title || ''} ${ch.synopsis || ''} ${(ch.turningPoints || []).map((t) => t.text).join(' ')} ${(ch.openThreads || []).map((t) => t.text).join(' ')}`;
+      const chToks = new Set(tokenizeForRecall(chText));
+      let hits = 0;
+      for (const tok of chToks) {
+        if (!dialogueToks.has(tok)) continue;
+        const df = useTokIdf ? (tokDf.get(tok) || 1) : 1;
+        const idf = useTokIdf ? Math.log(1 + (totalEps - df + 0.5) / (df + 0.5)) : 1.0;
+        hits += idf * (latestToks.has(tok) ? 1.3 : 0.85);
+      }
+      if (hits > 1.2) {
+        chScored.push({ ch, score: hits / Math.sqrt(chToks.size + 8) });
+      }
+    }
+    chScored.sort((a, b) => b.score - a.score);
+    for (const { ch, score } of chScored.slice(0, 2)) {
+      const boost = Math.min(0.95, score * 0.65);
+      for (const epId of ch.sourceEpIds || []) {
+        chapterBoostByEpId.set(epId, Math.max(chapterBoostByEpId.get(epId) || 0, boost));
+      }
+    }
+  }
+
   const directScores = new Map();
   for (const ep of candidates) {
-    let score = 0;
+    let score = chapterBoostByEpId.get(ep.id) || 0;
     let hasSpecificFocusEntity = false;
     for (const ent of ep.entities || []) {
       const canon = resolveCanonicalName(ledger.aliases, ent);
@@ -380,17 +491,26 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
     const epTokens = idx.episodeTokensMap.get(ep.id) || tokenizeForRecall(
       `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
     );
-    let hits = 0;
-    let dialogueHits = 0;
+    let weightedHits = 0;
+    let specificDialogueHits = 0;
+    const seenEpToks = new Set();
     for (const tok of epTokens) {
-      if (qTokens.has(tok)) hits++;
-      if (dialogueToks.has(tok)) dialogueHits++;
+      if (seenEpToks.has(tok)) continue;
+      seenEpToks.add(tok);
+      if (!qTokens.has(tok) && !dialogueToks.has(tok)) continue;
+      const df = useTokIdf ? (tokDf.get(tok) || 1) : 1;
+      const idf = useTokIdf ? Math.log(1 + (totalEps - df + 0.5) / (df + 0.5)) : 1.0;
+      const turnMult = latestToks.has(tok) ? 1.35 : (dialogueToks.has(tok) ? 1.0 : 0.55);
+      weightedHits += idf * turnMult;
+      if (dialogueToks.has(tok) && (!useTokIdf || (df / totalEps) <= 0.35)) {
+        specificDialogueHits++;
+      }
     }
     if (epTokens.length > 0) {
-      score += (hits / Math.sqrt(epTokens.length + 6)) * 4.2;
+      score += (weightedHits / Math.sqrt(epTokens.length + 6)) * 4.2;
     }
-    // Only boost open hooks that relate to an active specific participant or actual dialogue tokens (never self-match or flood)
-    if (ep.hook && !ep.hookResolved && (hasSpecificFocusEntity || dialogueHits > 0)) {
+    // Only boost open hooks on specific entity or low-DF dialogue overlap (never generic high-DF banter)
+    if (ep.hook && !ep.hookResolved && !ep.dormant && (hasSpecificFocusEntity || specificDialogueHits > 0)) {
       score += 0.9;
     }
     if (ep.importance === 'milestone') score += 0.75;
@@ -440,7 +560,113 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
     .filter((x) => x.score > 0.65)
     .sort((a, b) => b.score - a.score)
     .slice(0, topK)
-    .map((x) => x.ep);
+    .map((x) => {
+      LAST_LOCAL_SCORE_MAP.set(x.ep, x.score);
+      return x.ep;
+    });
+}
+
+/**
+ * Opt-in experimental anaphora ID-whitelist query rewrite (default OFF).
+ * Strictly conjunctive trigger: explicit toggle + anaphora without explicit entity + low local confidence
+ * + >=2.5s remaining deadline + 3-turn cooldown + non-st_current logistics API.
+ * Output is restricted to closed entity/chapter ID whitelists to eliminate prompt-injection surface.
+ */
+async function runExperimentalAnaphoraRewrite({
+  ledger,
+  queryInfo,
+  localHits,
+  currentTurn,
+  visibleStartTurn,
+  chat,
+  settings,
+  deadline,
+  initialManualHideFp = null,
+  llmFn = callLogisticsLlm,
+}) {
+  if (!settings?.experimentalQueryRewrite) return [];
+  if (!queryInfo?.hasAnaphora || queryInfo.hasDirectEntityInLatest) return [];
+  const topLocalScore = localHits.length > 0 ? (Number(LAST_LOCAL_SCORE_MAP.get(localHits[0])) || 0) : 0;
+  if (localHits.length > 0 && topLocalScore >= 2.2) return [];
+  const remMs = deadline - Date.now();
+  if (remMs < 2500) return [];
+  const lastTurn = REWRITE_COOLDOWN_MAP.get(ledger);
+  if (Number.isInteger(lastTurn) && Math.abs(currentTurn - lastTurn) < 3) return [];
+  const api = settings.logisticsApi;
+  if (!api || api.source === 'st_current' || !api.baseUrl || !api.model) return [];
+  // Abort if manual hides changed while awaiting DB so hidden dialogue is never sent externally
+  if (initialManualHideFp !== null && buildManualHideFingerprint(chat, currentTurn) !== initialManualHideFp) {
+    return [];
+  }
+
+  // Request-side privacy guard: only include entities with visible, loaded dossier sources & safe chapters!
+  const entityWhitelist = Object.entries(ledger.dossiers || {})
+    .filter(([, d]) => {
+      if (!d) return false;
+      if (Number.isInteger(d.updatedAtTurn)) {
+        if (d.updatedAtTurn > currentTurn) return false;
+        if (Array.isArray(chat) && chat.length > 0 && d.updatedAtTurn < chat.length) {
+          const m = chat[d.updatedAtTurn];
+          if (!m || isUserManuallyHidden(m)) return false;
+        }
+      }
+      return true;
+    })
+    .map(([name]) => name)
+    .slice(-40);
+  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: currentTurn, excludeUnloaded: true }).slice(-30);
+  if (entityWhitelist.length === 0 && safeChapters.length === 0) return [];
+
+  REWRITE_COOLDOWN_MAP.set(ledger, currentTurn);
+  const timeoutMs = Math.min(1500, Math.max(400, remMs - 800));
+  const entitySet = new Set(entityWhitelist);
+  const chapterById = new Map(safeChapters.map((c) => [c.id, c]));
+
+  const sys = '你是记忆指代消歧选择器。只从给定白名单中挑选与当前对话隐晦指代最相关的实体名和章节ID，严禁编造白名单以外的任何词。只输出 JSON：{"entities":[],"chapterIds":[]}';
+  const usr = [
+    `当前对话：${queryInfo.rawQueryText.slice(-360)}`,
+    entityWhitelist.length ? `实体白名单：${entityWhitelist.join('、')}` : '',
+    safeChapters.length ? `章节白名单：\n${safeChapters.map((c) => `${c.id}: 《${c.title}》`).join('\n')}` : '',
+  ].filter(Boolean).join('\n');
+
+  try {
+    const raw = await llmFn(
+      [{ role: 'system', content: sys }, { role: 'user', content: usr }],
+      { ...api, maxTokens: 160 },
+      { timeoutMs },
+    );
+    const parsed = JSON.parse(sanitizeJsonStringLiterals(extractJsonObjectString(raw)));
+    const pickedEntities = new Set(
+      (Array.isArray(parsed?.entities) ? parsed.entities : [])
+        .map((e) => resolveCanonicalName(ledger.aliases, e))
+        .filter((e) => entitySet.has(e))
+        .slice(0, 3),
+    );
+    const pickedChapterEpIds = new Set();
+    for (const cid of (Array.isArray(parsed?.chapterIds) ? parsed.chapterIds : []).slice(0, 2)) {
+      const ch = chapterById.get(String(cid || '').trim());
+      if (ch) {
+        for (const epId of ch.sourceEpIds || []) pickedChapterEpIds.add(epId);
+      }
+    }
+    if (pickedEntities.size === 0 && pickedChapterEpIds.size === 0) return [];
+
+    const scored = [];
+    for (const ep of ledger.episodes || []) {
+      if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) continue;
+      let w = pickedChapterEpIds.has(ep.id) ? 1.5 : 0;
+      for (const e of ep.entities || []) {
+        if (pickedEntities.has(resolveCanonicalName(ledger.aliases, e))) w += 1.2;
+      }
+      if (w > 0) scored.push({ ep, w });
+    }
+    return scored
+      .sort((a, b) => (b.w - a.w) || (b.ep.startTurn - a.ep.startTurn))
+      .slice(0, 6)
+      .map((x) => x.ep);
+  } catch {
+    return [];
+  }
 }
 
 function canRecallRawChunk(chunk, currentTurn, fullVisibleStartTurn, chat) {
@@ -609,6 +835,62 @@ function dedupeChunksAgainstEpisodes(chunks, selectedEpisodes) {
   });
 }
 
+function isRealVector(vec, expectedDim) {
+  return Array.isArray(vec)
+    && expectedDim > 1
+    && vec.length === expectedDim
+    && vec.some((x) => Number.isFinite(x) && Math.abs(x) > 1e-9);
+}
+
+/**
+ * Local relevance scorer for active facts (non-relation traits, secrets, abilities, and relations)
+ * so directly queried facts surface even when dossiers or omnipresent characters crowd the block.
+ */
+export function scoreFactsLocally(ledger, queryInfo, {
+  currentTurn,
+  chat = null,
+  topK = 8,
+} = {}) {
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => !(
+    chat && isFactManuallyHidden(f, chat)
+  ));
+  if (activeFacts.length === 0) return [];
+  const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
+  const latestToks = queryInfo.latestTurnTokens || dialogueToks;
+  const focusSet = new Set(queryInfo.focusEntities || []);
+  const total = activeFacts.length;
+
+  const factTokDf = new Map();
+  const factTokensList = activeFacts.map((f) => {
+    const toks = new Set(tokenizeForRecall(`${f.subject} ${f.target || ''} ${f.predicate} ${f.object} ${f.trend || ''}`));
+    for (const t of toks) factTokDf.set(t, (factTokDf.get(t) || 0) + 1);
+    return toks;
+  });
+
+  const scored = [];
+  for (let i = 0; i < activeFacts.length; i++) {
+    const f = activeFacts[i];
+    const subj = resolveCanonicalName(ledger.aliases, f.subject);
+    const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
+    let lexScore = 0;
+    let specificHits = 0;
+    for (const tok of factTokensList[i]) {
+      if (!dialogueToks.has(tok)) continue;
+      const df = factTokDf.get(tok) || 1;
+      const idf = total >= 5 ? Math.log(1 + (total - df + 0.5) / (df + 0.5)) : 1.0;
+      lexScore += idf * (latestToks.has(tok) ? 1.5 : 0.8);
+      if (total < 10 || (df / total) <= 0.45) specificHits++;
+    }
+    if (specificHits === 0) continue;
+    const entityBoost = (focusSet.has(subj) ? 1.2 : 0) + (tgt && focusSet.has(tgt) ? 1.0 : 0);
+    scored.push({ fact: f, score: lexScore + entityBoost + (f.pinned ? 1.0 : 0) });
+  }
+  return scored
+    .sort((a, b) => (b.score - a.score) || ((b.fact.validFromTurn || 0) - (a.fact.validFromTurn || 0)))
+    .slice(0, topK)
+    .map((x) => x.fact);
+}
+
 /**
  * Combines TriviumDB's native cognitive searchAdvanced (Vector + BM25 + 2-hop Graph PPR +
  * DPP diversity + Refractory Fatigue) with local alias/hook associative scoring via RRF,
@@ -691,27 +973,41 @@ export async function recallRelevantEpisodes({
     })
     : [];
 
+  const localFactHits = scoreFactsLocally(ledger, queryInfo, {
+    currentTurn,
+    chat,
+    topK: 8,
+  });
+
   let dbEpisodeIds = [];
   let dbChunkKeys = [];
-  if (db && ((ledger.episodes?.length || 0) > 0 || eligibleChunks.length > 0)) {
+  let dbFactIds = [];
+  let hasRealQueryVec = false;
+  let hasRealChunkVec = false;
+  if (db && ((ledger.episodes?.length || 0) > 0 || (ledger.facts?.length || 0) > 0 || eligibleChunks.length > 0)) {
     try {
       let queryVec = null;
       const expectedDim = Number(db.dim) || Number(ledger.indexMeta?.dim) || 0;
       const embTimeout = Math.min(RECALL_EMBED_TIMEOUT_MS, deadline - Date.now());
       const needQueryVec = (ledger.episodes?.length || 0) > 0
+        || (ledger.facts?.length || 0) > 0
         || (eligibleChunks.length > 0 && Boolean(effectiveEmbApi?.embedRawChunks));
       if (needQueryVec && effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0 && expectedDim > 1 && (queryInfo.focusedQueryText || queryInfo.augmentedQueryText).trim() && embTimeout >= 400) {
         try {
           const vecs = await embedTexts([queryInfo.focusedQueryText || queryInfo.augmentedQueryText], effectiveEmbApi, {
             timeoutMs: embTimeout,
           });
-          if (vecs[0]?.length === expectedDim) queryVec = vecs[0];
+          if (isRealVector(vecs[0], expectedDim)) {
+            queryVec = vecs[0];
+            hasRealQueryVec = true;
+          }
         } catch (err) {
           console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
         }
       }
 
-      // Split TriviumDB searchAdvanced per kind so raw_chunks and episodes have separate quotas and never starve each other
+      // Split TriviumDB searchAdvanced per kind so episodes, facts, and raw_chunks have separate quotas
+      // and NEVER enable DPP on non-vector/placeholder branches (avoids TriviumDB dpp_greedy degeneracy on identical e0 vectors!).
       const dbTimeout = Math.min(RECALL_DB_TIMEOUT_MS, deadline - Date.now());
       if (dbTimeout >= 250) {
         const searchCommon = {
@@ -722,7 +1018,7 @@ export async function recallRelevantEpisodes({
           edgeDirection: 'both',
           enableAdvancedPipeline: true,
           enableTextHybridSearch: true,
-          enableDpp: true,
+          enableDpp: hasRealQueryVec,
           enableRefractoryFatigue: true,
         };
         const queries = [];
@@ -730,19 +1026,33 @@ export async function recallRelevantEpisodes({
           queries.push(
             db.searchAdvanced(queryVec, {
               ...searchCommon,
+              enableDpp: hasRealQueryVec,
               topK: candidateLimit,
               payloadFilter: { kind: 'episode', recallable: true, startTurn: { $lte: currentTurn } },
             }).then((adv) => ({ kind: 'episode', adv })),
           );
         }
+        if ((ledger.facts?.length || 0) > 0) {
+          // Reuse existing v1.2.4 fact nodes with 0 rebuild (legacy fact payloads do not carry `recallable: true`).
+          // Use topK=24 so retired historical facts in DB cannot crowd out active facts before activeFactById filtering!
+          queries.push(
+            db.searchAdvanced(queryVec, {
+              ...searchCommon,
+              enableDpp: hasRealQueryVec,
+              topK: 24,
+              payloadFilter: { kind: 'fact' },
+            }).then((adv) => ({ kind: 'fact', adv })),
+          );
+        }
         if (eligibleChunks.length > 0) {
           const rawQueryText = (queryInfo.latestTurnText || queryInfo.rawQueryText || queryInfo.augmentedQueryText).slice(-500);
-          // Only pass vector similarity to L1 raw_chunk search when raw chunks are explicitly embedded;
-          // by default L1 chunks use zero-cost BM25 + graph evidence edges + local inverted IDF!
-          const chunkQueryVec = effectiveEmbApi?.embedRawChunks ? queryVec : null;
+          // Only pass vector similarity & DPP to L1 raw_chunk search when raw chunks are explicitly embedded!
+          const chunkQueryVec = effectiveEmbApi?.embedRawChunks && hasRealQueryVec ? queryVec : null;
+          hasRealChunkVec = Boolean(chunkQueryVec);
           queries.push(
             db.searchAdvanced(chunkQueryVec, {
               ...searchCommon,
+              enableDpp: hasRealChunkVec,
               queryText: rawQueryText,
               topK: rawCandidateLimit,
               payloadFilter: { kind: 'raw_chunk', recallable: true, startTurn: { $lte: currentTurn } },
@@ -756,6 +1066,8 @@ export async function recallRelevantEpisodes({
           const hits = Array.isArray(r?.adv?.hits) ? r.adv.hits : [];
           if (r.kind === 'episode') {
             dbEpisodeIds = [...new Set(hits.map((h) => h?.payload?.epId).filter(Boolean))];
+          } else if (r.kind === 'fact') {
+            dbFactIds = [...new Set(hits.map((h) => h?.payload?.factId).filter(Boolean))];
           } else if (r.kind === 'raw_chunk') {
             dbChunkKeys = [...new Set(hits.map((h) => h?.payload?.chunkKey).filter(Boolean))];
           }
@@ -766,10 +1078,30 @@ export async function recallRelevantEpisodes({
     }
   }
 
+  // Fuse DB fact hits + local fact relevance hits via RRF, strictly re-validating against live active facts & manual hide
+  const activeFactById = new Map(
+    getActiveFactsAtTurn(ledger, currentTurn)
+      .filter((f) => !(chat && isFactManuallyHidden(f, chat)))
+      .map((f) => [f.id, f]),
+  );
+  const factRrfScores = new Map();
+  const K = 20;
+  dbFactIds.forEach((id, rank) => {
+    if (!activeFactById.has(id)) return;
+    factRrfScores.set(id, (factRrfScores.get(id) || 0) + 1.1 / (K + rank + 1));
+  });
+  localFactHits.forEach((f, rank) => {
+    if (!activeFactById.has(f.id)) return;
+    factRrfScores.set(f.id, (factRrfScores.get(f.id) || 0) + 1.0 / (K + rank + 1));
+  });
+  const recalledFactIds = Array.from(factRrfScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([id]) => id);
+
   // Reciprocal Rank Fusion (RRF) over TriviumDB hits + local associative hits
   const epById = new Map((ledger.episodes || []).map((ep) => [ep.id, ep]));
   const rrfScores = new Map();
-  const K = 20;
 
   dbEpisodeIds.forEach((id, rank) => {
     const ep = epById.get(id);
@@ -781,15 +1113,57 @@ export async function recallRelevantEpisodes({
     rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 1.0 / (K + rank + 1));
   });
 
+  // Optional opt-in anaphora ID-whitelist rewrite (default OFF; RRF weight 0.8, never replaces original query)
+  const rewriteHits = await runExperimentalAnaphoraRewrite({
+    ledger,
+    queryInfo,
+    localHits,
+    currentTurn,
+    visibleStartTurn,
+    chat,
+    settings,
+    deadline,
+    initialManualHideFp: manualHideFp,
+  });
+  rewriteHits.forEach((ep, rank) => {
+    rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 0.8 / (K + rank + 1));
+  });
+
   const rrfCandidates = Array.from(rrfScores.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, candidateLimit)
     .map(([id]) => epById.get(id))
     .filter(Boolean);
 
+  // Two-gate filter for pure DB-only raw chunks:
+  // Gate 1 (Pre-Rerank): DB-only chunks without local hit require THIS chunk to have specific low-DF token overlap or real L1 vector!
+  const localChunkKeySet = new Set(localChunkHits.map((c) => c.key));
+  const rosterNameTokens = new Set();
+  for (const p of ledger.scene?.presentRoster || []) {
+    for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
+  }
+  const latestSpecificTokens = new Set(
+    [...(queryInfo.dialogueTokens || [])].filter((t) => !rosterNameTokens.has(t)),
+  );
+  const totalChunks = Math.max(1, archiveIndex.chunks.length);
+  const dbChunkSpecificHitCount = new Map();
   const chunkRrfScores = new Map();
   dbChunkKeys.forEach((key, rank) => {
-    if (!chunkByKey.has(key)) return;
+    const c = chunkByKey.get(key);
+    if (!c) return;
+    if (!localChunkKeySet.has(key)) {
+      // Banter turns with no specific intent never pull DB-only ancient chunks
+      if (latestSpecificTokens.size === 0) return;
+      const cToks = new Set(archiveIndex.chunkTokensMap.get(key) || tokenizeForRecall(c.text));
+      let lowDfHits = 0;
+      for (const t of latestSpecificTokens) {
+        if (!cToks.has(t)) continue;
+        const df = archiveIndex.chunkDf?.get(t) || 1;
+        if (totalChunks < 8 || (df / totalChunks) <= 0.35) lowDfHits++;
+      }
+      dbChunkSpecificHitCount.set(key, lowDfHits);
+      if (!hasRealChunkVec && lowDfHits < 1) return;
+    }
     chunkRrfScores.set(key, (chunkRrfScores.get(key) || 0) + 1.0 / (K + rank + 1));
   });
   localChunkHits.forEach((c, rank) => {
@@ -802,7 +1176,10 @@ export async function recallRelevantEpisodes({
     .filter(Boolean);
 
   let finalEpisodes = rrfCandidates.slice(0, topK);
-  let rankedChunkPool = rrfChunkCandidates.slice(0, maxRawChunks + 3);
+  // Gate 2 (No-Rerank fallback): pure DB-only chunks require real L1 vector, local hit, or >=2 specific low-DF overlaps IN THIS CHUNK!
+  let rankedChunkPool = rrfChunkCandidates
+    .filter((c) => localChunkKeySet.has(c.key) || hasRealChunkVec || (dbChunkSpecificHitCount.get(c.key) || 0) >= 2)
+    .slice(0, maxRawChunks + 3);
 
   const minScore = Number.isFinite(Number(settings.rerankApi?.minScore))
     ? Number(settings.rerankApi.minScore)
@@ -846,7 +1223,10 @@ export async function recallRelevantEpisodes({
 
   if (rerankEnabled && liveCombined.length >= 1 && typeof rerankFn === 'function') {
     const rerankTimeout = Math.min(RECALL_RERANK_TIMEOUT_MS, deadline - Date.now());
-    if (rerankTimeout < 500) {
+    if (buildManualHideFingerprint(chat, currentTurn) !== manualHideFp) {
+      // Manual /hide occurred mid-flight: abort remote rerank so newly hidden recent dialogue is NEVER sent as query!
+      rerankReport.status = 'skipped';
+    } else if (rerankTimeout < 500) {
       rerankReport.status = 'error';
       rerankReport.error = '总召回耗时接近上限，本次跳过精排直接采用 RRF 排序';
     } else {
@@ -891,8 +1271,17 @@ export async function recallRelevantEpisodes({
         const tieScale = (valid[0].score > 1.5 || valid[valid.length - 1].score < 0)
           ? Math.max(0.08, scoreSpan * 0.08)
           : 0.08;
+        // Gate 2 (Post-Rerank): pure DB-only raw chunks require a stricter rerank threshold (>=0.25) when calibrated [0,1]
+        const dbOnlyMinScore = (valid[0].score <= 1.2 && valid[valid.length - 1].score >= -0.05)
+          ? Math.max(minScore, 0.25)
+          : minScore;
         rankedChunkPool = valid
-          .filter((r) => liveCombined[r.index].type === 'chunk' && r.score >= minScore)
+          .filter((r) => {
+            if (liveCombined[r.index].type !== 'chunk') return false;
+            const c = liveCombined[r.index].item;
+            const floor = localChunkKeySet.has(c.key) ? minScore : dbOnlyMinScore;
+            return r.score >= floor;
+          })
           .map((r) => {
             const item = liveCombined[r.index].item;
             const rank = chunkRrfRank.get(item.key) ?? rrfChunkCandidates.length;
@@ -929,8 +1318,10 @@ export async function recallRelevantEpisodes({
     participantHooks: liveParticipantHooks,
     rawChunks: finalRawChunks,
     rawChunkPool: rankedChunkPool,
+    recalledFactIds,
     rerankReport,
     focusEntities: queryInfo.focusEntities,
+    recentQueryText: queryInfo.rawQueryText,
     visibleStartTurn,
     queryPreview: queryInfo.augmentedQueryText.slice(0, 200),
   };
@@ -992,8 +1383,12 @@ export class RecallCoordinator {
     const rrFlag = settings?.rerankApi?.enabled && settings?.rerankApi?.model
       ? `rr:${settings.rerankApi.model}`
       : 'rr:off';
+    const scaleFlag = `sc:${settings?.memoryScale || 'standard'}`;
+    const rwFlag = settings?.experimentalQueryRewrite ? 'rw1' : 'rw0';
+    const chList = Array.isArray(ledger?.chapters) ? ledger.chapters : [];
+    const chFlag = `ch:${chList.length}:${chList.at(-1)?.sourceFp || ''}:${chList.at(-1)?.status || ''}`;
     const mhFlag = `mh:${buildManualHideFingerprint(chat, currentTurn)}`;
-    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}::${mhFlag}`;
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}`;
   }
 
   invalidate() {
@@ -1029,6 +1424,7 @@ export class RecallCoordinator {
     userName = '',
     charName = '',
     isPreview = false,
+    useStableChannel = false,
     onStage = null,
     deadlineMs = null,
   }) {
@@ -1059,12 +1455,25 @@ export class RecallCoordinator {
       }
     }
 
+    const stable = useStableChannel
+      ? assembleStablePrefix({ ledger, settings, chat, maxTurn: currentTurn })
+      : { text: '', tokens: 0, hash: '', pinnedEpisodeIds: [], pinnedFactIds: [], budgetTokens: 0 };
+    const stableSurplusTokens = useStableChannel
+      ? Math.max(0, (stable.budgetTokens || 0) - (stable.tokens || 0))
+      : 0;
+
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodes,
       participantHooks: recalled.participantHooks || [],
       recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,
+      recalledFactIds: recalled.recalledFactIds || [],
+      stablePinnedEpisodeIds: stable.pinnedEpisodeIds,
+      stablePinnedFactIds: stable.pinnedFactIds,
+      stableText: stable.text,
+      stableSurplusTokens,
       focusEntities: recalled.focusEntities,
+      recentQueryText: recalled.recentQueryText || '',
       currentTurn,
       settings,
       chat,
@@ -1078,7 +1487,14 @@ export class RecallCoordinator {
       signature: startSig,
       text: assembled.text,
       tokens: assembled.tokens,
-      sections: assembled.sections,
+      stableText: stable.text,
+      stableTokens: stable.tokens,
+      stableHash: stable.hash,
+      totalTokens: (assembled.tokens || 0) + (stable.tokens || 0),
+      sections: {
+        ...assembled.sections,
+        stable: stable.text,
+      },
       depth,
       episodes: emittedEpisodes,
       rawChunks: emittedRawChunks,
@@ -1099,13 +1515,21 @@ export class RecallCoordinator {
   }
 
   async prepareForGeneration(params, generationType = '') {
-    const { stableId, ledger, currentTurn, settings, setPromptFn } = params;
+    const { stableId, ledger, currentTurn, settings, setPromptFn, setStablePromptFn } = params;
+    const clearBoth = () => {
+      setPromptFn?.('');
+      setStablePromptFn?.('');
+    };
     if (!settings?.enabled || !ledger) {
       this.invalidate();
-      setPromptFn?.('');
+      clearBoth();
       return null;
     }
 
+    const effectiveParams = {
+      ...params,
+      useStableChannel: Boolean(setStablePromptFn || params.useStableChannel),
+    };
     const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
     const revision = this.revision;
 
@@ -1115,36 +1539,38 @@ export class RecallCoordinator {
     } else if (this.inflightPrefetch?.signature === sig) {
       result = await this.inflightPrefetch.promise;
     } else {
-      this.startPrefetch(params);
+      this.startPrefetch(effectiveParams);
       result = await this.inflightPrefetch.promise;
     }
     if (this.revision !== revision) {
-      if (!this.lastCommit) setPromptFn?.('');
+      if (!this.lastCommit) clearBoth();
       return null;
     }
     const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
     if (result && result.signature !== postSig) {
-      this.startPrefetch(params);
+      this.startPrefetch(effectiveParams);
       result = await this.inflightPrefetch?.promise;
       if (this.revision !== revision) {
-        if (!this.lastCommit) setPromptFn?.('');
+        if (!this.lastCommit) clearBoth();
         return null;
       }
       const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
       if (result && result.signature !== finalSig) {
-        if (!this.lastCommit) setPromptFn?.('');
+        clearBoth();
         return null;
       }
     }
-    if (result && result !== this.lastCommit) {
-      if (!this.lastCommit) setPromptFn?.('');
-      return null;
-    }
-    if (!result) {
-      if (!this.lastCommit) setPromptFn?.('');
+    if (!result || result !== this.lastCommit) {
+      clearBoth();
       return null;
     }
 
+    setStablePromptFn?.(
+      result.stableText || '',
+      STABLE_PROMPT_POSITION,
+      0,
+      settings.injectionRole ?? 0,
+    );
     setPromptFn?.(
       result.text,
       IN_CHAT_POSITION,

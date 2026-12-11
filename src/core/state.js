@@ -8,7 +8,7 @@ export const GENERIC_ALIAS_BLOCKLIST = new Set([
 ]);
 
 export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
-  settingsVersion: 2,
+  settingsVersion: 3,
   enabled: true,
   defaultMode: 'story', // 'story' | 'rpg'
   autoDetectMode: true,
@@ -16,16 +16,22 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
   rpgInterval: 2,
   autoHide: true,
   keepVisibleTurns: 20,
+  autoHideHysteresis: 12,
   injectionPlacement: 'boundary', // 'boundary' | 'tail'
   tailDepth: 2,
   injectionRole: 0, // 0 = SYSTEM, 1 = USER, 2 = ASSISTANT
   enableRawChunkFallback: true,
+  memoryScale: 'standard', // 'compact' | 'standard' | 'rich'
+  autoChapterLlm: true, // Auto-polish L3 chapter synopsis on seal (fallback to free local chapters on failure/off)
+  autoSleepConsolidation: true, // Background non-destructive fact/hook consolidation
+  experimentalQueryRewrite: false, // Opt-in anaphora query rewrite (default OFF)
   tokenBudget: {
-    scene: 360,
-    rpg: 460,
-    relations: 560,
+    stable: 1100,
+    scene: 320,
+    rpg: 420,
+    relations: 520,
     episodes: 1300,
-    rawChunks: 460,
+    rawChunks: 420,
   },
   logisticsApi: {
     source: 'custom', // 'custom' | 'st_current'
@@ -80,18 +86,32 @@ function normalizeDictionary(value) {
 export function mergeGlobalSettings(saved = {}) {
   const base = cloneJson(DEFAULT_GLOBAL_SETTINGS);
   if (!saved || typeof saved !== 'object') return base;
+  const savedVer = Number(saved.settingsVersion) || 1;
+  const savedBudget = isRecord(saved.tokenBudget) ? saved.tokenBudget : {};
+  const isUntouchedV1Budget = savedVer < 3
+    && savedBudget.scene === 360
+    && savedBudget.rpg === 460
+    && savedBudget.relations === 560
+    && savedBudget.episodes === 1300
+    && savedBudget.rawChunks === 460
+    && savedBudget.stable === undefined;
   const merged = {
     ...base,
     ...saved,
-    settingsVersion: 2,
-    tokenBudget: { ...base.tokenBudget, ...(saved.tokenBudget || {}) },
+    settingsVersion: 3,
+    tokenBudget: isUntouchedV1Budget
+      ? cloneJson(base.tokenBudget)
+      : { ...base.tokenBudget, ...savedBudget },
     logisticsApi: { ...base.logisticsApi, ...(saved.logisticsApi || {}) },
     embeddingApi: { ...base.embeddingApi, ...(saved.embeddingApi || {}) },
     rerankApi: { ...base.rerankApi, ...(saved.rerankApi || {}) },
   };
-  // Migrate legacy pre-v2 default 2800 up to 8192 once without overriding explicit v2 choices
-  if ((Number(saved.settingsVersion) || 1) < 2 && merged.logisticsApi.maxTokens === 2800) {
+  // Migrate legacy pre-v2 default 2800 up to 8192 once without overriding explicit choices
+  if (savedVer < 2 && merged.logisticsApi.maxTokens === 2800) {
     merged.logisticsApi.maxTokens = 8192;
+  }
+  if (!['compact', 'standard', 'rich'].includes(merged.memoryScale)) {
+    merged.memoryScale = 'standard';
   }
   return merged;
 }
@@ -132,6 +152,9 @@ export function createEmptyLedger(mode = 'story') {
     dossiers: {}, // { canonicalName: { name, summary, tags, updatedAtTurn } }
     facts: [], // bi-temporal facts & relations
     episodes: [], // atomic episode cards with quotes & turn ranges
+    chapters: [], // L3 derived chapter summaries (never replace L2 episodes)
+    chapterBuild: { scannedThrough: -1, dirtyFrom: null },
+    consolidationLog: [], // bounded reversible background consolidation audit records
     rpg: createEmptyRpgState(),
     turnHashes: {}, // { [turnIndex]: fnv1aHex } for detecting mid-chat single-message deletions
     undoLog: [], // [{ endTurn, prevLastExtractedTurn, snapshot }]
@@ -220,6 +243,12 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       importance: ['milestone', 'high', 'normal'].includes(rawEp.importance) ? rawEp.importance : 'normal',
       pinned: Boolean(rawEp.pinned),
       causedBy: Array.isArray(rawEp.causedBy) ? rawEp.causedBy.filter((x) => typeof x === 'string') : [],
+      ...(rawEp.userLocked ? { userLocked: true } : {}),
+      ...(rawEp.dormant ? { dormant: true } : {}),
+      ...(typeof rawEp.dormantBy === 'string' && rawEp.dormantBy ? { dormantBy: rawEp.dormantBy } : {}),
+      ...(Number.isInteger(rawEp.dormantAtTurn) && rawEp.dormantAtTurn >= 0 ? { dormantAtTurn: rawEp.dormantAtTurn } : {}),
+      ...(rawEp.hookStatus && ['open', 'resolved', 'abandoned'].includes(rawEp.hookStatus) ? { hookStatus: rawEp.hookStatus } : {}),
+      ...(typeof rawEp.resolvedBy === 'string' && rawEp.resolvedBy ? { resolvedBy: rawEp.resolvedBy } : {}),
     });
   }
 
@@ -252,6 +281,8 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       supersededBy: typeof rawF.supersededBy === 'string' ? rawF.supersededBy : null,
       evolvedFrom: typeof rawF.evolvedFrom === 'string' ? rawF.evolvedFrom : null,
       pinned: Boolean(rawF.pinned),
+      ...(rawF.userLocked ? { userLocked: true } : {}),
+      ...(typeof rawF.retiredBy === 'string' && rawF.retiredBy ? { retiredBy: rawF.retiredBy } : {}),
     });
   }
 
@@ -315,7 +346,12 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
   const rpgInv = Array.isArray(raw.rpg?.inventory)
     ? raw.rpg.inventory
       .filter((it) => it && typeof it === 'object' && String(it.name ?? '').trim())
-      .map((it) => ({ name: String(it.name).trim(), qty: it.qty ?? 1, desc: String(it.desc ?? '').trim() }))
+      .map((it) => ({
+        name: String(it.name).trim(),
+        qty: it.qty ?? 1,
+        desc: String(it.desc ?? '').trim(),
+        ...(Number.isInteger(it.lastChangedTurn) && it.lastChangedTurn >= 0 ? { lastChangedTurn: it.lastChangedTurn } : {}),
+      }))
     : [];
   const rpgQuests = Array.isArray(raw.rpg?.quests)
     ? raw.rpg.quests
@@ -323,11 +359,81 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       .map((q) => ({ name: String(q.name).trim(), status: ['active', 'done', 'failed'].includes(q.status) ? q.status : 'active', desc: String(q.desc ?? '').trim() }))
     : [];
 
+  const safeChapters = [];
+  const seenChapterIds = new Set();
+  const normalizedLastTurn = Number.isInteger(raw.lastExtractedTurn) && raw.lastExtractedTurn >= -1 ? raw.lastExtractedTurn : -1;
+  for (const ch of (Array.isArray(raw.chapters) ? raw.chapters : [])) {
+    if (!isRecord(ch) || !Number.isInteger(ch.startTurn) || !Number.isInteger(ch.endTurn) || ch.startTurn < 0 || ch.endTurn < ch.startTurn) continue;
+    // Self-heal on load: discard any chapter extending past canonical watermark
+    if (normalizedLastTurn >= 0 && ch.endTurn > normalizedLastTurn) continue;
+    if (normalizedLastTurn < 0) continue;
+    const chId = String(ch.id ?? '').trim() || `ch-${ch.startTurn}-${ch.endTurn}`;
+    if (seenChapterIds.has(chId)) continue;
+    seenChapterIds.add(chId);
+    safeChapters.push({
+      id: chId,
+      startTurn: ch.startTurn,
+      endTurn: ch.endTurn,
+      title: String(ch.title ?? '').trim() || `第${ch.startTurn + 1}-${ch.endTurn + 1}楼`,
+      synopsis: String(ch.synopsis ?? '').trim(),
+      turningPoints: Array.isArray(ch.turningPoints)
+        ? ch.turningPoints.filter((t) => isRecord(t) && String(t.text ?? '').trim()).map((t) => ({
+          epId: typeof t.epId === 'string' ? t.epId : '',
+          text: String(t.text).trim(),
+        }))
+        : [],
+      openThreads: Array.isArray(ch.openThreads)
+        ? ch.openThreads.filter((t) => isRecord(t) && String(t.text ?? '').trim()).map((t) => ({
+          epId: typeof t.epId === 'string' ? t.epId : '',
+          text: String(t.text).trim(),
+        }))
+        : [],
+      sourceEpIds: Array.isArray(ch.sourceEpIds) ? ch.sourceEpIds.filter((x) => typeof x === 'string') : [],
+      sourceFp: typeof ch.sourceFp === 'string' ? ch.sourceFp : '',
+      status: ['local', 'llm', 'user'].includes(ch.status) ? ch.status : 'local',
+    });
+  }
+  const VALID_CONS_KINDS = new Set(['retire_duplicate', 'supersede', 'resolve_hook', 'mark_dormant']);
+  const safeConsolidationLog = [];
+  for (const r of (Array.isArray(raw.consolidationLog) ? raw.consolidationLog : [])) {
+    if (!isRecord(r) || typeof r.runId !== 'string' || !r.runId.trim()) continue;
+    if (!Number.isInteger(r.atTurn) || r.atTurn < -1 || !Array.isArray(r.ops)) continue;
+    const safeOps = [];
+    for (const op of r.ops) {
+      if (!isRecord(op) || !VALID_CONS_KINDS.has(op.kind) || typeof op.targetId !== 'string' || !op.targetId.trim()) continue;
+      const p = isRecord(op.prev) ? op.prev : {};
+      safeOps.push({
+        kind: op.kind,
+        targetId: op.targetId.trim(),
+        prev: {
+          validUntilTurn: Number.isInteger(p.validUntilTurn) && p.validUntilTurn >= 0 ? p.validUntilTurn : null,
+          supersededBy: typeof p.supersededBy === 'string' ? p.supersededBy : null,
+          hookResolved: Boolean(p.hookResolved),
+          hookResolvedAtTurn: Number.isInteger(p.hookResolvedAtTurn) && p.hookResolvedAtTurn >= 0 ? p.hookResolvedAtTurn : null,
+          hookStatus: typeof p.hookStatus === 'string' && ['open', 'resolved', 'abandoned'].includes(p.hookStatus) ? p.hookStatus : null,
+          dormant: Boolean(p.dormant),
+          dormantAtTurn: Number.isInteger(p.dormantAtTurn) && p.dormantAtTurn >= 0 ? p.dormantAtTurn : null,
+        },
+      });
+    }
+    if (safeOps.length === 0) continue;
+    safeConsolidationLog.push({
+      runId: r.runId.trim(),
+      timestamp: Number.isFinite(r.timestamp) ? Math.floor(r.timestamp) : 0,
+      atTurn: r.atTurn,
+      ops: safeOps,
+    });
+  }
+  if (safeConsolidationLog.length > 60) {
+    safeConsolidationLog.splice(0, safeConsolidationLog.length - 60);
+  }
+  const rawChBuild = isRecord(raw.chapterBuild) ? raw.chapterBuild : {};
+
   return {
     ...base,
     ...raw,
     nextSeq: maxSeq,
-    lastExtractedTurn: Number.isInteger(raw.lastExtractedTurn) && raw.lastExtractedTurn >= -1 ? raw.lastExtractedTurn : -1,
+    lastExtractedTurn: normalizedLastTurn,
     mode: raw.mode === 'rpg' ? 'rpg' : (raw.mode === 'story' ? 'story' : base.mode),
     scene: {
       ...base.scene,
@@ -339,6 +445,12 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     dossiers: normalizeDossiers(raw.dossiers),
     facts,
     episodes,
+    chapters: safeChapters,
+    chapterBuild: {
+      scannedThrough: Number.isInteger(rawChBuild.scannedThrough) ? Math.min(rawChBuild.scannedThrough, normalizedLastTurn) : -1,
+      dirtyFrom: Number.isInteger(rawChBuild.dirtyFrom) ? rawChBuild.dirtyFrom : null,
+    },
+    consolidationLog: safeConsolidationLog,
     rpg: {
       ...base.rpg,
       ...(raw.rpg && typeof raw.rpg === 'object' ? raw.rpg : {}),
@@ -450,8 +562,53 @@ export function normalizePredicate(predicate, target = null, aliases = null) {
     if (['信任', '信赖', '信任度'].includes(inner)) return '信任';
     if (['关系', '关系定位', '彼此关系'].includes(inner)) return '关系';
     if (['感情', '情感', '好感'].includes(inner)) return '情感';
+    return inner;
   }
+  // Only collapse strict synonyms on non-relation slots (never merge coexisting attributes like 职业 vs 身份 or 位置 vs 处境!)
+  if (['身份', '真实身份'].includes(p)) return '身份';
+  if (['处境', '当前处境', '现状', '境遇'].includes(p)) return '处境';
+  if (['秘密', '隐秘', '隐情'].includes(p)) return '秘密';
+  if (['持有物', '所有物', '随身物品'].includes(p)) return '持有物';
   return p;
+}
+
+export function getEffectiveHookStatus(ep) {
+  if (!ep?.hook) return '';
+  if (ep.hookStatus === 'abandoned') return 'abandoned';
+  if (ep.hookResolved || ep.hookStatus === 'resolved') return 'resolved';
+  return 'open';
+}
+
+function isFactProtected(fact) {
+  return Boolean(fact && (fact.pinned || fact.userLocked));
+}
+
+function isHookResolutionGrounded(ep, sliceText, aliases = {}) {
+  const hay = String(sliceText || '');
+  if (!hay.trim()) return true; // Direct unit callers without sliceText preserve backward compatibility
+  // Require >= 2 concrete non-entity bigrams from hook text (or title when hook is short) so bare character co-occurrence never resolves a hook!
+  let seed = String(ep.hook || '');
+  if (seed.length < 6 && ep.title) seed = `${seed}${ep.title}`;
+  for (const rawEnt of ep.entities || []) {
+    const canon = resolveCanonicalName(aliases, rawEnt);
+    if (canon && canon.length >= 2) seed = seed.split(canon).join('');
+    if (rawEnt && String(rawEnt).length >= 2) seed = seed.split(String(rawEnt)).join('');
+  }
+  const cleanSeed = seed.replace(/[\s，。！？、；：,.!?;:「」『』（）()的了在和与将把对被]/g, '');
+  const bigrams = new Set();
+  for (let i = 0; i + 1 < cleanSeed.length; i++) {
+    bigrams.add(cleanSeed.slice(i, i + 2));
+  }
+  if (bigrams.size === 0) return false;
+  const needed = Math.min(2, bigrams.size);
+  let hits = 0;
+  for (const bg of bigrams) {
+    if (hay.includes(bg)) {
+      hits++;
+      if (hits >= needed) return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -459,7 +616,7 @@ export function normalizePredicate(predicate, target = null, aliases = null) {
  * Never overwrites past values in-place. Marks superseded active fact with validUntilTurn = turn
  * and appends the new active fact starting at validFromTurn = turn.
  */
-export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null } = {}) {
+export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null, trustedUserEdit = false } = {}) {
   if (!rawFact || !Number.isInteger(turn) || turn < 0) return null;
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
   const target = rawFact.target ? (resolveCanonicalName(ledger.aliases, rawFact.target) || null) : null;
@@ -467,8 +624,56 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null 
   const predicate = normalizePredicate(rawFact.predicate, target, ledger.aliases);
   const object = String(rawFact.object ?? '').trim();
   const trend = rawFact.trend ? (cleanName(rawFact.trend) || null) : null;
+  const isRetract = rawFact.retract === true;
 
-  if (!subject || !predicate || (!object && !rawFact.retract)) return null;
+  if (!subject || !predicate || (!object && !isRetract)) return null;
+
+  const canModify = (f) => trustedUserEdit || !isFactProtected(f);
+
+  // Explicit expectedFactId path is strict compare-and-update: MUST match an active modifiable fact with same (subject, target), else 0 changes!
+  const expectedFactId = typeof rawFact.expectedFactId === 'string' ? rawFact.expectedFactId.trim() : '';
+  if (expectedFactId) {
+    const explicitTarget = ledger.facts.find((f) => {
+      if (f.id !== expectedFactId || f.validUntilTurn !== null) return false;
+      const fTarget = f.target ? resolveCanonicalName(ledger.aliases, f.target) : null;
+      return resolveCanonicalName(ledger.aliases, f.subject) === subject && fTarget === target;
+    }) || null;
+    if (!explicitTarget || !canModify(explicitTarget)) return null;
+
+    if (isRetract) {
+      explicitTarget.validUntilTurn = turn;
+      ledger.indexMeta.dirty = true;
+      return explicitTarget;
+    }
+    if (explicitTarget.object === object && (explicitTarget.trend || null) === trend && normalizePredicate(explicitTarget.predicate, target, ledger.aliases) === predicate) {
+      return explicitTarget;
+    }
+    const newId = allocId(ledger, 'fact');
+    explicitTarget.validUntilTurn = turn;
+    explicitTarget.supersededBy = newId;
+    const resolvedSourceStart = Number.isInteger(sourceStartTurn)
+      ? Math.max(0, Math.min(sourceStartTurn, turn))
+      : (Number.isInteger(rawFact.sourceStartTurn) ? Math.max(0, Math.min(rawFact.sourceStartTurn, turn)) : turn);
+    const created = {
+      id: newId,
+      subject,
+      isRelation,
+      target,
+      predicate,
+      object,
+      trend,
+      validFromTurn: turn,
+      sourceStartTurn: resolvedSourceStart,
+      validUntilTurn: null,
+      supersededBy: null,
+      evolvedFrom: explicitTarget.id,
+      pinned: Boolean(rawFact.pinned),
+      ...(trustedUserEdit ? { userLocked: true } : {}),
+    };
+    ledger.facts.push(created);
+    ledger.indexMeta.dirty = true;
+    return created;
+  }
 
   // Match ALL currently active facts for the canonical (subject, normalizedPredicate, target) key
   const matchingActive = ledger.facts.filter((f) => {
@@ -479,11 +684,12 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null 
       && fTarget === target;
   });
 
-  if (rawFact.retract) {
-    if (matchingActive.length > 0) {
-      for (const f of matchingActive) f.validUntilTurn = turn;
+  if (isRetract) {
+    const modifiable = matchingActive.filter(canModify);
+    if (modifiable.length > 0) {
+      for (const f of modifiable) f.validUntilTurn = turn;
       ledger.indexMeta.dirty = true;
-      return matchingActive[matchingActive.length - 1];
+      return modifiable[modifiable.length - 1];
     }
     return null;
   }
@@ -491,18 +697,25 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null 
   if (matchingActive.length === 1) {
     const existing = matchingActive[0];
     if (existing.object === object && (existing.trend || null) === trend) {
+      if (trustedUserEdit) existing.userLocked = true;
       return existing;
     }
   }
 
+  const toSupersede = matchingActive.filter(canModify);
+  // If all matching active facts are protected from automatic AI overwrite, reject without appending a contradictory duplicate
+  if (matchingActive.length > 0 && toSupersede.length === 0) {
+    return null;
+  }
+
   const newId = allocId(ledger, 'fact');
   let previousId = null;
-  if (matchingActive.length > 0) {
-    for (const f of matchingActive) {
+  if (toSupersede.length > 0) {
+    for (const f of toSupersede) {
       f.validUntilTurn = turn;
       f.supersededBy = newId;
     }
-    previousId = matchingActive[matchingActive.length - 1].id;
+    previousId = toSupersede[toSupersede.length - 1].id;
   }
 
   const resolvedSourceStart = Number.isInteger(sourceStartTurn)
@@ -522,13 +735,14 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null 
     supersededBy: null,
     evolvedFrom: previousId,
     pinned: Boolean(rawFact.pinned),
+    ...(trustedUserEdit ? { userLocked: true } : {}),
   };
   ledger.facts.push(created);
   ledger.indexMeta.dirty = true;
   return created;
 }
 
-export function applyRpgPatch(ledger, patch) {
+export function applyRpgPatch(ledger, patch, turn = null) {
   if (!patch || typeof patch !== 'object') return;
   const rpg = ledger.rpg;
   rpg.initialized = true;
@@ -573,17 +787,24 @@ export function applyRpgPatch(ledger, patch) {
           rpg.inventory[idx].qty = item.qty;
         }
         if (item.desc !== undefined) rpg.inventory[idx].desc = String(item.desc).trim();
+        if (Number.isInteger(turn) && turn >= 0) rpg.inventory[idx].lastChangedTurn = turn;
       } else {
         if (op === 'delta') {
           const nextQty = Number(item.qty);
           if (!Number.isFinite(nextQty) || nextQty <= 0) continue;
-          rpg.inventory.push({ name, qty: nextQty, desc: String(item.desc ?? '').trim() });
+          rpg.inventory.push({
+            name,
+            qty: nextQty,
+            desc: String(item.desc ?? '').trim(),
+            ...(Number.isInteger(turn) && turn >= 0 ? { lastChangedTurn: turn } : {}),
+          });
           continue;
         }
         rpg.inventory.push({
           name,
           qty: item.qty ?? 1,
           desc: String(item.desc ?? '').trim(),
+          ...(Number.isInteger(turn) && turn >= 0 ? { lastChangedTurn: turn } : {}),
         });
       }
     }
@@ -617,6 +838,7 @@ export function applyExtractionBatch(ledger, extraction, {
   endTurn,
   isMidRangeRepair = false,
   protectedNames = [],
+  sliceText = '',
 }) {
   if (!Number.isInteger(endTurn) || endTurn < 0) {
     throw new Error(`Invalid endTurn: ${endTurn}`);
@@ -709,11 +931,16 @@ export function applyExtractionBatch(ledger, extraction, {
   if (Array.isArray(extraction?.resolvedHooks)) {
     const resolvedSet = new Set(extraction.resolvedHooks.map((x) => cleanName(x)).filter(Boolean));
     for (const ep of ledger.episodes) {
-      // Never allow mid-range historical repairs to resolve hooks from future episodes
-      if (ep.startTurn > endTurn) continue;
-      if (ep.hook && !ep.hookResolved && (resolvedSet.has(ep.id) || resolvedSet.has(ep.hook))) {
+      // Never allow mid-range historical repairs to resolve hooks from future episodes, nor override pinned/userLocked hooks
+      if ((ep.endTurn ?? ep.startTurn) > endTurn) continue;
+      if (ep.pinned || ep.userLocked) continue;
+      if (ep.hook && !ep.hookResolved && ep.hookStatus !== 'abandoned' && (resolvedSet.has(ep.id) || resolvedSet.has(ep.hook))) {
+        if (!isHookResolutionGrounded(ep, sliceText, ledger.aliases)) continue;
         ep.hookResolved = true;
         ep.hookResolvedAtTurn = endTurn;
+        if (ep.dormant) delete ep.dormant;
+        if (ep.dormantAtTurn !== undefined) delete ep.dormantAtTurn;
+        if (ep.dormantBy) delete ep.dormantBy;
       }
     }
   }
@@ -768,7 +995,7 @@ export function applyExtractionBatch(ledger, extraction, {
   }
 
   if (!isHistoricalRepair && extraction?.rpgPatch && typeof extraction.rpgPatch === 'object') {
-    applyRpgPatch(ledger, extraction.rpgPatch);
+    applyRpgPatch(ledger, extraction.rpgPatch, endTurn);
   }
 
   if (!isHistoricalRepair && createdEpisodes.length > 0) {
@@ -820,6 +1047,64 @@ export function applyExtractionBatch(ledger, extraction, {
 }
 
 /**
+ * Reverses a single background consolidation run by runId, restoring every modified fact/episode
+ * back to its exact pre-consolidation state. Returns `{ undone, restoredCount }`.
+ */
+export function undoConsolidationRun(ledger, runId) {
+  if (!ledger || !runId || !Array.isArray(ledger.consolidationLog)) {
+    return { undone: false, restoredCount: 0 };
+  }
+  const idx = ledger.consolidationLog.findIndex((r) => r && r.runId === runId);
+  if (idx < 0) return { undone: false, restoredCount: 0 };
+  const run = ledger.consolidationLog[idx];
+  const factById = new Map((ledger.facts || []).map((f) => [f.id, f]));
+  const epById = new Map((ledger.episodes || []).map((e) => [e.id, e]));
+  let restoredCount = 0;
+
+  const ops = Array.isArray(run.ops) ? run.ops : [];
+  for (const op of [...ops].reverse()) {
+    if (!op || !op.targetId) continue;
+    if (op.kind === 'retire_duplicate' || op.kind === 'supersede') {
+      const f = factById.get(op.targetId);
+      if (f && f.retiredBy === runId && f.validUntilTurn !== null) {
+        f.validUntilTurn = op.prev?.validUntilTurn ?? null;
+        f.supersededBy = op.prev?.supersededBy ?? null;
+        delete f.retiredBy;
+        restoredCount++;
+      }
+    } else if (op.kind === 'resolve_hook') {
+      const ep = epById.get(op.targetId);
+      if (ep && ep.resolvedBy === runId && ep.hookResolved === true) {
+        ep.hookResolved = Boolean(op.prev?.hookResolved);
+        ep.hookResolvedAtTurn = op.prev?.hookResolvedAtTurn ?? null;
+        if (op.prev?.hookStatus) ep.hookStatus = op.prev.hookStatus;
+        else delete ep.hookStatus;
+        if (op.prev?.dormant) ep.dormant = true;
+        if (Number.isInteger(op.prev?.dormantAtTurn)) ep.dormantAtTurn = op.prev.dormantAtTurn;
+        delete ep.resolvedBy;
+        restoredCount++;
+      }
+    } else if (op.kind === 'mark_dormant') {
+      const ep = epById.get(op.targetId);
+      if (ep && ep.dormantBy === runId && ep.dormant === true) {
+        if (op.prev?.dormant) ep.dormant = true;
+        else delete ep.dormant;
+        if (Number.isInteger(op.prev?.dormantAtTurn)) ep.dormantAtTurn = op.prev.dormantAtTurn;
+        else delete ep.dormantAtTurn;
+        delete ep.dormantBy;
+        restoredCount++;
+      }
+    }
+  }
+
+  ledger.consolidationLog.splice(idx, 1);
+  if (restoredCount > 0 && ledger.indexMeta) {
+    ledger.indexMeta.dirty = true;
+  }
+  return { undone: true, restoredCount };
+}
+
+/**
  * Rolls ledger back to targetTurn (0-based floor index; -1 clears back to initial state).
  * Used automatically when messages are deleted or swiped above lastExtractedTurn.
  * Pass `{ preservePinned: true }` during rescan tail-replay so user-pinned entries survive.
@@ -831,7 +1116,9 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
   const impactedFrames = ledger.undoLog.filter((frame) => frame.endTurn > targetTurn);
   const hasImpactedEp = ledger.episodes.some((ep) => !shouldKeepEp(ep, targetTurn));
   const hasImpactedFact = ledger.facts.some((f) => !shouldKeepFact(f, targetTurn));
-  if (targetTurn >= ledger.lastExtractedTurn && !hasImpactedEp && !hasImpactedFact && !impactedFrames.length) {
+  const hasImpactedChapter = Array.isArray(ledger.chapters) && ledger.chapters.some((ch) => ch && ch.endTurn > targetTurn);
+  const hasImpactedConsolidation = Array.isArray(ledger.consolidationLog) && ledger.consolidationLog.some((r) => r && Number.isInteger(r.atTurn) && r.atTurn > targetTurn);
+  if (targetTurn >= ledger.lastExtractedTurn && !hasImpactedEp && !hasImpactedFact && !impactedFrames.length && !hasImpactedChapter && !hasImpactedConsolidation) {
     return { rolledBack: false, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
   }
 
@@ -925,11 +1212,17 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
     }
   }
 
-  // Reopen hooks that were resolved in rolled-back future batches
+  // Reopen hooks resolved or marked dormant in rolled-back future batches (even if consolidationLog aged out)
   for (const ep of ledger.episodes) {
     if (ep.hookResolved && Number.isInteger(ep.hookResolvedAtTurn) && ep.hookResolvedAtTurn > effectiveCut) {
       ep.hookResolved = false;
       ep.hookResolvedAtTurn = null;
+      delete ep.resolvedBy;
+    }
+    if (ep.dormant && Number.isInteger(ep.dormantAtTurn) && ep.dormantAtTurn > effectiveCut) {
+      delete ep.dormant;
+      delete ep.dormantAtTurn;
+      delete ep.dormantBy;
     }
   }
 
@@ -941,6 +1234,29 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
       reopenedFactIds.push(fact.id);
     }
   }
+  // Reverse any background sleep consolidation runs executed after effectiveCut
+  if (Array.isArray(ledger.consolidationLog) && ledger.consolidationLog.length > 0) {
+    const runsToUndo = ledger.consolidationLog
+      .filter((r) => r && Number.isInteger(r.atTurn) && r.atTurn > effectiveCut)
+      .map((r) => r.runId)
+      .reverse();
+    for (const runId of runsToUndo) {
+      undoConsolidationRun(ledger, runId);
+    }
+  }
+
+  // Prune chapters past effectiveCut so rolled-back future branches cannot survive in L3 summaries
+  if (Array.isArray(ledger.chapters)) {
+    ledger.chapters = ledger.chapters.filter((ch) => ch && Number.isInteger(ch.endTurn) && ch.endTurn <= effectiveCut);
+  }
+  if (ledger.chapterBuild && typeof ledger.chapterBuild === 'object') {
+    ledger.chapterBuild.scannedThrough = Math.min(
+      Number.isInteger(ledger.chapterBuild.scannedThrough) ? ledger.chapterBuild.scannedThrough : -1,
+      effectiveCut,
+    );
+    ledger.chapterBuild.dirtyFrom = null;
+  }
+
   ledger.lastExtractedTurn = newLastTurn;
   ledger.indexMeta.dirty = true;
   return {

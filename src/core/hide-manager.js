@@ -52,6 +52,21 @@ export function adoptHiddenFloorsInRange(chat, startTurn, endTurn) {
  * Returns true if any non-artifact dialogue message in [ep.startTurn..ep.endTurn]
  * is manually hidden by the user (ignoring intermediate tool/narrator system records).
  */
+/**
+ * Returns true if `chat` is a real non-empty array and any floor in `[startTurn..endTurn]` is
+ * out of bounds or unloaded (`null` / `undefined`), so privacy-sensitive paths never treat unknown floors as visible.
+ */
+export function hasUnloadedFloorInRange(chat, startTurn, endTurn = startTurn) {
+  if (!Array.isArray(chat) || chat.length === 0) return false;
+  const lo = Number.isInteger(startTurn) ? startTurn : 0;
+  const hi = Number.isInteger(endTurn) ? endTurn : lo;
+  if (lo < 0 || hi >= chat.length) return true;
+  for (let i = lo; i <= hi; i++) {
+    if (!chat[i]) return true;
+  }
+  return false;
+}
+
 export function isEpisodeManuallyHidden(ep, chat) {
   if (!ep || !Array.isArray(chat)) return false;
   const lo = Math.max(0, ep.startTurn ?? 0);
@@ -85,6 +100,7 @@ export function reconcileAutoHide(chat, {
   enabled,
   lastExtractedTurn,
   keepVisibleTurns,
+  hysteresis = 0,
 }) {
   if (!Array.isArray(chat) || chat.length === 0) {
     return { changedCount: 0, autoHiddenCount: 0, hideThroughTurn: -1 };
@@ -92,9 +108,26 @@ export function reconcileAutoHide(chat, {
 
   const maxTurn = chat.length - 1;
   const effectiveExtracted = Math.min(Number(lastExtractedTurn) ?? -1, maxTurn);
-  const hideThroughTurn = enabled && effectiveExtracted >= 0
-    ? effectiveExtracted - Math.max(2, Number(keepVisibleTurns) || 20)
+  const keep = Math.max(2, Number(keepVisibleTurns) || 20);
+  let hideThroughTurn = enabled && effectiveExtracted >= 0
+    ? effectiveExtracted - keep
     : -1;
+
+  // Hysteresis batching: once auto-hide is active, only advance the hide frontier when at least `hysteresis`
+  // new floors have accumulated past the previous frontier (reduces chat-history prompt cache invalidation ~3x).
+  const hyst = Math.max(0, Number(hysteresis) || 0);
+  if (enabled && hyst > 0 && hideThroughTurn >= 0) {
+    let prevFrontier = -1;
+    for (let i = 0; i <= maxTurn; i++) {
+      const m = chat[i];
+      if (m && typeof m === 'object' && m[OWNED_HIDE_FLAG] === true && m.is_system === true && m[ADOPTED_HIDE_FLAG] !== true) {
+        prevFrontier = i;
+      }
+    }
+    if (prevFrontier >= 0 && hideThroughTurn > prevFrontier && (hideThroughTurn - prevFrontier) < hyst) {
+      hideThroughTurn = prevFrontier;
+    }
+  }
 
   let changedCount = 0;
   let autoHiddenCount = 0;

@@ -5,6 +5,7 @@
 // Tab 4: 接口与维护 (Logistics LLM + Collapsible Embedding/Reranker + Backfill & Backup/WorldInfo + Collapsible Preview & TriviumDB)
 
 import { resolveEffectiveSubApi } from '../ai/llm-client.js';
+import { getEffectiveChapters, syncLocalChapters } from '../core/chapters.js';
 import {
   applyFactUpdate,
   getActiveFactsAtTurn,
@@ -764,15 +765,27 @@ export class MemoryWorkbenchUI {
         ledger.rpg.worldLabel = container.querySelector('#ttm-rpg-label').value.trim();
         ledger.rpg.stats = parseKv(container.querySelector('#ttm-rpg-stats').value);
         ledger.rpg.resources = parseKv(container.querySelector('#ttm-rpg-res').value);
+        const prevInvByName = new Map((ledger.rpg.inventory || []).map((it) => [it?.name, it]));
+        const curTurn = Math.max(0, this.ctrl.getCurrentTurnIndex?.() ?? 0);
         ledger.rpg.inventory = container.querySelector('#ttm-rpg-inv').value
           .split('\n')
           .map(splitTriple)
           .filter(([name]) => Boolean(name))
-          .map(([name, qty, desc]) => ({
-            name,
-            qty: Number.isFinite(Number(qty)) && qty !== '' ? Number(qty) : (qty || 1),
-            desc: desc || '',
-          }));
+          .map(([name, qty, desc]) => {
+            const parsedQty = Number.isFinite(Number(qty)) && qty !== '' ? Number(qty) : (qty || 1);
+            const parsedDesc = desc || '';
+            const prev = prevInvByName.get(name);
+            const unchanged = prev && prev.qty === parsedQty && (prev.desc || '') === parsedDesc;
+            const turnStamp = unchanged
+              ? (Number.isInteger(prev.lastChangedTurn) ? prev.lastChangedTurn : null)
+              : curTurn;
+            return {
+              name,
+              qty: parsedQty,
+              desc: parsedDesc,
+              ...(Number.isInteger(turnStamp) && turnStamp >= 0 ? { lastChangedTurn: turnStamp } : {}),
+            };
+          });
         ledger.rpg.quests = container.querySelector('#ttm-rpg-quests').value
           .split('\n')
           .map(splitTriple)
@@ -966,14 +979,18 @@ export class MemoryWorkbenchUI {
         return;
       }
       try {
-        applyFactUpdate(ledger, {
+        const appliedFact = applyFactUpdate(ledger, {
           subject,
           target,
           isRelation: Boolean(target),
           predicate,
           object,
           trend,
-        }, Math.max(0, currentTurn));
+        }, Math.max(0, currentTurn), { trustedUserEdit: true });
+        if (!appliedFact) {
+          this.setStatus('写入事实未生效，请检查输入内容');
+          return;
+        }
         const syncRes = await this.ctrl.persistAndSyncGraph();
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         const canon = resolveCanonicalName(ledger.aliases, subject);
@@ -1177,14 +1194,23 @@ export class MemoryWorkbenchUI {
       try {
         const nextCore = box.querySelector('#ttm-dos-core')?.value.trim() ?? (dossier.core || '');
         const nextSum = box.querySelector('#ttm-dos-sum').value.trim();
-        ledger.dossiers[name] = {
+        const nextTags = box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(-12);
+        const nextEntry = {
           name,
           core: nextCore,
           summary: nextSum,
-          tags: box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(-12),
+          tags: nextTags,
           updatedAtTurn: Math.max(0, currentTurn),
         };
-        await this.ctrl.persistLedger();
+        if (typeof this.ctrl.mutateAndPersistLedger === 'function') {
+          await this.ctrl.mutateAndPersistLedger((cand) => {
+            cand.dossiers ||= {};
+            cand.dossiers[name] = nextEntry;
+          }, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+        } else {
+          ledger.dossiers[name] = nextEntry;
+          await this.ctrl.persistLedger();
+        }
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.dossierEditing = false;
         this.setStatus(`已保存「${name}」人物档案`);
@@ -1238,6 +1264,7 @@ export class MemoryWorkbenchUI {
         if (f) {
           try {
             f.pinned = !f.pinned;
+            f.userLocked = true;
             await this.ctrl.persistAndSyncGraph();
             if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
             this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex(), people, onPickPerson);
@@ -1267,6 +1294,13 @@ export class MemoryWorkbenchUI {
   renderEpisodesTab(container) {
     const ledger = this.ctrl.ledger;
     const renderedEpoch = this.ctrl.chatEpoch;
+    const chapters = getEffectiveChapters(ledger, this.ctrl.getChatArray?.() || null);
+    const localChapters = chapters.filter((c) => c?.status === 'local');
+    const lastCons = Array.isArray(ledger.consolidationLog) && ledger.consolidationLog.length > 0
+      ? ledger.consolidationLog[ledger.consolidationLog.length - 1]
+      : null;
+    const lastConsFloor = lastCons && Number.isInteger(lastCons.atTurn) ? lastCons.atTurn + 1 : 1;
+    const lastConsCount = lastCons && Array.isArray(lastCons.ops) ? lastCons.ops.length : 0;
 
     container.innerHTML = `
       <div class="ttm-toolbar">
@@ -1281,8 +1315,58 @@ export class MemoryWorkbenchUI {
         </div>
         <button type="button" class="ttm-btn" id="ttm-ep-new">+ 新增纪事</button>
       </div>
+      ${localChapters.length > 0 ? `
+        <div class="ttm-chapter-banner" id="ttm-chapter-upgrade-bar">
+          <span>已自动划分 <strong>${esc(chapters.length)}</strong> 章（其中 ${esc(localChapters.length)} 章为免 API 本地梗概，可随时润色）</span>
+          <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-polish-chapters">AI 润色章节梗概</button>
+        </div>
+      ` : ''}
+      ${lastCons ? `
+        <div class="ttm-chapter-banner" id="ttm-consolidation-bar">
+          <span>上次后台整理（#${esc(lastConsFloor)} 楼）：已优化 ${esc(lastConsCount)} 条旧事实/伏笔</span>
+          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost" id="ttm-undo-consolidation" data-run-id="${esc(lastCons.runId)}">撤销本次整理</button>
+        </div>
+      ` : ''}
       <div id="ttm-ep-list-wrap"></div>
     `;
+
+    const undoConsBtn = container.querySelector('#ttm-undo-consolidation');
+    undoConsBtn?.addEventListener?.('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      undoConsBtn.disabled = true;
+      try {
+        const res = await this.ctrl.undoLastConsolidationNow(undoConsBtn.dataset.runId);
+        if (res.undone) {
+          this.setStatus(`已撤销本次后台整理，恢复 ${res.restoredCount} 项状态`);
+        }
+      } catch (err) {
+        this.setStatus(`撤销整理失败：${err?.message || err}`);
+      } finally {
+        undoConsBtn.disabled = false;
+      }
+    });
+
+    const polishBtn = container.querySelector('#ttm-polish-chapters');
+    polishBtn?.addEventListener?.('click', async () => {
+      if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      polishBtn.disabled = true;
+      const origLabel = polishBtn.textContent;
+      try {
+        const res = await this.ctrl.polishAllLocalChaptersNow(({ current, total }) => {
+          polishBtn.textContent = `润色中 ${current}/${total}...`;
+        });
+        if (res.polished > 0) {
+          this.setStatus(`已润色 ${res.polished}/${res.total} 个章节梗概`);
+        } else if (res.total > 0) {
+          this.setStatus('章节润色未通过校验或后勤模型接口未配置，已保留本地梗概');
+        }
+      } catch (err) {
+        this.setStatus(`章节润色失败：${err?.message || err}`);
+      } finally {
+        polishBtn.disabled = false;
+        polishBtn.textContent = origLabel;
+      }
+    });
 
     const listWrap = container.querySelector('#ttm-ep-list-wrap');
     const renderList = () => {
@@ -1297,11 +1381,33 @@ export class MemoryWorkbenchUI {
       });
       const displayList = this.newEpisodeDraft ? [this.newEpisodeDraft, ...filtered] : filtered;
 
+      // Map each chapter's newest episode (in reverse-chronological display) to render a subtle chapter divider above it
+      const chapterByAnchorEp = new Map();
+      if (!q && this.episodeFilter === 'all' && chapters.length > 0) {
+        chapters.forEach((ch, idx) => {
+          const ids = Array.isArray(ch?.sourceEpIds) ? ch.sourceEpIds : [];
+          const lastId = ids[ids.length - 1];
+          if (lastId) chapterByAnchorEp.set(lastId, { ch, num: idx + 1 });
+        });
+      }
+
       listWrap.innerHTML = displayList.length === 0
         ? '<div class="ttm-empty-hint">暂无匹配的记忆纪事。</div>'
         : `
           <ol class="ttm-timeline">
             ${displayList.map((ep) => {
+              const chAnchor = chapterByAnchorEp.get(ep.id);
+              const chapterDividerHtml = chAnchor ? `
+                <li class="ttm-chapter-divider">
+                  <div class="ttm-chapter-head">
+                    <span class="ttm-chapter-num">第 ${chAnchor.num} 章</span>
+                    <strong class="ttm-chapter-title">《${esc(chAnchor.ch.title)}》</strong>
+                    <span class="ttm-muted">#${chAnchor.ch.startTurn + 1}–#${chAnchor.ch.endTurn + 1}</span>
+                    <span class="ttm-badge">${chAnchor.ch.status === 'llm' ? 'AI 梗概' : chAnchor.ch.status === 'user' ? '手动编辑' : '本地梗概'}</span>
+                  </div>
+                  ${chAnchor.ch.synopsis ? `<p class="ttm-chapter-syn">${esc(chAnchor.ch.synopsis)}</p>` : ''}
+                </li>
+              ` : '';
               const isEditing = this.editingEpisodeId === ep.id;
               const floorText = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}–#${ep.endTurn + 1}`;
               const itemClasses = [
@@ -1310,7 +1416,7 @@ export class MemoryWorkbenchUI {
                 !ep.pinned && ep.importance === 'milestone' ? 'is-milestone' : '',
               ].filter(Boolean).join(' ');
 
-              return `
+              return `${chapterDividerHtml}
                 <li class="${itemClasses}">
                   <div class="ttm-tl-meta">
                     <span class="ttm-tl-floor">${floorText}</span>
@@ -1363,12 +1469,16 @@ export class MemoryWorkbenchUI {
           const ep = ledger.episodes.find((x) => x.id === btn.dataset.pinEp);
           if (!ep) return;
           const prevPinned = ep.pinned;
+          const prevLocked = ep.userLocked;
           try {
             ep.pinned = !prevPinned;
+            ep.userLocked = true;
             await this.ctrl.persistAndSyncGraph();
             renderList();
           } catch (err) {
             ep.pinned = prevPinned;
+            if (prevLocked) ep.userLocked = prevLocked;
+            else delete ep.userLocked;
             this.setStatus(`更新钉住状态失败：${err.message}`);
           }
         });
@@ -1381,14 +1491,31 @@ export class MemoryWorkbenchUI {
           if (!ep) return;
           const prevResolved = ep.hookResolved;
           const prevAt = ep.hookResolvedAtTurn;
+          const prevLocked = ep.userLocked;
+          const prevResolvedBy = ep.resolvedBy;
+          const prevDormant = ep.dormant;
+          const prevDormantBy = ep.dormantBy;
+          const prevDormantAt = ep.dormantAtTurn;
           try {
             ep.hookResolved = !prevResolved;
             ep.hookResolvedAtTurn = ep.hookResolved ? Math.max(0, this.ctrl.getCurrentTurnIndex()) : null;
+            ep.userLocked = true;
+            // User explicitly owns this hook now: clear consolidation provenance so old undo can never revert user decision
+            delete ep.resolvedBy;
+            delete ep.dormant;
+            delete ep.dormantBy;
+            delete ep.dormantAtTurn;
             await this.ctrl.persistAndSyncGraph();
             renderList();
           } catch (err) {
             ep.hookResolved = prevResolved;
             ep.hookResolvedAtTurn = prevAt;
+            if (prevLocked) ep.userLocked = prevLocked;
+            else delete ep.userLocked;
+            if (prevResolvedBy) ep.resolvedBy = prevResolvedBy;
+            if (prevDormant) ep.dormant = prevDormant;
+            if (prevDormantBy) ep.dormantBy = prevDormantBy;
+            if (Number.isInteger(prevDormantAt)) ep.dormantAtTurn = prevDormantAt;
             this.setStatus(`更新伏笔状态失败：${err.message}`);
           }
         });
@@ -1449,50 +1576,50 @@ export class MemoryWorkbenchUI {
             return;
           }
 
-          // Persist candidate snapshot FIRST before mutating live ledger so failed disk saves never dirty live state or clobber concurrent writes
-          const candidate = JSON.parse(JSON.stringify(ledger));
-          let createdEp = null;
-          if (isDraft && this.newEpisodeDraft) {
-            const id = `ep-${candidate.nextSeq++}`;
-            createdEp = {
-              ...this.newEpisodeDraft,
-              id,
-              title,
-              summary,
-              entities,
-              quotes,
-              hook,
-            };
-            candidate.episodes.push(createdEp);
-          } else {
-            const ep = candidate.episodes.find((x) => x.id === btn.dataset.saveEp);
-            if (!ep) return;
-            ep.title = title;
-            ep.summary = summary;
-            ep.entities = entities;
-            ep.quotes = quotes;
-            ep.hook = hook;
-          }
-          candidate.indexMeta.dirty = true;
-
-          try {
-            await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
-            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-            if (createdEp) {
-              ledger.nextSeq = Math.max(ledger.nextSeq, candidate.nextSeq);
-              ledger.episodes.push(createdEp);
-              this.newEpisodeDraft = null;
+          const draftSnapshot = isDraft && this.newEpisodeDraft ? { ...this.newEpisodeDraft } : null;
+          const targetEpId = btn.dataset.saveEp;
+          const applyEpisodeEdit = (cand) => {
+            if (isDraft && draftSnapshot) {
+              const id = `ep-${cand.nextSeq++}`;
+              cand.episodes.push({
+                ...draftSnapshot,
+                id,
+                title,
+                summary,
+                entities,
+                quotes,
+                hook,
+                userLocked: true,
+              });
             } else {
-              const liveEp = ledger.episodes.find((x) => x.id === btn.dataset.saveEp);
-              if (liveEp) {
-                liveEp.title = title;
-                liveEp.summary = summary;
-                liveEp.entities = entities;
-                liveEp.quotes = quotes;
-                liveEp.hook = hook;
-              }
+              const ep = cand.episodes.find((x) => x.id === targetEpId);
+              if (!ep) return false;
+              ep.title = title;
+              ep.summary = summary;
+              ep.entities = entities;
+              ep.quotes = quotes;
+              ep.hook = hook;
+              ep.userLocked = true;
             }
-            ledger.indexMeta.dirty = true;
+            syncLocalChapters(cand, this.ctrl.getChatArray?.() || null);
+            cand.indexMeta.dirty = true;
+            return true;
+          };
+
+          btn.disabled = true;
+          try {
+            if (typeof this.ctrl.mutateAndPersistLedger === 'function') {
+              await this.ctrl.mutateAndPersistLedger(applyEpisodeEdit, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+            } else {
+              const candidate = JSON.parse(JSON.stringify(ledger));
+              if (applyEpisodeEdit(candidate) === false) return;
+              await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+              if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+              for (const k of Object.keys(ledger)) delete ledger[k];
+              Object.assign(ledger, candidate);
+            }
+            if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+            if (isDraft) this.newEpisodeDraft = null;
             this.editingEpisodeId = null;
             this.episodeEditDraft = null;
             const db = await this.ctrl.syncGraphQuietly();
@@ -1506,6 +1633,8 @@ export class MemoryWorkbenchUI {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) {
               this.setStatus(`保存纪事失败：${err.message}`);
             }
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -1514,14 +1643,24 @@ export class MemoryWorkbenchUI {
         btn.addEventListener('click', async () => {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           const delId = btn.dataset.delEp;
-          const candidate = JSON.parse(JSON.stringify(ledger));
-          candidate.episodes = candidate.episodes.filter((x) => x.id !== delId);
-          candidate.indexMeta.dirty = true;
+          btn.disabled = true;
           try {
-            await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+            const applyDel = (cand) => {
+              cand.episodes = cand.episodes.filter((x) => x.id !== delId);
+              syncLocalChapters(cand, this.ctrl.getChatArray?.() || null);
+              cand.indexMeta.dirty = true;
+            };
+            if (typeof this.ctrl.mutateAndPersistLedger === 'function') {
+              await this.ctrl.mutateAndPersistLedger(applyDel, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+            } else {
+              const candidate = JSON.parse(JSON.stringify(ledger));
+              applyDel(candidate);
+              await this.ctrl.persistCandidateLedger?.(candidate, { expectedEpoch: renderedEpoch, expectedLedger: ledger });
+              if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+              for (const k of Object.keys(ledger)) delete ledger[k];
+              Object.assign(ledger, candidate);
+            }
             if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-            ledger.episodes = ledger.episodes.filter((x) => x.id !== delId);
-            ledger.indexMeta.dirty = true;
             await this.ctrl.syncGraphQuietly();
             if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
             this.syncHeaderCounts();
@@ -1530,6 +1669,8 @@ export class MemoryWorkbenchUI {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) {
               this.setStatus(`删除纪事失败：${err.message}`);
             }
+          } finally {
+            btn.disabled = false;
           }
         });
       });
@@ -1721,10 +1862,32 @@ export class MemoryWorkbenchUI {
           </div>
         </div>
 
-        <div class="ttm-setting-strip" style="margin-bottom:8px;">
-          <label class="ttm-field-inline" title="将已归档旧楼层原文按约 220 字切片存入 TriviumDB，防止摘要遗漏细枝末节">
-            <input type="checkbox" class="ttm-switch" id="ttm-raw-chunk-enabled" ${settings.enableRawChunkFallback !== false ? 'checked' : ''}>
-            <span>开启旧楼层原文切片兜底入库（点击上方「保存全部接口设置」生效）</span>
+        <div class="ttm-setting-strip" style="margin-bottom:8px;display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
+            <label class="ttm-field-inline" title="将已归档旧楼层原文按约 220 字切片存入 TriviumDB，防止摘要遗漏细枝末节">
+              <input type="checkbox" class="ttm-switch" id="ttm-raw-chunk-enabled" ${settings.enableRawChunkFallback !== false ? 'checked' : ''}>
+              <span>开启旧楼层原文切片兜底入库</span>
+            </label>
+            <label class="ttm-field-inline" title="控制每轮注入给主模型的记忆篇幅总量，无需手动调各项 token">
+              <span>记忆篇幅</span>
+              <select id="ttm-memory-scale" style="width:auto;min-width:110px;">
+                <option value="compact" ${settings.memoryScale === 'compact' ? 'selected' : ''}>紧凑 (省 Token)</option>
+                <option value="standard" ${(!settings.memoryScale || settings.memoryScale === 'standard') ? 'selected' : ''}>标准 (推荐)</option>
+                <option value="rich" ${settings.memoryScale === 'rich' ? 'selected' : ''}>充裕 (超长文)</option>
+              </select>
+            </label>
+          </div>
+          <label class="ttm-field-inline" title="每积累约 50 楼形成新章节时，自动用后勤小模型生成 150 字章节梗概；关闭则保持零费用本地梗概">
+            <input type="checkbox" class="ttm-switch" id="ttm-auto-chapter-llm" ${settings.autoChapterLlm !== false ? 'checked' : ''}>
+            <span>新章节封口时自动 AI 润色章节梗概</span>
+          </label>
+          <label class="ttm-field-inline" title="每约 100 楼空闲时在后台清理重复旧事实、标记休眠伏笔；永不物理删除，永不修改已钉住/手改条目，随时可一键撤销">
+            <input type="checkbox" class="ttm-switch" id="ttm-auto-sleep-cons" ${settings.autoSleepConsolidation !== false ? 'checked' : ''}>
+            <span>每 100 楼空闲自动后台整理重复事实与休眠伏笔</span>
+          </label>
+          <label class="ttm-field-inline" title="仅当消息出现“那件事/老地方/上次”等模糊指代且本地置信偏低时，用小秘书从章节与实体白名单辅助定位（禁用主模型、硬超时 1.5s）">
+            <input type="checkbox" class="ttm-switch" id="ttm-exp-query-rewrite" ${settings.experimentalQueryRewrite ? 'checked' : ''}>
+            <span>实验性：暗语与模糊指代增强检索（默认关；点击上方「保存全部接口设置」生效）</span>
           </label>
         </div>
 
@@ -1944,7 +2107,7 @@ export class MemoryWorkbenchUI {
           <details class="ttm-disclosure" id="ttm-disc-preview" ${previewOpen ? 'open' : ''}>
             <summary>
               <span>本轮记忆注入预览</span>
-              <span class="ttm-disclosure-meta">${lastPreview ? `约 ${esc(lastPreview.tokens)} tokens · Depth ${esc(lastPreview.depth)}` : '点击展开试算'}</span>
+              <span class="ttm-disclosure-meta">${lastPreview ? `约 ${esc(lastPreview.totalTokens ?? lastPreview.tokens)} tokens${lastPreview.stableTokens ? ` (稳定 ${esc(lastPreview.stableTokens)} + 动态 ${esc(lastPreview.tokens)})` : ''} · Depth ${esc(lastPreview.depth)}` : '点击展开试算'}</span>
             </summary>
             <div class="ttm-disclosure-body">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -1963,7 +2126,11 @@ export class MemoryWorkbenchUI {
                 </div>
                 <button type="button" class="ttm-btn ttm-btn-sm" id="ttm-preview-now">试算本轮召回预览</button>
               </div>
-              <pre class="ttm-preview-box">${esc(lastPreview?.text || '点击「试算本轮召回预览」或发送一条消息即可检视实际注入给主模型的记忆文本。')}</pre>
+              <pre class="ttm-preview-box">${esc(
+                lastPreview
+                  ? [lastPreview.stableText, lastPreview.text].filter(Boolean).join('\n\n') || '（当前存档尚无已注入记忆）'
+                  : '点击「试算本轮召回预览」或发送一条消息即可检视实际注入给主模型的记忆文本。',
+              )}</pre>
             </div>
           </details>
 
@@ -2044,6 +2211,16 @@ export class MemoryWorkbenchUI {
       return {
         ...settings,
         enabled: container.querySelector('#ttm-global-enabled').checked,
+        memoryScale: container.querySelector('#ttm-memory-scale')?.value || settings.memoryScale || 'standard',
+        autoChapterLlm: container.querySelector('#ttm-auto-chapter-llm')
+          ? container.querySelector('#ttm-auto-chapter-llm').checked
+          : settings.autoChapterLlm !== false,
+        autoSleepConsolidation: container.querySelector('#ttm-auto-sleep-cons')
+          ? container.querySelector('#ttm-auto-sleep-cons').checked
+          : settings.autoSleepConsolidation !== false,
+        experimentalQueryRewrite: container.querySelector('#ttm-exp-query-rewrite')
+          ? container.querySelector('#ttm-exp-query-rewrite').checked
+          : Boolean(settings.experimentalQueryRewrite),
         enableRawChunkFallback: container.querySelector('#ttm-raw-chunk-enabled')
           ? container.querySelector('#ttm-raw-chunk-enabled').checked
           : settings.enableRawChunkFallback !== false,
@@ -2382,16 +2559,24 @@ export class MemoryWorkbenchUI {
     };
 
     container.querySelector('#ttm-bf-start')?.addEventListener('click', async () => {
+      const clickEpoch = this.ctrl.chatEpoch;
+      const clickLedger = this.ctrl.ledger;
+      if (!clickLedger) return;
       const batchSize = Math.min(25, Math.max(2, Number(container.querySelector('#ttm-bf-batch').value) || 8));
       const includeHidden = Boolean(container.querySelector('#ttm-bf-include-hidden')?.checked);
       this.backfillState = { ...this.backfillState, batchSize, includeHidden, running: true, text: '准备开始扫描...' };
       this.render();
       try {
         await ensureLogisticsReadyBeforeScan();
+        if (!this.isCurrentChatContext(clickEpoch, clickLedger)) {
+          throw new Error('聊天已切换，已取消旧档扫描');
+        }
         const stats = await this.ctrl.runLegacyBackfill({
           batchSize,
           includeHidden,
           onProgress: updateLiveBackfillDom,
+          expectedEpoch: clickEpoch,
+          expectedLedger: clickLedger,
         });
         const doneMsg = `补齐完成：共处理 ${stats.totalBatches} 批（${stats.totalEligible} 层对话），新增 ${stats.totalEpisodes} 条纪事、${stats.totalFacts} 条关系或事实。`;
         this.backfillState = { ...this.backfillState, running: false, text: doneMsg };
@@ -2405,6 +2590,9 @@ export class MemoryWorkbenchUI {
     });
 
     container.querySelector('#ttm-bf-rescan-range')?.addEventListener('click', async () => {
+      const clickEpoch = this.ctrl.chatEpoch;
+      const clickLedger = this.ctrl.ledger;
+      if (!clickLedger) return;
       const batchSize = Math.min(25, Math.max(2, Number(container.querySelector('#ttm-bf-batch').value) || 8));
       const includeHidden = Boolean(container.querySelector('#ttm-bf-include-hidden')?.checked);
       const rangeStart = Number(container.querySelector('#ttm-bf-range-start').value) || 1;
@@ -2413,12 +2601,17 @@ export class MemoryWorkbenchUI {
       this.render();
       try {
         await ensureLogisticsReadyBeforeScan();
+        if (!this.isCurrentChatContext(clickEpoch, clickLedger)) {
+          throw new Error('聊天已切换，已取消区间重扫');
+        }
         const stats = await this.ctrl.rescanTurnRange({
           startFloor: rangeStart,
           endFloor: rangeEnd,
           batchSize,
           includeHidden,
           onProgress: updateLiveBackfillDom,
+          expectedEpoch: clickEpoch,
+          expectedLedger: clickLedger,
         });
         const doneMsg = `区间 #${rangeStart}–#${rangeEnd} 重扫完成，新增或更新 ${stats.totalEpisodes} 条纪事。`;
         this.backfillState = { ...this.backfillState, running: false, text: doneMsg };

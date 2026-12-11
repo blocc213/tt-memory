@@ -1,0 +1,368 @@
+// Non-destructive background Sleep Consolidation ("睡眠整理")
+// Whitelist-only ops: retire_duplicate, supersede, resolve_hook, mark_dormant.
+// ZERO physical deletion. Strict pinned/userLocked immunity, batch anomaly fuse, and 1-click undo via runId.
+
+import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactManuallyHidden } from './hide-manager.js';
+import { getActiveFactsAtTurn, getEffectiveHookStatus, normalizePredicate, resolveCanonicalName } from './state.js';
+import { extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
+import { callLogisticsLlm } from '../ai/llm-client.js';
+
+export const MAX_RETIRE_PER_RUN = 8;
+export const MAX_RESOLVE_PER_RUN = 3;
+export const DORMANT_AGE_FLOORS = 150;
+
+function isLocked(item) {
+  return Boolean(item && (item.pinned || item.userLocked));
+}
+
+function normalizeForSubstr(str) {
+  return String(str ?? '').replace(/\s+/g, '');
+}
+
+function normalizeObjectText(str) {
+  return String(str ?? '').replace(/[\s，。！？、；：,.!?;:「」『』（）()]/g, '').toLowerCase();
+}
+
+function isHookEvidenceRelated(hookEp, quote, evidenceEp, aliases = {}) {
+  let seed = String(hookEp.hook || '');
+  if (seed.length < 6 && hookEp.title) seed = `${seed}${hookEp.title}`;
+  for (const rawEnt of hookEp.entities || []) {
+    const canon = resolveCanonicalName(aliases, rawEnt);
+    if (canon && canon.length >= 2) seed = seed.split(canon).join('');
+    if (rawEnt && String(rawEnt).length >= 2) seed = seed.split(String(rawEnt)).join('');
+  }
+  const cleanSeed = seed.replace(/[\s，。！？、；：,.!?;:「」『』（）()的了在和与将把对被]/g, '');
+  const bigrams = new Set();
+  for (let i = 0; i + 1 < cleanSeed.length; i++) bigrams.add(cleanSeed.slice(i, i + 2));
+  if (bigrams.size === 0) return false;
+
+  const evText = `${quote || ''} ${evidenceEp.title || ''} ${evidenceEp.summary || ''} ${(evidenceEp.quotes || []).join(' ')}`;
+  const needed = Math.min(2, bigrams.size);
+  let hits = 0;
+  for (const bg of bigrams) {
+    if (evText.includes(bg)) {
+      hits++;
+      if (hits >= needed) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Selects safe, unlocked candidate facts and hooks for sleep consolidation.
+ * Never includes `pinned || userLocked` or manually-hidden records.
+ */
+export function buildConsolidationCandidates(ledger, chat = null) {
+  const watermark = Number.isInteger(ledger?.lastExtractedTurn) ? ledger.lastExtractedTurn : -1;
+  if (watermark < 0) return { candidateFacts: [], candidateHooks: [], recentEpisodes: [] };
+
+  const activeFacts = getActiveFactsAtTurn(ledger, watermark).filter((f) => (
+    !isLocked(f)
+    && !(chat && isFactManuallyHidden(f, chat))
+    && !(chat && hasUnloadedFloorInRange(chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn))
+  ));
+  // Group active facts by canonical subject so duplicate/contradictory pairs stay together
+  const bySubject = new Map();
+  for (const f of activeFacts) {
+    const subj = resolveCanonicalName(ledger.aliases, f.subject);
+    if (!subj) continue;
+    if (!bySubject.has(subj)) bySubject.set(subj, []);
+    bySubject.get(subj).push(f);
+  }
+  const candidateFacts = [];
+  for (const list of bySubject.values()) {
+    if (list.length < 2) continue;
+    for (const f of list.slice(-8)) {
+      candidateFacts.push(f);
+      if (candidateFacts.length >= 40) break;
+    }
+    if (candidateFacts.length >= 40) break;
+  }
+
+  const candidateHooks = (ledger.episodes || [])
+    .filter((ep) => (
+      ep
+      && ep.hook
+      && getEffectiveHookStatus(ep) === 'open'
+      && !isLocked(ep)
+      && (ep.endTurn ?? ep.startTurn) <= watermark
+      && !(chat && isEpisodeManuallyHidden(ep, chat))
+      && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
+    ))
+    .slice(-24);
+
+  const recentEpisodes = (ledger.episodes || [])
+    .filter((ep) => (
+      ep
+      && (ep.endTurn ?? ep.startTurn) <= watermark
+      && !(chat && isEpisodeManuallyHidden(ep, chat))
+      && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
+    ))
+    .slice(-30);
+
+  return { candidateFacts, candidateHooks, recentEpisodes };
+}
+
+/**
+ * Validates and applies a proposed consolidation batch onto `ledger` atomically.
+ * Enforces:
+ * - Whitelist ops only (`retire_duplicate`, `supersede`, `resolve_hook`, `mark_dormant`)
+ * - Absolute immunity for `pinned || userLocked`
+ * - Anomaly fuse (> MAX_RETIRE_PER_RUN or > MAX_RESOLVE_PER_RUN aborts entire batch with 0 changes)
+ * - Grounded evidence check for `resolve_hook` (turn order + quote substring >= 4 chars + entity/bigram overlap)
+ */
+export function applyConsolidationProposals(ledger, proposals, {
+  atTurn = ledger?.lastExtractedTurn ?? 0,
+  chat = null,
+  runId = `cons-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+  allowedFactIds = null,
+  allowedHookIds = null,
+  allowedEvidenceIds = null,
+} = {}) {
+  if (!ledger || !Array.isArray(proposals) || proposals.length === 0) {
+    return { applied: 0, runId: null, abortedReason: null, ops: [] };
+  }
+
+  const factWhitelist = allowedFactIds ? new Set(allowedFactIds) : null;
+  const hookWhitelist = allowedHookIds ? new Set(allowedHookIds) : null;
+  const evidenceWhitelist = allowedEvidenceIds ? new Set(allowedEvidenceIds) : null;
+  const factById = new Map((ledger.facts || []).map((f) => [f.id, f]));
+  const epById = new Map((ledger.episodes || []).map((e) => [e.id, e]));
+  const validated = [];
+  const touchedTargets = new Set();
+  const retiredFactIds = new Set();
+  const keeperFactIds = new Set();
+  let retireCount = 0;
+  let resolveCount = 0;
+
+  for (const raw of proposals) {
+    if (!raw || typeof raw !== 'object') continue;
+    const op = String(raw.op || '').trim();
+
+    if (op === 'retire_duplicate' || op === 'supersede') {
+      const targetId = String(raw.targetFactId || '').trim();
+      const keeperId = String(raw.keepFactId || raw.newerFactId || '').trim();
+      if (!targetId || !keeperId || targetId === keeperId || touchedTargets.has(`f:${targetId}`)) continue;
+      if (factWhitelist && (!factWhitelist.has(targetId) || !factWhitelist.has(keeperId))) continue;
+      // Prevent cyclic/mutual double-retire (e.g. A->B and B->A in the same batch leaving neither active!)
+      if (keeperFactIds.has(targetId) || retiredFactIds.has(keeperId)) continue;
+      const target = factById.get(targetId);
+      const keeper = factById.get(keeperId);
+      if (!target || !keeper) continue;
+      if (target.validUntilTurn !== null || keeper.validUntilTurn !== null) continue;
+      if (isLocked(target)) continue;
+      if (chat && (isFactManuallyHidden(target, chat) || isFactManuallyHidden(keeper, chat))) continue;
+      const tSubj = resolveCanonicalName(ledger.aliases, target.subject);
+      const kSubj = resolveCanonicalName(ledger.aliases, keeper.subject);
+      if (tSubj !== kSubj) continue;
+      const tTgt = target.target ? resolveCanonicalName(ledger.aliases, target.target) : null;
+      const kTgt = keeper.target ? resolveCanonicalName(ledger.aliases, keeper.target) : null;
+      if (tTgt !== kTgt) continue;
+      const tPred = normalizePredicate(target.predicate, tTgt, ledger.aliases);
+      const kPred = normalizePredicate(keeper.predicate, kTgt, ledger.aliases);
+      if (op === 'retire_duplicate') {
+        // Duplicate retirement requires identical/contained normalized object OR identical canonical slot
+        const tObj = normalizeObjectText(target.object);
+        const kObj = normalizeObjectText(keeper.object);
+        const objEquivalent = Boolean(tObj && kObj && (tObj === kObj || kObj.includes(tObj) || tObj.includes(kObj)));
+        if (!objEquivalent && tPred !== kPred) continue;
+      } else {
+        // Supersede requires compatible canonical predicate AND non-older keeper
+        if (tPred !== kPred) continue;
+        if (keeper.validFromTurn < target.validFromTurn) continue;
+      }
+      retireCount++;
+      touchedTargets.add(`f:${targetId}`);
+      retiredFactIds.add(targetId);
+      keeperFactIds.add(keeperId);
+      validated.push({ kind: op, target, keeper, targetId, keeperId });
+    } else if (op === 'resolve_hook') {
+      const targetEpId = String(raw.targetEpId || '').trim();
+      const evidenceEpId = String(raw.evidenceEpId || '').trim();
+      const quote = String(raw.quote || '').trim();
+      if (!targetEpId || !evidenceEpId || targetEpId === evidenceEpId || touchedTargets.has(`e:${targetEpId}`)) continue;
+      if (hookWhitelist && !hookWhitelist.has(targetEpId)) continue;
+      if (evidenceWhitelist && !evidenceWhitelist.has(evidenceEpId)) continue;
+      const targetEp = epById.get(targetEpId);
+      const evidenceEp = epById.get(evidenceEpId);
+      if (!targetEp || !evidenceEp) continue;
+      if (!targetEp.hook || getEffectiveHookStatus(targetEp) !== 'open') continue;
+      if (isLocked(targetEp)) continue;
+      if (chat && (isEpisodeManuallyHidden(targetEp, chat) || isEpisodeManuallyHidden(evidenceEp, chat))) continue;
+      // Evidence must start strictly AFTER hook episode finished!
+      const hookEnd = targetEp.endTurn ?? targetEp.startTurn;
+      if (evidenceEp.startTurn <= hookEnd || (evidenceEp.endTurn ?? evidenceEp.startTurn) > atTurn) continue;
+      // Strict quote grounding: >= 4 non-space chars must literally exist in evidenceEp text AND relate to hook content
+      const normQuote = normalizeForSubstr(quote);
+      const evidenceBlob = normalizeForSubstr(
+        `${evidenceEp.title || ''} ${evidenceEp.summary || ''} ${(evidenceEp.quotes || []).join(' ')}`,
+      );
+      if (normQuote.length < 4 || !evidenceBlob.includes(normQuote)) continue;
+      if (!isHookEvidenceRelated(targetEp, quote, evidenceEp, ledger.aliases)) continue;
+      resolveCount++;
+      touchedTargets.add(`e:${targetEpId}`);
+      validated.push({ kind: 'resolve_hook', targetEp, evidenceEp, targetId: targetEpId });
+    } else if (op === 'mark_dormant') {
+      const targetEpId = String(raw.targetEpId || '').trim();
+      if (!targetEpId || touchedTargets.has(`e:${targetEpId}`)) continue;
+      if (hookWhitelist && !hookWhitelist.has(targetEpId)) continue;
+      const targetEp = epById.get(targetEpId);
+      if (!targetEp || !targetEp.hook || getEffectiveHookStatus(targetEp) !== 'open') continue;
+      if (targetEp.dormant || isLocked(targetEp)) continue;
+      if (chat && isEpisodeManuallyHidden(targetEp, chat)) continue;
+      const age = atTurn - (targetEp.endTurn ?? targetEp.startTurn);
+      if (age < DORMANT_AGE_FLOORS) continue;
+      touchedTargets.add(`e:${targetEpId}`);
+      validated.push({ kind: 'mark_dormant', targetEp, targetId: targetEpId });
+    }
+  }
+
+  // Batch anomaly fuse: abort entire batch before touching a single record!
+  if (retireCount > MAX_RETIRE_PER_RUN || resolveCount > MAX_RESOLVE_PER_RUN) {
+    return {
+      applied: 0,
+      runId: null,
+      abortedReason: retireCount > MAX_RETIRE_PER_RUN ? 'too_many_retires' : 'too_many_resolves',
+      ops: [],
+    };
+  }
+  if (validated.length === 0) {
+    return { applied: 0, runId: null, abortedReason: null, ops: [] };
+  }
+
+  const logOps = [];
+  for (const item of validated) {
+    if (item.kind === 'retire_duplicate' || item.kind === 'supersede') {
+      const f = item.target;
+      logOps.push({
+        kind: item.kind,
+        targetId: f.id,
+        prev: { validUntilTurn: f.validUntilTurn, supersededBy: f.supersededBy },
+      });
+      f.validUntilTurn = Math.max(f.validFromTurn, atTurn);
+      f.supersededBy = item.keeperId;
+      f.retiredBy = runId;
+    } else if (item.kind === 'resolve_hook') {
+      const ep = item.targetEp;
+      logOps.push({
+        kind: 'resolve_hook',
+        targetId: ep.id,
+        prev: {
+          hookResolved: Boolean(ep.hookResolved),
+          hookResolvedAtTurn: ep.hookResolvedAtTurn ?? null,
+          hookStatus: ep.hookStatus || null,
+          dormant: Boolean(ep.dormant),
+          dormantAtTurn: Number.isInteger(ep.dormantAtTurn) ? ep.dormantAtTurn : null,
+        },
+      });
+      ep.hookResolved = true;
+      ep.hookResolvedAtTurn = item.evidenceEp.endTurn ?? item.evidenceEp.startTurn;
+      ep.resolvedBy = runId;
+      if (ep.dormant) delete ep.dormant;
+      if (ep.dormantAtTurn !== undefined) delete ep.dormantAtTurn;
+      if (ep.dormantBy) delete ep.dormantBy;
+    } else if (item.kind === 'mark_dormant') {
+      const ep = item.targetEp;
+      logOps.push({
+        kind: 'mark_dormant',
+        targetId: ep.id,
+        prev: {
+          dormant: Boolean(ep.dormant),
+          dormantAtTurn: Number.isInteger(ep.dormantAtTurn) ? ep.dormantAtTurn : null,
+        },
+      });
+      ep.dormant = true;
+      ep.dormantAtTurn = atTurn;
+      ep.dormantBy = runId;
+    }
+  }
+
+  ledger.consolidationLog ||= [];
+  ledger.consolidationLog.push({
+    runId,
+    timestamp: Date.now(),
+    atTurn,
+    ops: logOps,
+  });
+  if (ledger.consolidationLog.length > 60) {
+    ledger.consolidationLog.splice(0, ledger.consolidationLog.length - 60);
+  }
+  if (ledger.indexMeta) ledger.indexMeta.dirty = true;
+
+  return { applied: logOps.length, runId, abortedReason: null, ops: logOps };
+}
+
+/**
+ * Queries the logistics LLM for safe non-destructive consolidation proposals,
+ * then validates and returns the raw proposals (caller applies inside commitChatMutation).
+ */
+export async function proposeSleepConsolidation(ledger, settings, {
+  chat = null,
+  signal = null,
+  llmFn = callLogisticsLlm,
+} = {}) {
+  const api = settings?.logisticsApi;
+  if (!api || (api.source !== 'st_current' && (!api.baseUrl || !api.model))) {
+    return { ok: false, proposals: [], reason: 'no_api' };
+  }
+  const { candidateFacts, candidateHooks, recentEpisodes } = buildConsolidationCandidates(ledger, chat);
+  if (candidateFacts.length === 0 && candidateHooks.length === 0) {
+    return { ok: true, proposals: [], reason: 'nothing_to_do' };
+  }
+
+  const factLines = candidateFacts.map((f) => (
+    f.isRelation && f.target
+      ? `[${f.id}] (#${f.validFromTurn + 1}起) ${resolveCanonicalName(ledger.aliases, f.subject)} → ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}`
+      : `[${f.id}] (#${f.validFromTurn + 1}起) ${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`
+  )).join('\n');
+
+  const hookLines = candidateHooks.map((ep) => (
+    `[${ep.id}] (#${ep.startTurn + 1}) 伏笔：${ep.hook} (关联:${(ep.entities || []).join('/') || '无'}${ep.dormant ? ', 已休眠' : ''})`
+  )).join('\n');
+
+  const epLines = recentEpisodes.map((ep) => (
+    `[${ep.id}] (#${ep.startTurn + 1}-${(ep.endTurn ?? ep.startTurn) + 1}) 《${ep.title}》：${ep.summary}`
+  )).join('\n');
+
+  const systemPrompt = [
+    '你是长篇记忆库的后台维护整理员。请仅做极保守、有明确依据的整理，宁缺毋滥；没有明确冗余或回收证据时返回 {"ops":[]}。',
+    '只允许以下 4 种非破坏性操作：',
+    '1. {"op":"retire_duplicate","targetFactId":"旧或重复factId","keepFactId":"保留的同主体factId","reason":"简述"}',
+    '2. {"op":"supersede","targetFactId":"已过时factId","newerFactId":"更新后的同主体冲突factId","reason":"简述"}',
+    '3. {"op":"resolve_hook","targetEpId":"伏笔epId","evidenceEpId":"晚于伏笔且明确解决它的证据epId","quote":"从证据事件原文逐字复制的>=4字短句","reason":"简述"}',
+    '4. {"op":"mark_dormant","targetEpId":"超过150楼未再推进的旧伏笔epId","reason":"简述"}（仅标休眠，绝不删除）',
+    '严格约束：单次 retire+supersede 不可超过 8 条，resolve_hook 不可超过 3 条；只输出纯 JSON 对象 {"ops":[...]}。',
+  ].join('\n');
+
+  const userPrompt = [
+    `当前已归档至：#${(ledger.lastExtractedTurn ?? 0) + 1} 楼`,
+    ...(factLines ? ['<候选现行事实>', factLines, '</候选现行事实>'] : []),
+    ...(hookLines ? ['<候选未完伏笔>', hookLines, '</候选未完伏笔>'] : []),
+    ...(epLines ? ['<近期纪事（仅作伏笔回收证据参考）>', epLines, '</近期纪事（仅作伏笔回收证据参考）>'] : []),
+  ].join('\n');
+
+  try {
+    const raw = await llmFn(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      { ...api, maxTokens: Math.min(Number(api.maxTokens) || 1200, 1200) },
+      { signal, timeoutMs: 25000 },
+    );
+    const jsonStr = sanitizeJsonStringLiterals(extractJsonObjectString(raw));
+    const parsed = JSON.parse(jsonStr);
+    const ops = Array.isArray(parsed?.ops) ? parsed.ops : [];
+    return {
+      ok: true,
+      proposals: ops,
+      reason: null,
+      allowedFactIds: candidateFacts.map((f) => f.id),
+      allowedHookIds: candidateHooks.map((e) => e.id),
+      allowedEvidenceIds: recentEpisodes.map((e) => e.id),
+    };
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    return { ok: false, proposals: [], reason: err?.message || 'llm_error' };
+  }
+}

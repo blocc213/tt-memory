@@ -1908,3 +1908,55 @@
     padding-left: 8px;
   }
 }
+
+/* L3 Chapter Banner & Timeline Divider */
+.ttm-modal .ttm-chapter-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--ttm-hair);
+  background: var(--ttm-surface-2, rgba(255, 255, 255, 0.03));
+  font-size: 13px;
+  color: var(--ttm-fg-2);
+}
+
+.ttm-modal .ttm-chapter-divider {
+  list-style: none;
+  margin: 14px 0 6px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ttm-hair);
+  background: var(--ttm-surface-2, rgba(255, 255, 255, 0.025));
+}
+
+.ttm-modal .ttm-chapter-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.ttm-modal .ttm-chapter-num {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ttm-accent);
+  letter-spacing: 0.03em;
+}
+
+.ttm-modal .ttm-chapter-title {
+  color: var(--ttm-fg-1);
+  font-weight: 600;
+}
+
+.ttm-modal .ttm-chapter-syn {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ttm-fg-3);
+}
