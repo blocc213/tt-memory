@@ -762,18 +762,19 @@ class TtMemoryController {
             charName: this.getCharName(),
             enableRawChunks: settings.enableRawChunkFallback !== false,
             signal: abortCtrl.signal,
-            onProgress: ({ done, total }) => {
+            onProgress: ({ done, total, stage = '正在生成向量' }) => {
               if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.vectorSyncCancelGen !== queuedCancelGen) return;
-              const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+              const pct = total > 0 ? Math.min(done < total ? 99 : 100, Math.round((done / total) * 100)) : 0;
               const wasRunning = this.vectorSyncState.running;
               this.vectorSyncState = {
                 running: true,
                 done,
                 total,
                 pct,
-                text: `正在生成向量 ${done} / ${total} (${pct}%)`,
+                text: `${stage} ${done}/${total} (${pct}%)`,
               };
               if (!wasRunning) {
+                this.ui.setStatus?.('');
                 this.ui.updateInputStatusBar?.();
                 this.ui.refreshIfOpen();
               } else {
@@ -798,7 +799,7 @@ class TtMemoryController {
           const nextMeta = { ...snapshot.indexMeta, dirty: true, rebuild: false };
           if (indexMetaChanged) {
             await this.commitChatMutation(async ({ handle, ledger: live }) => {
-              if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace || this.vectorSyncCancelGen !== queuedCancelGen) {
+              if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace) {
                 return false;
               }
               const cand = JSON.parse(JSON.stringify(live));
@@ -818,7 +819,7 @@ class TtMemoryController {
         // Skip disk write completely on verified warm no-op syncs (zero write amplification & no stale-device clobber!)
         if (indexMetaChanged) {
           await this.commitChatMutation(async ({ handle, ledger: live }) => {
-            if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace || this.vectorSyncCancelGen !== queuedCancelGen) {
+            if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace) {
               return false;
             }
             const cand = JSON.parse(JSON.stringify(live));

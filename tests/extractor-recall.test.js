@@ -1493,6 +1493,234 @@ test('testEmbeddingConnection & testRerankConnection fail fast on blank endpoint
   await assert.rejects(pending, /请求超时/);
 });
 
+for (const batched of [true, false]) {
+  test(`L1 ${batched ? 'batchInsert' : 'insert fallback'} preserves ID order, shared speakers and staged progress`, async () => {
+    const fixture = createMockGraphDbApi();
+    const db = await fixture.api.open('test', { dim: 2 });
+    const graph = new TriviumMemoryGraph({ open: async () => db });
+    const ledger = createEmptyLedger();
+    const chat = Array.from({ length: 65 }, (_, i) => ({ name: i % 2 ? '青衣客' : '沈清秋', mes: `第${i}处足迹` }));
+    ledger.aliases['青衣客'] = '沈清秋';
+    applyExtractionBatch(ledger, { episodes: [{ summary: '追踪足迹' }] }, { startTurn: 0, endTurn: chat.length - 1 });
+    const nodes = fixture.databases.get('test');
+    const batches = [];
+    const { insert, indexText, link } = db;
+    let singleChunks = 0, gets = 0, pending = 0, peakText = 0, peakEdges = 0;
+    db.get = async id => { gets++; return nodes.get(id); };
+    db.insert = async (v, p) => {
+      if (p.kind === 'raw_chunk') singleChunks++;
+      return insert(v, p);
+    };
+    if (batched) db.batchInsert = async (vectors, payloads) => {
+      assert.equal(vectors.length, payloads.length);
+      if (payloads[0].kind === 'raw_chunk') batches.push(payloads.length);
+      return Promise.all(payloads.map((p, i) => insert(vectors[i], p)));
+    };
+    db.indexText = async (id, text) => {
+      peakText = Math.max(peakText, ++pending);
+      await indexText(id, text);
+      pending--;
+    };
+    db.link = async (...args) => {
+      if (args[2] !== 'evidenced_by') return link(...args);
+      peakEdges = Math.max(peakEdges, ++pending);
+      await link(...args);
+      pending--;
+    };
+    const progress = [];
+    const cfg = { ...archiveVectors, embedRawChunks: false };
+    const sync = () => graph.syncLedgerToDb('local', ledger, cfg, async texts => {
+      assert.equal(texts.length, 1);
+      return [[0, 1]];
+    }, { chat, batchSize: 256, onProgress: p => progress.push(p) });
+    await sync();
+    assert.deepEqual(batches, batched ? [32, 32, 1] : []);
+    assert.equal(singleChunks, batched ? 0 : chat.length);
+    assert.equal(gets, 0);
+    assert.equal([...nodes.values()].filter(n => n.payload.kind === 'entity').length, 1);
+    assert.ok(peakText > 1 && peakText <= 16);
+    assert.ok(peakEdges > 1 && peakEdges <= 16);
+    const map = ledger.indexMeta.nodeMap;
+    const ep = nodes.get(map[`ep:${ledger.episodes[0].id}`]);
+    assert.deepEqual(ep.vector, [0, 1]);
+    for (const [i, msg] of chat.entries()) {
+      const chunk = nodes.get(map[`chk:${i}:0`]);
+      assert.equal(chunk.payload.text, msg.mes);
+      assert.ok(chunk.text.includes(msg.mes));
+      assert.ok(chunk.edges.some(e => e.label === 'speaker' && e.targetId === map['entity:沈清秋']));
+      assert.ok(chunk.edges.some(e => e.label === 'in_episode' && e.targetId === ep.id));
+      assert.ok(ep.edges.some(e => e.label === 'evidenced_by' && e.targetId === chunk.id));
+    }
+    const stages = [...new Set(progress.map(p => p.stage))];
+    assert.equal(stages.length, 3);
+    assert.match(stages[0], /向量/);
+    assert.match(stages[1], /本地原文切片/);
+    assert.match(stages[2], /图谱.*全文索引/);
+    for (const stage of stages) {
+      const events = progress.filter(p => p.stage === stage);
+      assert.equal(events[0].done, 0);
+      assert.equal(events.at(-1).done, events[0].total);
+      if (stage !== stages[0]) assert.ok(events.some(p => p.done > 0 && p.done < p.total));
+    }
+    assert.equal(progress.find(p => p.stage === stages[1]).total, chat.length);
+
+    ledger.indexMeta.commitId = '';
+    peakText = 0;
+    await sync();
+    assert.equal(peakText, 0, 'already-indexed chunks skip duplicate aux/keyword indexing on resume');
+
+    ledger.indexMeta.commitId = '';
+    ledger.indexMeta.fingerprints = {};
+    peakText = 0;
+    await sync();
+    assert.equal(gets, 1, 'one verification for both speaker names when repairing unindexed nodes');
+    assert.ok(peakText > 1 && peakText <= 16);
+  });
+}
+
+test('cancelling L1 writes, repair or evidence links only flushes and never re-bills paid nodes', async () => {
+  const db = await createMockGraphDbApi().api.open('test', { dim: 2 });
+  const graph = new TriviumMemoryGraph({ open: async () => db });
+  const ledger = createEmptyLedger();
+  const chat = [{ name: '沈清秋', mes: '雪'.repeat(220 * 65) }];
+  applyExtractionBatch(ledger, { episodes: [{ summary: '风雪夜归' }] }, { startTurn: 0, endTurn: 0 });
+  let paid = 0, flushes = 0, builds = 0, evidence = 0;
+  const { link } = db;
+  db.flush = async () => { flushes++; };
+  db.buildTextIndex = async () => { builds++; };
+  db.link = async (...args) => {
+    if (args[2] === 'evidenced_by') evidence++;
+    return link(...args);
+  };
+  const cfg = { ...archiveVectors, embedRawChunks: false };
+  const sync = (options) => graph.syncLedgerToDb('local', ledger, cfg, async texts => {
+    paid += texts.length;
+    return texts.map(() => [0, 1]);
+  }, { chat, ...options });
+  for (const phase of [/原文切片/, /修复/, /图谱/]) {
+    if (phase.test('修复')) {
+      for (const k of Object.keys(ledger.indexMeta.fingerprints || {})) {
+        if (k.startsWith('chk:')) delete ledger.indexMeta.fingerprints[k];
+      }
+    }
+    const ac = new AbortController();
+    const before = flushes;
+    await assert.rejects(sync({ signal: ac.signal, onProgress({ stage, done, total }) {
+      if (phase.test(stage) && done > 1 && done < total) ac.abort(new Error('暂停'));
+    } }), err => {
+      assert.match(err.message, /暂停/);
+      assert.equal(err.partialIndexMeta.dirty, true);
+      assert.equal(err.partialIndexMeta.rebuild, false);
+      assert.equal(err.partialIndexMeta.commitId, '');
+      assert.ok(err.partialIndexMeta.nodeMap[`ep:${ledger.episodes[0].id}`]);
+      assert.ok(err.partialIndexMeta.nodeMap['chk:0:31']);
+      return true;
+    });
+    assert.equal(flushes, before + 1);
+    assert.equal(builds, 0);
+    assert.equal(paid, 1);
+    if (!phase.test('图谱')) assert.equal(evidence, 0);
+  }
+  assert.ok(evidence > 0 && evidence < 65);
+  await sync();
+  assert.equal(paid, 1);
+  assert.equal(builds, 1);
+  assert.equal(graph.getIntegritySummary('local', ledger, cfg, { chat }).complete, true);
+});
+
+test('resume after cancel never calls indexKeyword twice on already-indexed chunks', async () => {
+  const db = await createMockGraphDbApi().api.open('test', { dim: 2 });
+  const graph = new TriviumMemoryGraph({ open: async () => db });
+  const ledger = createEmptyLedger();
+  const chat = [{ name: '沈清秋', mes: '霜'.repeat(220 * 40) }];
+  applyExtractionBatch(ledger, { episodes: [{ summary: '霜夜巡山' }] }, { startTurn: 0, endTurn: 0 });
+  const kwCounts = new Map();
+  const origKw = db.indexKeyword.bind(db);
+  db.indexKeyword = async (id, kw) => {
+    const key = `${id}:${kw}`;
+    kwCounts.set(key, (kwCounts.get(key) || 0) + 1);
+    return origKw(id, kw);
+  };
+  const cfg = { ...archiveVectors, embedRawChunks: false };
+  const sync = (options) => graph.syncLedgerToDb('local', ledger, cfg, async texts => texts.map(() => [0, 1]), { chat, ...options });
+  const ac = new AbortController();
+  await assert.rejects(sync({ signal: ac.signal, onProgress({ stage, done, total }) {
+    if (/原文切片/.test(stage) && done > 0 && done < total) ac.abort(new Error('暂停'));
+  } }), /暂停/);
+  await sync();
+  for (const [k, count] of kwCounts.entries()) {
+    assert.equal(count, 1, `keyword ${k} must be indexed exactly once across cancel+resume`);
+  }
+});
+
+test('batchInsert failure caches paid embedding batch and reuses it on retry without re-billing', async () => {
+  const fixture = createMockGraphDbApi();
+  let failOnce = true;
+  const graph = new TriviumMemoryGraph({
+    open: async (ns, opts) => {
+      const db = await fixture.api.open(ns, opts);
+      db.batchInsert = async (vectors, payloads) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('Database is not open');
+        }
+        const ids = [];
+        for (let i = 0; i < vectors.length; i++) ids.push(await db.insert(vectors[i], payloads[i]));
+        return ids;
+      };
+      return db;
+    },
+  });
+  const ledger = createEmptyLedger();
+  const chat = [{ name: '沈清秋', mes: '林间旧约' }];
+  applyExtractionBatch(ledger, { episodes: [{ summary: '林间旧约', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 0 });
+  let embedCalls = 0;
+  const cfg = { ...archiveVectors, embedRawChunks: false };
+  const embed = async (texts) => {
+    embedCalls += texts.length;
+    return texts.map(() => [0, 1]);
+  };
+  await assert.rejects(graph.syncLedgerToDb('local', ledger, cfg, embed, { chat }), /not open/);
+  assert.equal(embedCalls, 1);
+  await graph.syncLedgerToDb('local', ledger, cfg, embed, { chat });
+  assert.equal(embedCalls, 1, 'cached paid vector must be reused on retry');
+  assert.equal(graph.getIntegritySummary('local', ledger, cfg, { chat }).complete, true);
+});
+
+test('late cancel during final flush on rebuild still commits completed indexMeta without re-wiping paid vectors', async (t) => {
+  const fixture = createMockGraphDbApi();
+  const chat = [{ name: '沈清秋', mes: '初遇青崖' }];
+  const c = archivedChatFixture(t, chat, async () => {});
+  c.settings.embeddingApi = { ...archiveVectors, enabled: true, embedRawChunks: false };
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '初遇青崖', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 0 });
+  stampArchive(c, chat);
+  let embedCalls = 0;
+  let flushCount = 0;
+  c.graph = new TriviumMemoryGraph({
+    open: async (ns, opts) => {
+      const db = await fixture.api.open(ns, opts);
+      const origFlush = db.flush.bind(db);
+      db.flush = async () => {
+        flushCount++;
+        if (flushCount === 1) c.cancelVectorSync();
+        return origFlush();
+      };
+      return db;
+    },
+  });
+  t.mock.method(globalThis, 'fetch', async () => {
+    embedCalls++;
+    return { ok: true, status: 200, text: async () => JSON.stringify({ data: [{ embedding: [0, 1] }] }) };
+  });
+  c.ledger.indexMeta.rebuild = true;
+  await c.syncGraphQuietly();
+  assert.equal(embedCalls, 1);
+  assert.equal(c.ledger.indexMeta.rebuild, false);
+  assert.ok(c.ledger.indexMeta.commitId);
+  await c.syncGraphQuietly();
+  assert.equal(embedCalls, 1, 'subsequent sync must NOT wipe and re-embed already committed rebuild');
+});
+
 test('archive vector integrity summary & incremental batch checkpointing preserve completed batches on 429 failure so repair only embeds missing items', async () => {
   const fixture = createMockGraphDbApi();
   const graph = new TriviumMemoryGraph(fixture.api);
@@ -1570,11 +1798,13 @@ test('archive vector integrity summary & incremental batch checkpointing preserv
     {
       chat,
       batchSize: 2,
-      onProgress: ({ done, total }) => progressLog2.push(`${done}/${total}`),
+      onProgress: ({ stage, done, total }) => progressLog2.push([stage, `${done}/${total}`]),
     },
   );
   assert.equal(repairEmbeddedCount, 2);
-  assert.deepEqual(progressLog2, ['0/2', '2/2']);
+  assert.deepEqual(progressLog2.filter(([stage]) => stage.includes('向量')).map(([, counts]) => counts), ['0/2', '2/2']);
+  assert.match(progressLog2[0][0], /修复/);
+  assert.match(progressLog2.at(-1)[0], /全文索引/);
 
   const after = graph.getIntegritySummary('chat-vec-inc', ledger, vecCfg, { chat });
   assert.equal(after.missingTotal, 0);

@@ -178,8 +178,10 @@ export class MemoryWorkbenchUI {
     const fill = this.overlay.querySelector('#ttm-vec-prog-fill');
     const safePct = Number.isFinite(Number(vs.pct)) ? Math.max(0, Math.min(100, Number(vs.pct))) : 0;
     if (fill) fill.style.width = `${safePct}%`;
-    const txt = this.overlay.querySelector('#ttm-vec-prog-text');
-    if (txt) txt.textContent = vs.text || '';
+    for (const selector of ['#ttm-vec-prog-text', '#ttm-vec-integrity', '#ttm-vec-summary']) {
+      const el = this.overlay.querySelector(selector);
+      if (el) el.textContent = vs.text || '';
+    }
   }
 
   mountMenuTriggers() {
@@ -369,7 +371,7 @@ export class MemoryWorkbenchUI {
     if (!force && (this.isUserEditingInput() || this.apiActionBusy || this.isDraggingGraph)) {
       this.pendingBackgroundRefresh = true;
       const health = this.ctrl?.syncHealth;
-      if (health && (health.state === 'error' || health.state === 'retrying') && health.message) {
+      if (!this.ctrl?.vectorSyncState?.running && health && (health.state === 'error' || health.state === 'retrying') && health.message) {
         this.setStatus(health.message);
       }
       return;
@@ -1766,7 +1768,7 @@ export class MemoryWorkbenchUI {
     );
 
     const embSummaryMeta = vecSync.running
-      ? `正在同步 ${vecSync.done}/${vecSync.total} (${vecSync.pct || 0}%)`
+      ? `<span id="ttm-vec-summary">${esc(vecSync.text)}</span>`
       : savedEmb.enabled
         ? (integrity && integrity.vectorMissing > 0
           ? `<span class="ttm-vec-warn-text">已开启 · 缺漏 ${integrity.vectorMissing} 条待补齐</span>`
@@ -1921,7 +1923,9 @@ export class MemoryWorkbenchUI {
             ${integrity ? (() => {
               let tone = 'muted';
               let diagText = '';
-              if (embDraftDirty) {
+              if (vecSync.running) {
+                diagText = vecSync.text || '正在后台核验并同步已有索引...';
+              } else if (embDraftDirty) {
                 tone = 'warn';
                 diagText = '向量或 L1 设置有未保存更改，请先点击「保存全部接口设置」。';
               } else if (embError) {
@@ -1936,9 +1940,6 @@ export class MemoryWorkbenchUI {
               } else if (!integrity.validDims) {
                 tone = 'warn';
                 diagText = '已勾选启用向量检索但尚未探测维度，请先点击右上角「测试并探测维度」。';
-              } else if (vecSync.running) {
-                tone = 'muted';
-                diagText = vecSync.text || '正在后台核验并同步已有索引...';
               } else if (integrity.totalExpected === 0) {
                 tone = 'muted';
                 diagText = excludedHidden ? '当前没有可入索引的归档记忆。' : '当前存档尚无已归档记忆，归档对话后将自动生成向量。';
@@ -2419,7 +2420,7 @@ export class MemoryWorkbenchUI {
     container.querySelector('#ttm-vec-repair')?.addEventListener('click', async () => {
       if (this.adoptionBusy || !this.isCurrentChatContext(chatEpoch, ledger) || !this.checkVectorDraft()) return;
       this.openDisclosures.emb = true;
-      this.setStatus('正在增量补齐缺失的向量索引（已有向量不重复计算）...');
+      this.setStatus('');
       try {
         const res = await this.ctrl.repairVectorIndexNow?.();
         if (!this.isCurrentChatContext(chatEpoch, ledger)) return;
@@ -2441,6 +2442,7 @@ export class MemoryWorkbenchUI {
     adoptBtn?.addEventListener('click', async () => {
       if (this.adoptionBusy || this.apiActionBusy || !this.isCurrentChatContext(chatEpoch, ledger) || !this.checkVectorDraft()) return;
       if (!window.confirm('仅给已归档纪事和现行事实来源范围内的灰楼补打托管标记，楼层保持隐藏，但其内容可被索引和召回。不重新提炼，不消耗小秘书费用；启用向量接口时，补建缺失向量可能产生费用。\n\n若这些来源中含有手动 /hide 的私密楼，请点取消。确认接管吗？')) return;
+      this.setStatus('');
       const task = Symbol();
       this.adoptionTask = task;
       this.clearResetConfirm();
@@ -2476,7 +2478,7 @@ export class MemoryWorkbenchUI {
     container.querySelector('#ttm-emb-rebuild')?.addEventListener('click', async () => {
       if (this.adoptionBusy || !this.isCurrentChatContext(chatEpoch, ledger) || !this.checkVectorDraft()) return;
       this.openDisclosures.emb = true;
-      this.setStatus('正在从已有纪事与原文切片完整重建 TriviumDB 向量索引...');
+      this.setStatus('');
       try {
         const res = await this.ctrl.rebuildVectorIndexNow();
         if (!this.isCurrentChatContext(chatEpoch, ledger)) return;

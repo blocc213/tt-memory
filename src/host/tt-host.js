@@ -141,6 +141,7 @@ export class TriviumMemoryGraph {
   constructor(dbApi) {
     this.dbApi = dbApi;
     this.syncQueue = Promise.resolve();
+    this.pendingVectorCache = new Map();
   }
 
   resolveProfileInfo(stableId, embeddingConfig) {
@@ -391,9 +392,7 @@ export class TriviumMemoryGraph {
     return v;
   }
 
-  async ensureEntityNode(db, ledger, canonicalName, dim) {
-    const name = resolveCanonicalName(ledger.aliases, canonicalName);
-    if (!name) return null;
+  async ensureEntityNode(db, ledger, name, dim) {
     const key = `entity:${name}`;
     const existingId = ledger.indexMeta.nodeMap[key];
     if (Number.isInteger(existingId)) {
@@ -714,11 +713,43 @@ export class TriviumMemoryGraph {
       return Number.isInteger(turnIdx) && turnIdx >= 0 && turnIdx <= ledger.lastExtractedTurn && options.chat[turnIdx] == null;
     };
 
+    // Share the in-flight lookup too: parallel records can introduce the same entity.
+    const entityIds = new Map();
+    const entityNodeId = (rawName) => {
+      const name = resolveCanonicalName(ledger.aliases, rawName);
+      if (!name) return null;
+      if (!entityIds.has(name)) entityIds.set(name, this.ensureEntityNode(db, ledger, name, dim));
+      return entityIds.get(name);
+    };
+
+    const startProgress = (stage, total) => {
+      let done = 0;
+      if (total) options.onProgress?.({ stage, done, total });
+      return (count) => {
+        done += count;
+        options.onProgress?.({ stage, done, total });
+      };
+    };
+
+    const runBounded = async (items, task, advance) => {
+      for (let i = 0; i < items.length; i += 16) {
+        options.signal?.throwIfAborted();
+        // Drain the whole group before flushing a checkpoint or starting another sync.
+        const jobs = [];
+        for (let j = i; j < items.length && j < i + 16; j++) jobs.push(task(items[j], j));
+        const results = await Promise.allSettled(jobs);
+        const failure = results.find(r => r.status === 'rejected');
+        if (failure) throw failure.reason;
+        advance?.(results.length);
+      }
+      options.signal?.throwIfAborted();
+    };
+
     const reindexEpisodeAux = async (id, ep) => {
       await db.indexText(id, this.episodeIndexText(ep));
       for (const ent of ep.entities || []) {
         await db.indexKeyword(id, ent);
-        const entNodeId = await this.ensureEntityNode(db, ledger, ent, dim);
+        const entNodeId = await entityNodeId(ent);
         if (entNodeId !== null) {
           const weight = ep.importance === 'milestone' ? 1.0 : (ep.importance === 'high' ? 0.85 : 0.7);
           await db.link(entNodeId, id, 'participated', weight);
@@ -732,14 +763,14 @@ export class TriviumMemoryGraph {
     const reindexFactAux = async (id, f) => {
       await db.indexText(id, this.factIndexText(f));
       await db.indexKeyword(id, f.subject);
-      const subjId = await this.ensureEntityNode(db, ledger, f.subject, dim);
+      const subjId = await entityNodeId(f.subject);
       if (subjId !== null) {
         await db.link(subjId, id, 'has_fact', 0.85);
         await db.link(id, subjId, 'about_entity', 0.85);
       }
       if (f.target) {
         await db.indexKeyword(id, f.target);
-        const targetId = await this.ensureEntityNode(db, ledger, f.target, dim);
+        const targetId = await entityNodeId(f.target);
         if (targetId !== null) {
           await db.link(targetId, id, 'has_fact', 0.8);
           if (subjId !== null && subjId !== targetId) {
@@ -754,7 +785,7 @@ export class TriviumMemoryGraph {
     const reindexChunkAux = async (id, c) => {
       await db.indexText(id, `${c.speaker} ${c.text}`);
       await db.indexKeyword(id, c.speaker);
-      const speakerNodeId = await this.ensureEntityNode(db, ledger, c.speaker, dim);
+      const speakerNodeId = await entityNodeId(c.speaker);
       if (speakerNodeId !== null) {
         await db.link(speakerNodeId, id, 'spoke_in', 0.65);
         await db.link(id, speakerNodeId, 'speaker', 0.65);
@@ -795,7 +826,7 @@ export class TriviumMemoryGraph {
     const missingFacts = [];
     const missingChunks = [];
 
-    if (!didFullRebuild && !trustMarker) {
+    const reconcileSnapshot = async () => {
       // Safe marker-mismatch reconciliation (fixes interrupted-sync full re-embed AND catches corrupted/stale snapshots):
       // Scan DB nodes by actual payload, reuse validly embedded nodes (0 re-embed!), delete stale/orphan/duplicate nodes.
       options.signal?.throwIfAborted();
@@ -813,7 +844,6 @@ export class TriviumMemoryGraph {
 
       const dbByBizKey = new Map();
       const duplicateOrStaleIds = [];
-      const preservedUnloadedChunkNodes = new Map();
       for (const n of scannedNodes) {
         const p = n.payload || {};
         let bizKey = '';
@@ -845,7 +875,27 @@ export class TriviumMemoryGraph {
       }
       ledger.indexMeta.nodeMap = rebuiltNodeMap;
 
-      for (const ep of activeEpisodes) {
+      // Restore all verified chunk IDs before starting interruptible index repair.
+      const existingChunks = [];
+      if (rawChunks) {
+        for (const c of rawChunks) {
+          const existing = dbByBizKey.get(c.key);
+          if (existing && this.isNodePayloadCurrentForChunk(existing, c, dim, embedRawChunks)) {
+            rebuiltNodeMap[c.key] = existing.id;
+            keptIds.add(existing.id);
+            const expectedFp = this.chunkCompositeFp(c, embedRawChunks);
+            // Skip aux re-indexing for nodes whose keywords/text were already recorded; TriviumDB add_keyword is append-only.
+            if (fingerprints[c.key] !== expectedFp) existingChunks.push(c);
+          } else {
+            missingChunks.push(c);
+          }
+        }
+      }
+
+      const advance = dbByBizKey.size
+        ? startProgress('正在核验并修复已有索引', activeEpisodes.length + activeFacts.length + existingChunks.length)
+        : null;
+      await runBounded(activeEpisodes, async (ep) => {
         const key = `ep:${ep.id}`;
         const existing = dbByBizKey.get(key);
         const visibilityUnknown = hasUnloadedFloorInRange(options.chat, ep.startTurn, ep.endTurn);
@@ -854,6 +904,8 @@ export class TriviumMemoryGraph {
           keptIds.add(existing.id);
           const nextPayload = this.buildEpisodePayload(ep);
           const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+          const expectedFp = this.episodeCompositeFp(ep);
+          const alreadyAuxIndexed = !forceRelink && fingerprints[key] === expectedFp;
           let auxIndexed = false;
           if (forceRelink || existing.payload?.fp !== nextPayload.fp) {
             const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'episode', ep, { forceRelink });
@@ -866,19 +918,19 @@ export class TriviumMemoryGraph {
               delete rebuiltNodeMap[key];
               duplicateOrStaleIds.push(existing.id);
               if (!visibilityUnknown) missingEpisodes.push(ep);
-              continue;
+              return;
             }
           }
-          fingerprints[key] = this.episodeCompositeFp(ep);
-          if (!auxIndexed) await reindexEpisodeAux(rebuiltNodeMap[key], ep);
+          if (!auxIndexed && !alreadyAuxIndexed) await reindexEpisodeAux(rebuiltNodeMap[key], ep);
+          fingerprints[key] = expectedFp;
         } else {
           if (existing) duplicateOrStaleIds.push(existing.id);
           // Do not newly embed records whose source floor is unloaded null (manual-hide visibility unknown!)
           if (!visibilityUnknown) missingEpisodes.push(ep);
         }
-      }
+      }, advance);
 
-      for (const f of activeFacts) {
+      await runBounded(activeFacts, async (f) => {
         const key = `fact:${f.id}`;
         const existing = dbByBizKey.get(key);
         const visibilityUnknown = hasUnloadedFloorInRange(options.chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
@@ -887,6 +939,8 @@ export class TriviumMemoryGraph {
           keptIds.add(existing.id);
           const nextPayload = this.buildFactPayload(f);
           const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+          const expectedFp = this.factCompositeFp(f);
+          const alreadyAuxIndexed = !forceRelink && fingerprints[key] === expectedFp;
           let auxIndexed = false;
           if (forceRelink || existing.payload?.fp !== nextPayload.fp) {
             const finalId = await updateNodePayloadPreservingVector(key, existing, nextPayload, 'fact', f, { forceRelink });
@@ -899,31 +953,21 @@ export class TriviumMemoryGraph {
               delete rebuiltNodeMap[key];
               duplicateOrStaleIds.push(existing.id);
               if (!visibilityUnknown) missingFacts.push(f);
-              continue;
+              return;
             }
           }
-          fingerprints[key] = this.factCompositeFp(f);
-          if (!auxIndexed) await reindexFactAux(rebuiltNodeMap[key], f);
+          if (!auxIndexed && !alreadyAuxIndexed) await reindexFactAux(rebuiltNodeMap[key], f);
+          fingerprints[key] = expectedFp;
         } else {
           if (existing) duplicateOrStaleIds.push(existing.id);
           if (!visibilityUnknown) missingFacts.push(f);
         }
-      }
+      }, advance);
 
-      if (rawChunks !== null) {
-        for (const c of rawChunks) {
-          const existing = dbByBizKey.get(c.key);
-          if (existing && this.isNodePayloadCurrentForChunk(existing, c, dim, embedRawChunks)) {
-            rebuiltNodeMap[c.key] = existing.id;
-            keptIds.add(existing.id);
-            fingerprints[c.key] = this.chunkCompositeFp(c, embedRawChunks);
-            await reindexChunkAux(existing.id, c);
-          } else {
-            if (existing) duplicateOrStaleIds.push(existing.id);
-            missingChunks.push(c);
-          }
-        }
-      }
+      await runBounded(existingChunks, async (c) => {
+        await reindexChunkAux(rebuiltNodeMap[c.key], c);
+        fingerprints[c.key] = this.chunkCompositeFp(c, embedRawChunks);
+      }, advance);
 
       // Preserve chk:* nodes when chat wasn't passed OR when a specific floor is unloaded null
       for (const [k, n] of dbByBizKey.entries()) {
@@ -931,7 +975,6 @@ export class TriviumMemoryGraph {
         if (rawChunks === null || isUnloadedChunkKey(k)) {
           rebuiltNodeMap[k] = n.id;
           keptIds.add(n.id);
-          preservedUnloadedChunkNodes.set(k, n);
         }
       }
 
@@ -944,6 +987,7 @@ export class TriviumMemoryGraph {
         }
       }
       for (const id of toDelete) {
+        options.signal?.throwIfAborted();
         if (keptIds.has(id)) continue;
         await db.delete(id);
         deletedAny = true;
@@ -952,7 +996,9 @@ export class TriviumMemoryGraph {
       ledger.indexMeta.nodeMap = rebuiltNodeMap;
       ledger.indexMeta.commitId = '';
       verifiedMetaId = null;
-    } else {
+    };
+
+    const reconcileDelta = async () => {
       // Verified fast path (trustMarker === true) or fresh full rebuild (didFullRebuild === true)
       const desiredKeys = new Set();
       for (const ep of activeEpisodes) desiredKeys.add(`ep:${ep.id}`);
@@ -1052,30 +1098,9 @@ export class TriviumMemoryGraph {
           missingChunks.push(c);
         }
       }
-    }
+    };
 
-    // Warm no-op fast return: commit marker matched & zero deletions/metadata updates/insertions -> zero redundant links/rebuilds!
-    if (trustMarker && !deletedAny && !updatedMetaAny && missingEpisodes.length === 0 && missingFacts.length === 0 && missingChunks.length === 0) {
-      ledger.indexMeta.dirty = false;
-      ledger.indexMeta.rebuild = false;
-      ledger.indexMeta.schemaVer = 2;
-      ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
-      return db;
-    }
-
-    // Invalidate previous commit marker before mutating DB so partial crashes trigger safe scan-and-reuse verification next time
-    if (ledger.indexMeta.commitId) {
-      await invalidateCommitMarker();
-    }
-
-    const batchSize = Math.max(1, Math.floor(Number(options.batchSize) || 32));
-    const totalToEmbed = (useVec && embedTextsFn)
-      ? (missingEpisodes.length + missingFacts.length + (embedRawChunks ? missingChunks.length : 0))
-      : 0;
-    let embeddedDone = 0;
-    if (totalToEmbed > 0) {
-      options.onProgress?.({ done: 0, total: totalToEmbed });
-    }
+    const batchSize = Math.min(32, Math.max(1, Math.floor(Number(options.batchSize) || 32)));
 
     const embedBatchChecked = async (texts) => {
       let vectors;
@@ -1096,7 +1121,89 @@ export class TriviumMemoryGraph {
       return vectors;
     };
 
+    const cachePendingVector = (cacheKey, vec) => {
+      if (this.pendingVectorCache.size >= 128 && !this.pendingVectorCache.has(cacheKey)) {
+        const oldest = this.pendingVectorCache.keys().next().value;
+        if (oldest !== undefined) this.pendingVectorCache.delete(oldest);
+      }
+      this.pendingVectorCache.set(cacheKey, vec);
+    };
+
+    const writeRecords = async (records, buildPayload, embedText, reindex, advance) => {
+      for (let start = 0; start < records.length; start += batchSize) {
+        options.signal?.throwIfAborted();
+        const batch = records.slice(start, start + batchSize);
+        const payloads = batch.map(buildPayload);
+        const metaItems = batch.map((record, i) => {
+          const { kind } = payloads[i];
+          if (kind === 'episode') return { kind, key: `ep:${record.id}`, fp: this.episodeCompositeFp(record) };
+          if (kind === 'fact') return { kind, key: `fact:${record.id}`, fp: this.factCompositeFp(record) };
+          return { kind, key: record.key, fp: this.chunkCompositeFp(record, embedRawChunks) };
+        });
+
+        let vectors;
+        const batchCacheKeys = [];
+        if (embedText) {
+          vectors = new Array(batch.length);
+          const uncachedIdx = [];
+          const uncachedTexts = [];
+          for (let i = 0; i < batch.length; i++) {
+            const text = embedText(batch[i]);
+            const cacheKey = `${ledger.indexMeta.namespace || db.namespace || stableId}|${metaItems[i].key}|${fnv1aHex(text)}`;
+            batchCacheKeys[i] = cacheKey;
+            const cached = this.pendingVectorCache.get(cacheKey);
+            if (Array.isArray(cached) && cached.length === dim) {
+              vectors[i] = cached;
+            } else {
+              uncachedIdx.push(i);
+              uncachedTexts.push(text);
+            }
+          }
+          if (uncachedTexts.length) {
+            const fresh = await embedBatchChecked(uncachedTexts);
+            for (let j = 0; j < uncachedIdx.length; j++) {
+              const i = uncachedIdx[j];
+              vectors[i] = fresh[j];
+              cachePendingVector(batchCacheKeys[i], fresh[j]);
+            }
+          }
+        } else {
+          vectors = new Array(batch.length).fill(this.zeroOrUnitVector(dim));
+        }
+
+        // Record the entire paid batch before observing cancellation, even on older hosts.
+        let ids;
+        if (typeof db.batchInsert === 'function') {
+          ids = await db.batchInsert(vectors, payloads);
+          if (!Array.isArray(ids) || ids.length !== batch.length || !ids.every(Number.isSafeInteger)) {
+            throw new Error('Unexpected database batchInsert response');
+          }
+          for (const cacheKey of batchCacheKeys) if (cacheKey) this.pendingVectorCache.delete(cacheKey);
+        } else {
+          ids = [];
+          for (let i = 0; i < batch.length; i++) {
+            ids.push(await db.insert(vectors[i], payloads[i]));
+            if (batchCacheKeys[i]) this.pendingVectorCache.delete(batchCacheKeys[i]);
+          }
+        }
+        for (let i = 0; i < batch.length; i++) {
+          const { kind, key } = metaItems[i];
+          ledger.indexMeta.nodeMap[key] = ids[i];
+          if (kind === 'episode') insertedEpisodeIds.add(batch[i].id);
+          else if (kind === 'fact') insertedFactIds.add(batch[i].id);
+          else insertedChunkKeys.add(batch[i].key);
+        }
+        // Stamp fingerprint only after aux text/keyword/entity indexing completes so resume never duplicates keywords.
+        await runBounded(ids, async (id, i) => {
+          await reindex(id, batch[i]);
+          fingerprints[metaItems[i].key] = metaItems[i].fp;
+        });
+        advance(batch.length);
+      }
+    };
+
     const finalizeEdgesAndTextIndex = async () => {
+      const edges = [];
       // Link causal episode edges
       for (const ep of activeEpisodes) {
         const epNodeId = ledger.indexMeta.nodeMap[`ep:${ep.id}`];
@@ -1104,8 +1211,7 @@ export class TriviumMemoryGraph {
           if (trustMarker && !insertedEpisodeIds.has(ep.id) && !insertedEpisodeIds.has(causeId)) continue;
           const causeNodeId = ledger.indexMeta.nodeMap[`ep:${causeId}`];
           if (Number.isInteger(epNodeId) && Number.isInteger(causeNodeId)) {
-            await db.link(epNodeId, causeNodeId, 'caused_by', 0.9);
-            await db.link(causeNodeId, epNodeId, 'leads_to', 0.85);
+            edges.push([epNodeId, causeNodeId, 'caused_by', 0.9, 'leads_to', 0.85]);
           }
         }
       }
@@ -1117,8 +1223,7 @@ export class TriviumMemoryGraph {
         const id = ledger.indexMeta.nodeMap[`fact:${f.id}`];
         const previousId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
         if (Number.isSafeInteger(id) && Number.isSafeInteger(previousId)) {
-          await db.link(id, previousId, 'evolved_from', 0.9);
-          await db.link(previousId, id, 'evolved_into', 0.9);
+          edges.push([id, previousId, 'evolved_from', 0.9, 'evolved_into', 0.9]);
         }
       }
 
@@ -1132,7 +1237,7 @@ export class TriviumMemoryGraph {
           if (!Number.isInteger(turn)) continue;
           let bucket = chunksByTurn.get(turn);
           if (!bucket) chunksByTurn.set(turn, bucket = []);
-          bucket.push({ key, id, turn });
+          bucket.push({ key, id });
         }
 
         for (const ep of activeEpisodes) {
@@ -1146,185 +1251,100 @@ export class TriviumMemoryGraph {
             if (!bucket) continue;
             for (const c of bucket) {
               if (trustMarker && !epIsNew && !insertedChunkKeys.has(c.key)) continue;
-              await db.link(epNodeId, c.id, 'evidenced_by', 0.8);
-              await db.link(c.id, epNodeId, 'in_episode', 0.8);
+              edges.push([epNodeId, c.id, 'evidenced_by', 0.8, 'in_episode', 0.8]);
             }
           }
         }
       }
 
-      if (indexedAnyText || deletedAny || didFullRebuild || ledger.indexMeta.rebuild) {
+      const advance = startProgress('正在为图谱建边并构建全文索引', edges.length + 1);
+      await runBounded(edges, async ([from, to, forward, weight, reverse, reverseWeight]) => {
+        await db.link(from, to, forward, weight);
+        await db.link(to, from, reverse, reverseWeight);
+      }, advance);
+      if (indexedAnyText || deletedAny || didFullRebuild || ledger.indexMeta.rebuild || !trustMarker) {
         await db.buildTextIndex();
       } else {
         await db.flush();
       }
+      options.signal?.throwIfAborted();
+      return advance;
     };
 
     try {
-      for (let start = 0; start < missingEpisodes.length; start += batchSize) {
-        options.signal?.throwIfAborted();
-        const slice = missingEpisodes.slice(start, start + batchSize);
-        const epVectors = (useVec && embedTextsFn)
-          ? await embedBatchChecked(slice.map((ep) => this.episodeIndexText(ep)))
-          : null;
+      if (!didFullRebuild && !trustMarker) await reconcileSnapshot();
+      else await reconcileDelta();
+      options.signal?.throwIfAborted();
 
-        for (let i = 0; i < slice.length; i++) {
-          const ep = slice[i];
-          const vec = (epVectors && Array.isArray(epVectors[i]) && epVectors[i].length === dim)
-            ? epVectors[i]
-            : this.zeroOrUnitVector(dim);
-          const id = await db.insert(vec, this.buildEpisodePayload(ep));
-          ledger.indexMeta.nodeMap[`ep:${ep.id}`] = id;
-          fingerprints[`ep:${ep.id}`] = this.episodeCompositeFp(ep);
-          insertedEpisodeIds.add(ep.id);
-
-          await db.indexText(id, this.episodeIndexText(ep));
-          for (const ent of ep.entities || []) {
-            await db.indexKeyword(id, ent);
-            const entNodeId = await this.ensureEntityNode(db, ledger, ent, dim);
-            if (entNodeId !== null) {
-              const weight = ep.importance === 'milestone' ? 1.0 : (ep.importance === 'high' ? 0.85 : 0.7);
-              await db.link(entNodeId, id, 'participated', weight);
-              await db.link(id, entNodeId, 'mentions', weight);
-            }
-          }
-          for (const c of ep.concepts || []) {
-            await db.indexKeyword(id, c);
-          }
-          indexedAnyText = true;
-        }
-        if (totalToEmbed > 0) {
-          embeddedDone += slice.length;
-          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
-        }
+      // Verified warm sync: no redundant links, index builds or writes.
+      if (trustMarker && !deletedAny && !updatedMetaAny && !missingEpisodes.length && !missingFacts.length && !missingChunks.length) {
+        ledger.indexMeta.dirty = false;
+        ledger.indexMeta.rebuild = false;
+        ledger.indexMeta.schemaVer = 2;
+        ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
+        return db;
       }
+      if (ledger.indexMeta.commitId) await invalidateCommitMarker();
 
-      for (let start = 0; start < missingFacts.length; start += batchSize) {
-        options.signal?.throwIfAborted();
-        const slice = missingFacts.slice(start, start + batchSize);
-        const factVectors = (useVec && embedTextsFn)
-          ? await embedBatchChecked(slice.map((f) => this.factIndexText(f)))
-          : null;
+      const embed = useVec && embedTextsFn;
+      const embedChunks = embed && embedRawChunks;
+      const advance = startProgress(embed ? '正在生成向量' : '正在写入本地纪事与事实',
+        missingEpisodes.length + missingFacts.length + (embedChunks ? missingChunks.length : 0));
+      await writeRecords(missingEpisodes, ep => this.buildEpisodePayload(ep),
+        embed && (ep => this.episodeIndexText(ep)), reindexEpisodeAux, advance);
+      await writeRecords(missingFacts, f => this.buildFactPayload(f),
+        embed && (f => this.factIndexText(f)), reindexFactAux, advance);
+      options.signal?.throwIfAborted();
+      await writeRecords(missingChunks, c => this.buildChunkPayload(c, embedRawChunks),
+        embedChunks && (c => `${c.speaker}: ${c.text}`), reindexChunkAux,
+        embedChunks ? advance : startProgress('正在写入本地原文切片', missingChunks.length));
+      options.signal?.throwIfAborted();
+      const finalizeAdvance = await finalizeEdgesAndTextIndex();
 
-        for (let i = 0; i < slice.length; i++) {
-          const f = slice[i];
-          const vec = (factVectors && Array.isArray(factVectors[i]) && factVectors[i].length === dim)
-            ? factVectors[i]
-            : this.zeroOrUnitVector(dim);
-          const id = await db.insert(vec, this.buildFactPayload(f));
-          ledger.indexMeta.nodeMap[`fact:${f.id}`] = id;
-          insertedFactIds.add(f.id);
-          fingerprints[`fact:${f.id}`] = this.factCompositeFp(f);
+      const unloadedChunkFps = rawChunks !== null && hasChat
+        ? Object.entries(fingerprints).filter(([k]) => isUnloadedChunkKey(k))
+        : [];
+      const preservedChunkFps = rawChunks === null
+        ? Object.entries(fingerprints).filter(([k]) => k.startsWith('chk:'))
+        : [...unloadedChunkFps, ...rawChunks.map((c) => [c.key, this.chunkCompositeFp(c, embedRawChunks)])];
 
-          await db.indexText(id, this.factIndexText(f));
-          await db.indexKeyword(id, f.subject);
-          const subjId = await this.ensureEntityNode(db, ledger, f.subject, dim);
-          if (subjId !== null) {
-            await db.link(subjId, id, 'has_fact', 0.85);
-            await db.link(id, subjId, 'about_entity', 0.85);
-          }
-          if (f.target) {
-            await db.indexKeyword(id, f.target);
-            const targetId = await this.ensureEntityNode(db, ledger, f.target, dim);
-            if (targetId !== null) {
-              await db.link(targetId, id, 'has_fact', 0.8);
-              if (subjId !== null && subjId !== targetId) {
-                await db.link(subjId, targetId, 'relation', 0.85);
-                await db.link(targetId, subjId, 'relation', 0.85);
-              }
-            }
-          }
-          if (f.evolvedFrom) {
-            const prevNodeId = ledger.indexMeta.nodeMap[`fact:${f.evolvedFrom}`];
-            if (Number.isInteger(prevNodeId)) {
-              await db.link(id, prevNodeId, 'evolved_from', 0.9);
-              await db.link(prevNodeId, id, 'evolved_into', 0.9);
-            }
-          }
-          indexedAnyText = true;
-        }
-        if (totalToEmbed > 0) {
-          embeddedDone += slice.length;
-          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
-        }
-      }
+      ledger.indexMeta.fingerprints = Object.fromEntries([
+        ...preservedChunkFps,
+        ...activeEpisodes.map((ep) => [`ep:${ep.id}`, this.episodeCompositeFp(ep)]),
+        ...activeFacts.map((f) => [`fact:${f.id}`, this.factCompositeFp(f)]),
+      ]);
 
-      for (let start = 0; start < missingChunks.length; start += batchSize) {
-        options.signal?.throwIfAborted();
-        const slice = missingChunks.slice(start, start + batchSize);
-        // Default: L1 raw chunks use zero-cost BM25 + inverted IDF + evidence edges; only call Embedding API if embedRawChunks is explicitly enabled!
-        const chunkVectors = (embedRawChunks && embedTextsFn)
-          ? await embedBatchChecked(slice.map((c) => `${c.speaker}: ${c.text}`))
-          : null;
+      // Publish verified commit marker ONLY after all nodes, edges, and text index succeeded
+      const nextCommitId = fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${activeEpisodes.length}:${activeFacts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
+      const metaNodeId = await db.insert(this.zeroOrUnitVector(dim), {
+        kind: 'meta',
+        commitId: nextCommitId,
+      });
+      ledger.indexMeta.nodeMap[META_KEY] = metaNodeId;
+      ledger.indexMeta.commitId = nextCommitId;
+      await db.flush();
 
-        for (let i = 0; i < slice.length; i++) {
-          const c = slice[i];
-          const vec = (chunkVectors && Array.isArray(chunkVectors[i]) && chunkVectors[i].length === dim)
-            ? chunkVectors[i]
-            : this.zeroOrUnitVector(dim);
-          const id = await db.insert(vec, this.buildChunkPayload(c, embedRawChunks));
-          ledger.indexMeta.nodeMap[c.key] = id;
-          fingerprints[c.key] = this.chunkCompositeFp(c, embedRawChunks);
-          insertedChunkKeys.add(c.key);
-          await db.indexText(id, `${c.speaker} ${c.text}`);
-          await db.indexKeyword(id, c.speaker);
-
-          const speakerNodeId = await this.ensureEntityNode(db, ledger, c.speaker, dim);
-          if (speakerNodeId !== null) {
-            await db.link(speakerNodeId, id, 'spoke_in', 0.65);
-            await db.link(id, speakerNodeId, 'speaker', 0.65);
-          }
-          indexedAnyText = true;
-        }
-        if (embedRawChunks && totalToEmbed > 0) {
-          embeddedDone += slice.length;
-          options.onProgress?.({ done: embeddedDone, total: totalToEmbed });
-        }
-      }
-
-      await finalizeEdgesAndTextIndex();
-    } catch (err) {
-      if (err?.isEmbedFailure || options.signal?.aborted) {
+      ledger.indexMeta.rebuild = false;
+      ledger.indexMeta.dirty = false;
+      ledger.indexMeta.schemaVer = 2;
+      ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
+      finalizeAdvance(1);
+      return db;
+    } catch (reason) {
+      const err = reason instanceof Error ? reason : new Error(String(reason));
+      if (err.isEmbedFailure || options.signal?.aborted || err.name === 'AbortError' || useVec) {
         // Persist completed batches cleanly so incremental repair/cancel never re-bills already embedded records!
         ledger.indexMeta.dirty = true;
         ledger.indexMeta.rebuild = false;
         ledger.indexMeta.schemaVer = 2;
         ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
-        try { await finalizeEdgesAndTextIndex(); } catch { /* ignore finalize error on abort */ }
+        ledger.indexMeta.commitId = '';
+        try { await db.flush(); } catch { /* preserve the original error */ }
         err.partialIndexMeta = ledger.indexMeta;
         err.partialDb = db;
       }
       throw err;
     }
-
-    const unloadedChunkFps = rawChunks !== null && hasChat
-      ? Object.entries(fingerprints).filter(([k]) => isUnloadedChunkKey(k))
-      : [];
-    const preservedChunkFps = rawChunks === null
-      ? Object.entries(fingerprints).filter(([k]) => k.startsWith('chk:'))
-      : [...unloadedChunkFps, ...rawChunks.map((c) => [c.key, this.chunkCompositeFp(c, embedRawChunks)])];
-
-    ledger.indexMeta.fingerprints = Object.fromEntries([
-      ...preservedChunkFps,
-      ...activeEpisodes.map((ep) => [`ep:${ep.id}`, this.episodeCompositeFp(ep)]),
-      ...activeFacts.map((f) => [`fact:${f.id}`, this.factCompositeFp(f)]),
-    ]);
-
-    // Publish verified commit marker ONLY after all nodes, edges, and text index succeeded
-    const nextCommitId = fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${activeEpisodes.length}:${activeFacts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
-    const metaNodeId = await db.insert(this.zeroOrUnitVector(dim), {
-      kind: 'meta',
-      commitId: nextCommitId,
-    });
-    ledger.indexMeta.nodeMap[META_KEY] = metaNodeId;
-    ledger.indexMeta.commitId = nextCommitId;
-    await db.flush();
-
-    ledger.indexMeta.rebuild = false;
-    ledger.indexMeta.dirty = false;
-    ledger.indexMeta.schemaVer = 2;
-    ledger.indexMeta.aliasesFingerprint = aliasesFingerprint;
-    return db;
   }
 
   async inspectDatabase(stableId, ledger, embeddingConfig, { sampleLimit = 25 } = {}) {

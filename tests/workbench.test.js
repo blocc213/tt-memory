@@ -172,16 +172,20 @@ test('rescue stays locked across real controller progress renders and allows can
   c.graph = {
     getIntegritySummary: () => ({ episodes: counts, facts: counts, chunks: counts, adoptableFloorCount: 1, validDims: true }),
     async syncLedgerToDb(_sid, _ledger, _config, _embed, { onProgress, signal }) {
-      onProgress({ done: 0, total: 2 });
-      started();
+      onProgress({ done: 0, total: 651 });
+      started(onProgress);
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
       signal.throwIfAborted();
     },
   };
   const { ui, click, container } = toolsFixture(c, true);
   c.ui = ui;
-  ui.overlay = { style: {}, querySelector: () => null };
+  const banner = { style: {} };
+  ui.overlay = { style: {}, querySelector: selector => selector === '#ttm-status-banner' ? banner : null };
+  ui.setStatus('上一次接管失败');
   const pending = click('#ttm-vec-adopt');
+  assert.equal(ui.statusMessage, '');
+  assert.equal(banner.style.display, 'none');
   await click('#ttm-vec-adopt');
   assert.equal(saves, 1);
   assert.match(container.innerHTML, /id="ttm-reset-ledger" disabled/);
@@ -191,11 +195,33 @@ test('rescue stays locked across real controller progress renders and allows can
   const changeMode = c.mutateAndPersistLedger(cand => { cand.mode = 'rpg'; });
   await new Promise(setImmediate);
   assert.equal(c.chatHandle.store.saved, undefined);
+  ui.setStatus('上一次同步已停止');
   release();
   await changeMode;
   assert.equal(c.chatHandle.store.saved.mode, 'rpg');
   assert.equal(chat[0].tt_memory_adopted, true);
-  await progress;
+  const report = await progress;
+  assert.equal(ui.statusMessage, '');
+  assert.equal(banner.style.display, 'none');
+  assert.match(c.vectorSyncState.text, /生成向量.*0\/651.*0%/);
+  const labels = ['ttm-vec-prog-text', 'ttm-vec-integrity', 'ttm-vec-summary'];
+  const elements = new Map();
+  for (const id of labels) {
+    const label = container.innerHTML.match(new RegExp(`id="${id}"[^>]*>([^<]*)`));
+    assert.equal(label?.[1], c.vectorSyncState.text);
+    elements.set(`#${id}`, { textContent: label[1] });
+  }
+  const fill = { style: { width: '0%' } };
+  elements.set('#ttm-vec-prog-fill', fill);
+  elements.set('#ttm-status-banner', banner);
+  ui.overlay.querySelector = selector => elements.get(selector);
+  for (const [stage, done, total, pct] of [[undefined, 651, 651, 100], ['正在写入本地原文切片', 32, 64, 50], ['图谱建边与全文索引', 650, 651, 99]]) {
+    report({ stage, done, total });
+    assert.equal(fill.style.width, `${pct}%`);
+    for (const id of labels) {
+      assert.equal(elements.get(`#${id}`).textContent, `${stage || '正在生成向量'} ${done}/${total} (${pct}%)`);
+    }
+  }
   assert.match(container.innerHTML, /id="ttm-vec-progress"/);
   assert.match(container.innerHTML, /id="ttm-vec-cancel"/);
   assert.match(container.innerHTML, /id="ttm-vec-adopt" disabled/);
