@@ -6,6 +6,8 @@ import { hasUnloadedFloorInRange, isAdoptableHidden, isEpisodeManuallyHidden, is
 import {
   mergeGlobalSettings,
   normalizeLedger,
+  perspectiveKey,
+  perspectiveLabel,
   resolveCanonicalName,
 } from '../core/state.js';
 
@@ -429,6 +431,7 @@ export class TriviumMemoryGraph {
       fact.target || '',
       fact.object,
       fact.trend || '',
+      perspectiveLabel(fact),
     ].filter(Boolean).join(' ');
   }
 
@@ -449,6 +452,11 @@ export class TriviumMemoryGraph {
   }
 
   factMetaFp(f) {
+    // v2.0.2 hashed the exact property order, without either default field.
+    if ((!f.epistemic || f.epistemic === 'fact') && !f.knownBy?.length) {
+      const { epistemic, knownBy, ...legacy } = f;
+      return fnv1aHex(JSON.stringify(legacy));
+    }
     return fnv1aHex(JSON.stringify(f));
   }
 
@@ -514,6 +522,8 @@ export class TriviumMemoryGraph {
       supersededBy: f.supersededBy,
       evolvedFrom: f.evolvedFrom,
       pinned: Boolean(f.pinned),
+      ...((f.epistemic && f.epistemic !== 'fact') || f.knownBy?.length
+        ? { epistemic: f.epistemic || 'fact', knownBy: f.knownBy || [] } : {}),
     };
   }
 
@@ -548,6 +558,7 @@ export class TriviumMemoryGraph {
     if (!p || p.kind !== 'fact' || p.factId !== f.id) return false;
     if (Array.isArray(node.vector) && node.vector.length !== dim) return false;
     return p.subject === f.subject
+      && perspectiveKey(p) === perspectiveKey(f)
       && typeof p.predicate === 'string' && p.predicate.trim() === f.predicate.trim()
       && p.object === f.object
       && (p.target || null) === (f.target || null)
@@ -655,6 +666,7 @@ export class TriviumMemoryGraph {
     const META_KEY = '_ttm_meta';
     let trustMarker = false;
     let verifiedMetaId = null;
+    let scannedMarker = null;
     if (!needsFullRebuild && !ledger.indexMeta.rebuild && ledger.indexMeta.commitId) {
       const existingMetaId = ledger.indexMeta.nodeMap[META_KEY];
       if (Number.isSafeInteger(existingMetaId)) {
@@ -842,6 +854,7 @@ export class TriviumMemoryGraph {
         }
       }
 
+      const previousMap = ledger.indexMeta.nodeMap;
       const dbByBizKey = new Map();
       const duplicateOrStaleIds = [];
       for (const n of scannedNodes) {
@@ -852,7 +865,8 @@ export class TriviumMemoryGraph {
         else if (p.kind === 'raw_chunk' && p.chunkKey) bizKey = p.chunkKey;
         else if (p.kind === 'entity' && p.name) bizKey = `entity:${p.name}`;
         else if (p.kind === 'meta') {
-          duplicateOrStaleIds.push(n.id);
+          if (!ledger.indexMeta.commitId && n.id === ledger.indexMeta.nodeMap[META_KEY] && p.commitId) scannedMarker = n;
+          else duplicateOrStaleIds.push(n.id);
           continue;
         }
         if (!bizKey) continue;
@@ -978,7 +992,14 @@ export class TriviumMemoryGraph {
         }
       }
 
-      // Delete every confirmed stale, duplicate, meta, or orphan managed node
+      // A missing ledger commit ID still requires a full scan. Reuse its marker only for a verified no-op.
+      if (scannedMarker && (duplicateOrStaleIds.length || indexedAnyText || updatedMetaAny || deletedAny
+        || missingEpisodes.length || missingFacts.length || missingChunks.length || keptIds.size !== dbByBizKey.size
+        || Object.keys(previousMap).length !== keptIds.size + 1
+        || Object.keys(rebuiltNodeMap).some(key => previousMap[key] !== rebuiltNodeMap[key]))) {
+        duplicateOrStaleIds.push(scannedMarker.id);
+        scannedMarker = null;
+      }
       const toDelete = new Set(duplicateOrStaleIds);
       for (const [k, n] of dbByBizKey.entries()) {
         if (keptIds.has(n.id)) continue;
@@ -1315,8 +1336,8 @@ export class TriviumMemoryGraph {
       ]);
 
       // Publish verified commit marker ONLY after all nodes, edges, and text index succeeded
-      const nextCommitId = fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${activeEpisodes.length}:${activeFacts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
-      const metaNodeId = await db.insert(this.zeroOrUnitVector(dim), {
+      const nextCommitId = scannedMarker?.payload.commitId ?? fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${activeEpisodes.length}:${activeFacts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
+      const metaNodeId = scannedMarker?.id ?? await db.insert(this.zeroOrUnitVector(dim), {
         kind: 'meta',
         commitId: nextCommitId,
       });

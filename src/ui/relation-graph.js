@@ -1,9 +1,6 @@
-// Ultra-minimalist Obsidian Orbital Dot Graph for TT-Memory ("岁时记").
-// Focuses calmly on the selected character + direct connections (sky-blue dots, whisper-thin lines,
-// two-color directional midpoint arrows, zero text clutter on edges), with unconnected characters
-// arranged cleanly on a quiet outer ring.
+// Focus orbit: one edge per pair, with direction relative to the highlighted person.
 
-import { getActiveFactsAtTurn, resolveCanonicalName } from '../core/state.js';
+import { getActiveFactsAtTurn, perspectiveLabel, resolveCanonicalName } from '../core/state.js';
 
 export function buildGraphData(ledger, protagonistName = '', currentTurn = Infinity) {
   const nodeMap = new Map();
@@ -30,12 +27,15 @@ export function buildGraphData(ledger, protagonistName = '', currentTurn = Infin
   for (const name of Object.keys(ledger.dossiers || {})) ensureNode(name);
   for (const p of ledger.scene?.presentRoster || []) ensureNode(p?.name);
 
-  const activeRelations = getActiveFactsAtTurn(ledger, currentTurn)
-    .filter((f) => f.isRelation && f.subject && f.target);
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn);
 
   // Pairwise edge aggregation preserving exact directional relations (A->B and B->A)
   const pairMap = new Map();
-  for (const rel of activeRelations) {
+  for (const rel of activeFacts) {
+    if (!rel.isRelation || !rel.target) {
+      ensureNode(rel.subject);
+      continue;
+    }
     const srcNode = ensureNode(rel.subject);
     const dstNode = ensureNode(rel.target);
     if (!srcNode || !dstNode || srcNode.id === dstNode.id) continue;
@@ -72,13 +72,6 @@ export function buildGraphData(ledger, protagonistName = '', currentTurn = Infin
   };
 }
 
-/**
- * Lays out nodes calmly around the focused character:
- * - Focused node sits slightly left of center `(0.46w, 0.5h)` so right-side labels breathe
- * - Directly connected neighbors sit on an inner ring (`min(w, h) * 0.25`)
- * - Unconnected characters float quietly on a spacious outer ring (`min(w, h) * 0.43`)
- * Grows SVG height smoothly if outer ring is crowded so labels never overlap.
- */
 function layoutFocusOrbit(nodes, edges, focusId, width) {
   const neighborIds = new Set();
   for (const e of edges) {
@@ -90,18 +83,18 @@ function layoutFocusOrbit(nodes, edges, focusId, width) {
   const linked = nodes.filter((n) => n.id !== focusNode.id && neighborIds.has(n.id));
   const outer = nodes.filter((n) => n.id !== focusNode.id && !neighborIds.has(n.id));
 
-  const cx = width * 0.48;
-  const maxRx = Math.max(84, width * 0.42 - 40);
-  const innerRx = Math.min(maxRx * 0.62, Math.max(66, width * 0.22));
-  const innerRy = Math.max(70, Math.min(115, innerRx));
-  const innerCap = Math.max(4, Math.floor((2 * Math.PI * Math.min(innerRx, innerRy)) / 54));
+  const cx = width / 2;
+  const maxRx = cx - 50;
+  const innerRx = Math.min(maxRx, Math.max(132, width * 0.27));
+  const innerRy = Math.min(158, innerRx);
+  const innerCap = Math.floor((2 * Math.PI * innerRy) / 102);
   const linkedRing = linked.slice(0, innerCap);
   const linkedOverflow = linked.slice(innerCap);
 
   // Place outer + overflow nodes on a roomy outer ring; if still crowded, spill into clean lower rows
-  const outerRx = Math.min(maxRx, Math.max(innerRx + 58, width * 0.38));
-  const outerRy = Math.max(innerRy + 62, outerRx * 0.92);
-  const outerCap = Math.max(6, Math.floor((2 * Math.PI * Math.min(outerRx, outerRy)) / 62));
+  const outerRx = maxRx;
+  const outerRy = innerRy + 98;
+  const outerCap = outerRx - innerRx < 96 ? 0 : Math.floor((2 * Math.PI * Math.min(outerRx, outerRy)) / 106);
   const ring2Pool = [...linkedOverflow, ...outer];
   const outerRing = ring2Pool.slice(0, outerCap);
   const overflowRows = ring2Pool.slice(outerCap);
@@ -118,14 +111,14 @@ function layoutFocusOrbit(nodes, edges, focusId, width) {
 
   linkedRing.forEach((n, i) => {
     const theta = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, linkedRing.length) + (linkedRing.length === 3 ? Math.PI / 6 : 0);
-    n.x = Math.max(48, Math.min(width - 74, cx + innerRx * Math.cos(theta)));
+    n.x = cx + innerRx * Math.cos(theta);
     n.y = Math.max(34, Math.min(orbitHeight - 34, cy + innerRy * Math.sin(theta)));
   });
 
   const halfStep = outerRing.length > 0 ? Math.PI / outerRing.length : 0;
   outerRing.forEach((n, i) => {
     const theta = -Math.PI / 2 + halfStep + (2 * Math.PI * i) / Math.max(1, outerRing.length);
-    n.x = Math.max(54, Math.min(width - 74, cx + outerRx * Math.cos(theta)));
+    n.x = cx + outerRx * Math.cos(theta);
     n.y = Math.max(28, Math.min(orbitHeight - 28, cy + outerRy * Math.sin(theta)));
   });
 
@@ -137,7 +130,7 @@ function layoutFocusOrbit(nodes, edges, focusId, width) {
       const row = overflowRows.slice(i, i + cols);
       const step = (width - 110) / Math.max(1, row.length - 1);
       row.forEach((n, idx) => {
-        n.x = row.length === 1 ? cx : Math.round(42 + idx * step);
+        n.x = row.length === 1 ? cx : Math.round(55 + idx * step);
         n.y = bandY;
       });
       bandY += 54;
@@ -145,12 +138,10 @@ function layoutFocusOrbit(nodes, edges, focusId, width) {
     totalHeight = bandY + 12;
   }
 
-  return { height: totalHeight, focusNode, neighborIds };
+  return totalHeight;
 }
 
-export function renderRelationGraphSvg(container, ledger, {
-  protagonistName = '',
-  currentTurn = Infinity,
+export function renderRelationGraphSvg(container, { nodes, edges }, {
   selectedPersonName = '',
   selectedKey = '',
   onSelect = () => {},
@@ -161,7 +152,6 @@ export function renderRelationGraphSvg(container, ledger, {
     container._ttmGraphResizeObserver = null;
   }
   container.innerHTML = '';
-  const { nodes, edges } = buildGraphData(ledger, protagonistName, currentTurn);
 
   if (nodes.length === 0) {
     const empty = document.createElement('div');
@@ -177,16 +167,22 @@ export function renderRelationGraphSvg(container, ledger, {
       ? selectedKey.slice(5)
       : nodes[0].id);
 
-  let width = Math.max(280, Math.floor(container.clientWidth || 560));
-  let layout = layoutFocusOrbit(nodes, edges, focusId, width);
-  let height = layout.height;
+  let width = Math.max(360, Math.floor(container.clientWidth || 560));
+  let height = layoutFocusOrbit(nodes, edges, focusId, width);
+  let zoom = 1;
+  let hoverId = '';
   const byId = new Map(nodes.map((n) => [n.id, n]));
 
   const NS = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(NS, 'svg');
-  svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+  function sizeGraph() {
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    const scale = zoom * Math.min(1, (container.clientWidth || width) / width);
+    svg.style.width = `${width * scale}px`;
+    svg.style.height = `${height * scale}px`;
+  }
   svg.setAttribute('class', 'ttm-graph-svg');
-  svg.style.height = `${height}px`;
+  sizeGraph();
 
   const edgeLayer = document.createElementNS(NS, 'g');
   const nodeLayer = document.createElementNS(NS, 'g');
@@ -196,7 +192,7 @@ export function renderRelationGraphSvg(container, ledger, {
   let activeGraphPointerId = null;
   let rafId = 0;
 
-  // Build edges (whisper-thin straight lines + tiny midpoint directional arrows, zero text clutter)
+  // SVG text is always assigned via textContent, never parsed as markup.
   const edgeEntries = edges.map((edge) => {
     const key = `edge:${edge.key}`;
     const g = document.createElementNS(NS, 'g');
@@ -221,6 +217,14 @@ export function renderRelationGraphSvg(container, ledger, {
     arrow2.setAttribute('d', 'M-4,-3.1 L4.2,0 L-4,3.1 Z');
     arrow2.setAttribute('class', 'ttm-g-arrow');
     arrow2.style.display = 'none';
+    const label = document.createElementNS(NS, 'text');
+    label.setAttribute('class', 'ttm-g-relation');
+    const rel = edge.relations[0];
+    const scope = rel.epistemic === 'secret' ? '秘辛' : rel.epistemic === 'belief' ? '看法' : rel.epistemic === 'rumor' ? '传闻' : '';
+    const summary = String(scope || rel.trend || (['态度', '关系'].includes(rel.predicate) ? rel.object : rel.predicate) || rel.object || '关系');
+    label.textContent = summary.length > 5 ? `${summary.slice(0, 4)}…` : summary;
+    const title = document.createElementNS(NS, 'title');
+    title.textContent = edge.relations.map(r => `${perspectiveLabel(r)}${r.subject} → ${r.target}：${r.object}`).join('\n');
 
     const selectEdgeTarget = () => {
       // Clicking a connected edge focuses the other person on that bond for seamless exploration
@@ -240,12 +244,11 @@ export function renderRelationGraphSvg(container, ledger, {
       }
     });
 
-    g.append(line, hitLine, arrow1, arrow2);
+    g.append(title, line, hitLine, arrow1, arrow2, label);
     edgeLayer.appendChild(g);
-    return { edge, key, g, line, hitLine, arrow1, arrow2 };
+    return { edge, g, line, hitLine, arrow1, arrow2, label };
   });
 
-  // Build clean matte dots + side labels (matching reference screenshot)
   const nodeEntries = nodes.map((node) => {
     const key = `node:${node.id}`;
     const g = document.createElementNS(NS, 'g');
@@ -256,22 +259,28 @@ export function renderRelationGraphSvg(container, ledger, {
     g.setAttribute('aria-pressed', 'false');
     g.setAttribute('aria-label', `人物档案：${node.label}`);
 
-    const hit = document.createElementNS(NS, 'circle');
-    hit.setAttribute('r', isCoarsePointer ? '22' : '18');
-    hit.setAttribute('fill', 'transparent');
-
-    const halo = document.createElementNS(NS, 'circle');
-    halo.setAttribute('class', 'halo');
-    halo.setAttribute('r', '16');
-    halo.style.display = 'none';
-
-    const dot = document.createElementNS(NS, 'circle');
-    dot.setAttribute('class', 'dot');
-    dot.setAttribute('r', '10');
-
+    const hit = document.createElementNS(NS, 'rect');
+    const capsule = document.createElementNS(NS, 'rect');
     const label = document.createElementNS(NS, 'text');
     label.setAttribute('class', 'ttm-g-label');
-    label.textContent = node.label.length > 8 ? `${node.label.slice(0, 8)}…` : node.label;
+    label.textContent = node.label.length > 5 ? `${node.label.slice(0, 4)}…` : node.label;
+    const half = Math.max(24, label.textContent.length * 7 + 10);
+    for (const rect of [hit, capsule]) {
+      const h = rect === hit ? 44 : 32;
+      rect.setAttribute('x', String(-half));
+      rect.setAttribute('y', String(-h / 2));
+      rect.setAttribute('width', String(half * 2));
+      rect.setAttribute('height', String(h));
+      rect.setAttribute('rx', String(h / 2));
+    }
+    hit.setAttribute('fill', 'transparent');
+    capsule.setAttribute('class', 'ttm-g-capsule');
+    g.addEventListener('pointerenter', ev => {
+      if (ev.pointerType === 'touch') return;
+      hoverId = node.id;
+      scheduleDraw();
+    });
+    g.addEventListener('pointerleave', () => { hoverId = ''; scheduleDraw(); });
 
     let downClientX = 0;
     let downClientY = 0;
@@ -347,7 +356,7 @@ export function renderRelationGraphSvg(container, ledger, {
         moved = true;
       }
       const pt = toSvgPoint(ev.clientX, ev.clientY);
-      node.x = Math.max(24, Math.min(width - 24, pt.x + grabOffsetX));
+      node.x = Math.max(half, Math.min(width - half, pt.x + grabOffsetX));
       node.y = Math.max(24, Math.min(height - 24, pt.y + grabOffsetY));
       node.userDragged = true;
       scheduleDraw();
@@ -361,29 +370,20 @@ export function renderRelationGraphSvg(container, ledger, {
     g.addEventListener('pointercancel', (ev) => endDrag(ev.pointerId));
     g.addEventListener('lostpointercapture', (ev) => endDrag(ev.pointerId));
 
-    g.append(hit, halo, dot, label);
+    g.append(hit, capsule, label);
     nodeLayer.appendChild(g);
-    return { node, key, g, halo, dot, label };
+    return { node, g, half };
   });
 
   function drawAll() {
+    const highlight = hoverId || focusId;
     const neighborIds = new Set();
-    for (const { edge } of edgeEntries) {
-      if (edge.a === focusId) neighborIds.add(edge.b);
-      else if (edge.b === focusId) neighborIds.add(edge.a);
-    }
-
-    // Update edges: show ONLY incident edges prominently with directional arrows (hide unrelated web clutter like reference screenshot!)
-    for (const entry of edgeEntries) {
-      const { edge, g, line, hitLine, arrow1, arrow2 } = entry;
+    const occupied = nodeEntries.map(({ node, half }) => ({ x: node.x, y: node.y, half, h: 18 }));
+    for (const { edge, g, line, hitLine, arrow1, arrow2, label } of edgeEntries) {
       const a = byId.get(edge.a);
       const b = byId.get(edge.b);
-      const isIncident = edge.a === focusId || edge.b === focusId;
-
-      if (!a || !b || !isIncident) {
-        g.style.display = 'none';
-        continue;
-      }
+      const isIncident = edge.a === highlight || edge.b === highlight;
+      g.classList.toggle('is-dim', !isIncident);
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy);
@@ -402,10 +402,26 @@ export function renderRelationGraphSvg(container, ledger, {
       hitLine.setAttribute('x2', b.x.toFixed(1));
       hitLine.setAttribute('y2', b.y.toFixed(1));
 
-      const hasOut = edge.relations.some((r) => r.subject === focusId);
-      const hasIn = edge.relations.some((r) => r.target === focusId);
-      const other = edge.a === focusId ? b : a;
-      const focus = byId.get(focusId);
+      label.style.display = 'none';
+      if (!isIncident) continue;
+      const hasOut = edge.relations.some(r => r.subject === highlight);
+      const hasIn = edge.relations.some(r => r.target === highlight);
+      const other = edge.a === highlight ? b : a;
+      neighborIds.add(other.id);
+      const focus = byId.get(highlight);
+      const half = label.textContent.length * 6 + 3;
+      // Try either side of the midpoint; crowded edges retain their full title and dossier.
+      for (const side of [1, -1]) {
+        const x = (a.x + b.x) / 2 + side * dy / dist * (half + 6);
+        const y = (a.y + b.y) / 2 - side * dx / dist * 17;
+        if (x < half || x + half > width || y < 10 || y + 10 > height) continue;
+        if (occupied.some(p => Math.abs(x - p.x) < half + p.half && Math.abs(y - p.y) < 10 + p.h)) continue;
+        occupied.push({ x, y, half, h: 10 });
+        label.setAttribute('x', String(x));
+        label.setAttribute('y', String(y));
+        label.style.display = '';
+        break;
+      }
       const fdx = other.x - focus.x;
       const fdy = other.y - focus.y;
       const outDeg = (Math.atan2(fdy, fdx) * 180) / Math.PI;
@@ -434,29 +450,11 @@ export function renderRelationGraphSvg(container, ledger, {
       }
     }
 
-    // Update nodes: selected = r12 + soft halo, connected = r11 sky-blue, outer = r10 matte gray
-    for (const { node, g, halo, dot, label } of nodeEntries) {
-      const isSelected = node.id === focusId;
-      const isLinked = !isSelected && neighborIds.has(node.id);
-      const r = isSelected ? 12 : (isLinked ? 11 : 10);
-
-      g.classList.toggle('is-selected', isSelected);
-      g.classList.toggle('is-linked', isLinked);
-      g.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    for (const { node, g } of nodeEntries) {
+      g.classList.toggle('is-selected', node.id === highlight);
+      g.classList.toggle('is-linked', neighborIds.has(node.id));
+      g.setAttribute('aria-pressed', String(node.id === focusId));
       g.setAttribute('transform', `translate(${node.x.toFixed(1)},${node.y.toFixed(1)})`);
-
-      dot.setAttribute('r', String(r));
-      halo.style.display = isSelected ? '' : 'none';
-      halo.setAttribute('r', String(r + 4));
-
-      // Measure label width to flip left before clipping or causing horizontal scroll on narrow screens
-      const lw = typeof label.getComputedTextLength === 'function'
-        ? (label.getComputedTextLength() || label.textContent.length * 12)
-        : label.textContent.length * 12;
-      const flipLeft = (node.x + r + 8 + lw > width - 6) && (node.x - r - 8 >= Math.min(lw, 48));
-      label.setAttribute('x', String(flipLeft ? -(r + 8) : (r + 8)));
-      label.setAttribute('y', '0');
-      label.setAttribute('text-anchor', flipLeft ? 'end' : 'start');
     }
   }
 
@@ -477,10 +475,8 @@ export function renderRelationGraphSvg(container, ledger, {
     focusId = nextId;
     if (relayout) {
       nodes.forEach((n) => { n.userDragged = false; });
-      layout = layoutFocusOrbit(nodes, edges, focusId, width);
-      height = layout.height;
-      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-      svg.style.height = `${height}px`;
+      height = layoutFocusOrbit(nodes, edges, focusId, width);
+      sizeGraph();
     }
     drawAll();
   }
@@ -490,24 +486,22 @@ export function renderRelationGraphSvg(container, ledger, {
 
   if (typeof ResizeObserver === 'function') {
     const ro = new ResizeObserver(() => {
-      const nextWidth = Math.max(280, Math.floor(container.clientWidth || 0));
-      if (!nextWidth || Math.abs(nextWidth - width) < 4) return;
+      const nextWidth = Math.max(360, Math.floor(container.clientWidth || 0));
+      if (Math.abs(nextWidth - width) < 4) { sizeGraph(); return; }
       const ratio = nextWidth / width;
       const savedDragged = new Map(
         nodes.filter((n) => n.userDragged).map((n) => [n.id, { x: n.x * ratio, y: n.y }]),
       );
       width = nextWidth;
-      layout = layoutFocusOrbit(nodes, edges, focusId, width);
-      height = layout.height;
+      height = layoutFocusOrbit(nodes, edges, focusId, width);
       for (const n of nodes) {
         const pos = savedDragged.get(n.id);
         if (pos) {
-          n.x = Math.max(24, Math.min(width - 24, pos.x));
+          n.x = Math.max(46, Math.min(width - 46, pos.x));
           n.y = Math.max(24, Math.min(height - 24, pos.y));
         }
       }
-      svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-      svg.style.height = `${height}px`;
+      sizeGraph();
       scheduleDraw();
     });
     ro.observe(container);
@@ -515,6 +509,21 @@ export function renderRelationGraphSvg(container, ledger, {
   }
 
   return {
+    zoom(delta) {
+      const previous = zoom;
+      zoom = Math.min(2.5, Math.max(0.75, zoom + delta));
+      const x = (container.scrollLeft + container.clientWidth / 2) * zoom / previous;
+      const y = (container.scrollTop + container.clientHeight / 2) * zoom / previous;
+      sizeGraph();
+      container.scrollLeft = x - container.clientWidth / 2;
+      container.scrollTop = y - container.clientHeight / 2;
+    },
+    reset() {
+      zoom = 1;
+      hoverId = '';
+      setFocusPerson(focusId);
+      container.scrollTop = container.scrollLeft = 0;
+    },
     setSelectedKey: (k) => {
       if (k && k.startsWith('node:')) setFocusPerson(k.slice(5), { relayout: false });
     },

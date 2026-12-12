@@ -1,8 +1,8 @@
 // L3 Chapter layer: deterministic local chapter partitioning/summarization + optional grounded LLM synopsis polisher.
 // Chapters are pure derived metadata (never stored in TriviumDB, never consume ledger.nextSeq, never touch undoLog).
 
-import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactManuallyHidden, isUserManuallyHidden } from './hide-manager.js';
-import { getActiveFactsAtTurn, resolveCanonicalName } from './state.js';
+import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactVisible, isUserManuallyHidden } from './hide-manager.js';
+import { resolveCanonicalName } from './state.js';
 import { fnv1aHex } from '../host/tt-host.js';
 import { extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
 import { callLogisticsLlm } from '../ai/llm-client.js';
@@ -57,11 +57,11 @@ function hasAnyOverlap(setA, setB) {
 }
 
 /**
- * Computes deterministic fingerprint for a chapter's member episodes.
+ * Generated chapters additionally depend on the exact visible public facts sent for polishing.
  * Deliberately excludes `hookResolved` so resolving a hook refreshes `openThreads`
  * without invalidating an existing LLM-polished chapter synopsis.
  */
-export function computeChapterSourceFp(members) {
+export function computeChapterSourceFp(members, chapterFacts) {
   const payload = (members || []).map((ep) => [
     ep.id,
     ep.startTurn,
@@ -72,7 +72,8 @@ export function computeChapterSourceFp(members) {
     ep.hook || '',
     Array.isArray(ep.entities) ? ep.entities : [],
   ]);
-  return fnv1aHex(JSON.stringify(payload));
+  const events = fnv1aHex(JSON.stringify(payload));
+  return chapterFacts ? `${events}:${fnv1aHex(JSON.stringify(chapterFacts))}` : events;
 }
 
 function buildOpenThreads(members) {
@@ -205,7 +206,7 @@ export function getEffectiveChapters(ledger, chat = null, { maxTurn = Infinity, 
   const prevByKey = new Map();
   for (const ch of prevChapters) {
     if (!ch || !ch.sourceFp || !Array.isArray(ch.sourceEpIds)) continue;
-    const key = `${ch.sourceFp}|${ch.sourceEpIds.join(',')}`;
+    const key = `${ch.sourceFp.split(':', 1)[0]}|${ch.sourceEpIds.join(',')}`;
     prevByKey.set(key, ch);
   }
 
@@ -214,6 +215,10 @@ export function getEffectiveChapters(ledger, chat = null, { maxTurn = Infinity, 
     const key = `${localCh.sourceFp}|${localCh.sourceEpIds.join(',')}`;
     const existing = prevByKey.get(key);
     if (existing && (existing.status === 'llm' || existing.status === 'user')) {
+      if (existing.status === 'llm') {
+        const facts = publicChapterFacts(localCh, members, ledger, chat);
+        if (existing.sourceFp !== computeChapterSourceFp(members, facts)) return localCh;
+      }
       return {
         ...existing,
         id: localCh.id,
@@ -221,7 +226,7 @@ export function getEffectiveChapters(ledger, chat = null, { maxTurn = Infinity, 
         endTurn: localCh.endTurn,
         openThreads: localCh.openThreads,
         sourceEpIds: localCh.sourceEpIds,
-        sourceFp: localCh.sourceFp,
+        sourceFp: existing.status === 'user' ? localCh.sourceFp : existing.sourceFp,
       };
     }
     return localCh;
@@ -357,7 +362,24 @@ export function validatePolishedChapter(parsed, chapter, members, ledger) {
     turningPoints: turningPoints.length > 0 ? turningPoints : chapter.turningPoints,
     openThreads: buildOpenThreads(members),
     status: 'llm',
+    publicFactsOnly: true,
   };
+}
+
+function publicChapterFacts(chapter, members, ledger, chat) {
+  const entities = new Set(members.flatMap(ep => [...canonicalEntitySet(ep, ledger.aliases)]));
+  const facts = [];
+  for (const f of ledger.facts) {
+    if (f.validFromTurn < chapter.startTurn || f.validFromTurn > chapter.endTurn || f.validUntilTurn !== null
+      || f.epistemic !== 'fact' || f.knownBy?.length || !isFactVisible(f, chat)) continue;
+    const subject = resolveCanonicalName(ledger.aliases, f.subject);
+    if (entities.size && !entities.has(subject)) continue;
+    facts.push(f.isRelation && f.target
+      ? `${subject}→${resolveCanonicalName(ledger.aliases, f.target)}(${f.predicate}): ${f.object}`
+      : `${subject}·${f.predicate}: ${f.object}`);
+    if (facts.length === 12) break;
+  }
+  return facts;
 }
 
 /**
@@ -384,26 +406,8 @@ export async function polishChapterWithLlm(chapter, ledger, settings, {
     return { ok: false, chapter, reason: 'members_changed' };
   }
 
-  const chapterEnts = new Set();
-  for (const ep of members) {
-    for (const e of ep.entities || []) {
-      const c = resolveCanonicalName(ledger.aliases, e);
-      if (c) chapterEnts.add(c);
-    }
-  }
-  // Privacy guard: filter out facts from manually-hidden OR unloaded floors before sending to external LLM!
-  const chapterFacts = getActiveFactsAtTurn(ledger, chapter.endTurn)
-    .filter((f) => {
-      if (f.validFromTurn < chapter.startTurn || f.validFromTurn > chapter.endTurn) return false;
-      if (chat && isFactManuallyHidden(f, chat)) return false;
-      if (chat && hasUnloadedFloorInRange(chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) return false;
-      const subj = resolveCanonicalName(ledger.aliases, f.subject);
-      return chapterEnts.size === 0 || chapterEnts.has(subj);
-    })
-    .slice(0, 12)
-    .map((f) => (f.isRelation && f.target
-      ? `${resolveCanonicalName(ledger.aliases, f.subject)}→${resolveCanonicalName(ledger.aliases, f.target)}(${f.predicate}): ${f.object}`
-      : `${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`));
+  const chapterFacts = publicChapterFacts(chapter, members, ledger, chat);
+  const sourceFp = computeChapterSourceFp(members, chapterFacts);
 
   const epLines = members.map((ep) => {
     const turnTag = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
@@ -435,11 +439,11 @@ export async function polishChapterWithLlm(chapter, ledger, settings, {
         { role: 'user', content: userPrompt },
       ],
       { ...api, maxTokens: Math.min(Number(api.maxTokens) || 1200, 1200) },
-      { signal, timeoutMs: 25000 },
+      { signal, timeoutMs: 25000, chat },
     );
     const jsonStr = sanitizeJsonStringLiterals(extractJsonObjectString(raw));
     const parsed = JSON.parse(jsonStr);
-    const validated = validatePolishedChapter(parsed, chapter, members, ledger);
+    const validated = validatePolishedChapter(parsed, { ...chapter, sourceFp }, members, ledger);
     if (!validated) {
       return { ok: false, chapter, reason: 'validation_failed' };
     }

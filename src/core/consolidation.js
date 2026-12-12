@@ -2,8 +2,8 @@
 // Whitelist-only ops: retire_duplicate, supersede, resolve_hook, mark_dormant.
 // ZERO physical deletion. Strict pinned/userLocked immunity, batch anomaly fuse, and 1-click undo via runId.
 
-import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactManuallyHidden } from './hide-manager.js';
-import { getActiveFactsAtTurn, getEffectiveHookStatus, normalizePredicate, resolveCanonicalName } from './state.js';
+import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactVisible } from './hide-manager.js';
+import { getActiveFactsAtTurn, getEffectiveHookStatus, normalizePredicate, perspectiveKey, perspectiveLabel, resolveCanonicalName } from './state.js';
 import { extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
 import { callLogisticsLlm } from '../ai/llm-client.js';
 
@@ -58,8 +58,7 @@ export function buildConsolidationCandidates(ledger, chat = null) {
 
   const activeFacts = getActiveFactsAtTurn(ledger, watermark).filter((f) => (
     !isLocked(f)
-    && !(chat && isFactManuallyHidden(f, chat))
-    && !(chat && hasUnloadedFloorInRange(chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn))
+    && isFactVisible(f, chat)
   ));
   // Group active facts by canonical subject so duplicate/contradictory pairs stay together
   const bySubject = new Map();
@@ -149,9 +148,10 @@ export function applyConsolidationProposals(ledger, proposals, {
       const target = factById.get(targetId);
       const keeper = factById.get(keeperId);
       if (!target || !keeper) continue;
+      if (perspectiveKey(target) !== perspectiveKey(keeper)) continue;
       if (target.validUntilTurn !== null || keeper.validUntilTurn !== null) continue;
       if (isLocked(target)) continue;
-      if (chat && (isFactManuallyHidden(target, chat) || isFactManuallyHidden(keeper, chat))) continue;
+      if (!isFactVisible(target, chat) || !isFactVisible(keeper, chat)) continue;
       const tSubj = resolveCanonicalName(ledger.aliases, target.subject);
       const kSubj = resolveCanonicalName(ledger.aliases, keeper.subject);
       if (tSubj !== kSubj) continue;
@@ -312,8 +312,8 @@ export async function proposeSleepConsolidation(ledger, settings, {
 
   const factLines = candidateFacts.map((f) => (
     f.isRelation && f.target
-      ? `[${f.id}] (#${f.validFromTurn + 1}起) ${resolveCanonicalName(ledger.aliases, f.subject)} → ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}`
-      : `[${f.id}] (#${f.validFromTurn + 1}起) ${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`
+      ? `[${f.id}] (#${f.validFromTurn + 1}起) ${perspectiveLabel(f)}${resolveCanonicalName(ledger.aliases, f.subject)} → ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}`
+      : `[${f.id}] (#${f.validFromTurn + 1}起) ${perspectiveLabel(f)}${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`
   )).join('\n');
 
   const hookLines = candidateHooks.map((ep) => (
@@ -331,6 +331,7 @@ export async function proposeSleepConsolidation(ledger, settings, {
     '2. {"op":"supersede","targetFactId":"已过时factId","newerFactId":"更新后的同主体冲突factId","reason":"简述"}',
     '3. {"op":"resolve_hook","targetEpId":"伏笔epId","evidenceEpId":"晚于伏笔且明确解决它的证据epId","quote":"从证据事件原文逐字复制的>=4字短句","reason":"简述"}',
     '4. {"op":"mark_dormant","targetEpId":"超过150楼未再推进的旧伏笔epId","reason":"简述"}（仅标休眠，绝不删除）',
+    '客观事实、个人认知、传闻与秘辛必须分开；标签或知情人不同的事实禁止合并或相互取代。',
     '严格约束：单次 retire+supersede 不可超过 8 条，resolve_hook 不可超过 3 条；只输出纯 JSON 对象 {"ops":[...]}。',
   ].join('\n');
 
@@ -348,7 +349,7 @@ export async function proposeSleepConsolidation(ledger, settings, {
         { role: 'user', content: userPrompt },
       ],
       { ...api, maxTokens: Math.min(Number(api.maxTokens) || 1200, 1200) },
-      { signal, timeoutMs: 25000 },
+      { signal, timeoutMs: 25000, chat },
     );
     const jsonStr = sanitizeJsonStringLiterals(extractJsonObjectString(raw));
     const parsed = JSON.parse(jsonStr);

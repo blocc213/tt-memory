@@ -3,6 +3,7 @@
 // plus TauriTavern's native `/proxy/<url>` route to bypass browser CORS restrictions.
 
 import { getStContext } from '../host/tt-host.js';
+import { buildManualHideFingerprint } from '../core/hide-manager.js';
 
 function redactSecrets(message, apiKey) {
   let out = String(message ?? '未知请求错误');
@@ -224,7 +225,7 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
   }
 }
 
-export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs } = {}) {
+export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs, chat, refreshMessages } = {}) {
   const cfg = apiConfig || {};
   signal?.throwIfAborted();
 
@@ -368,7 +369,14 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs 
   const headers = { 'Content-Type': 'application/json' };
   if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 
+  const visibility = refreshMessages ? null : buildManualHideFingerprint(chat);
+  let sent = false;
   const sendOpenAiRequest = ({ cap = maxTokens, useCompletionTokensParam = false, omitTemperature = false } = {}) => {
+    if (sent) {
+      if (refreshMessages) messages = refreshMessages();
+      else if (visibility !== buildManualHideFingerprint(chat)) throw new Error('参考来源可见性已变动，取消重试');
+    }
+    sent = true;
     const reqBody = {
       model,
       messages,

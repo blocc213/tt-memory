@@ -135,6 +135,46 @@ export function isFactManuallyHidden(fact, chat) {
   return false;
 }
 
+export function isFactVisible(fact, chat) {
+  return !isFactManuallyHidden(fact, chat)
+    && !hasUnloadedFloorInRange(chat, fact.sourceStartTurn ?? fact.validFromTurn, fact.validFromTurn);
+}
+
+export function buildManualHideFingerprint(chat, currentTurn = Infinity) {
+  if (!Array.isArray(chat)) return '';
+  const hi = Math.min(chat.length - 1, Math.max(0, currentTurn));
+  const hidden = [];
+  for (let i = 0; i <= hi; i++) {
+    if (!chat[i] || isUserManuallyHidden(chat[i])) hidden.push(i);
+  }
+  return `${hi}:${hidden.join(',')}`;
+}
+
+// Both model prompts must see the same state, including after a manual hide or partial history load.
+export function visibleModelState(ledger, chat, turn = Infinity) {
+  const visible = (start, end) => end == null || (end <= turn && (!Array.isArray(chat) || (chat.length > 0
+    && !hasUnloadedFloorInRange(chat, start, end) && !isEpisodeManuallyHidden({ startTurn: start, endTurn: end }, chat))));
+  const authority = (ledger.authority || []).filter(e => visible(e.sourceStartTurn ?? e.sourceTurn, e.sourceTurn));
+  const rpg = { ...ledger.rpg };
+  if (ledger.mode !== 'rpg') return { authority, rpg };
+  const allowed = range => !Array.isArray(range) || visible(...range);
+  if (!allowed(rpg.sources?.worldLabel)) rpg.worldLabel = '';
+  rpg.lockedFields = { ...rpg.lockedFields };
+  for (const kind of ['stats', 'resources']) {
+    rpg[kind] = Object.fromEntries(Object.entries(rpg[kind] || {}).filter(([k]) => allowed(rpg.sources?.[kind]?.[k])));
+    rpg.lockedFields[kind] = (rpg.lockedFields[kind] || []).filter(k => Object.hasOwn(rpg[kind], k));
+  }
+  for (const kind of ['inventory', 'quests', 'companions']) {
+    rpg[kind] = (rpg[kind] || []).flatMap(({ sources, ...row }) => {
+      for (const [field, range] of Object.entries(sources || {})) if (!allowed(range)) delete row[field];
+      if (!(row.name || (kind === 'quests' && row.title)) || (kind === 'inventory' && row.qty == null)
+        || (kind === 'quests' && !row.status)) return [];
+      return [row];
+    });
+  }
+  return { authority, rpg };
+}
+
 /**
  * Reconciles auto-hide state across `chat` array in-place.
  * Returns `{ changedCount, autoHiddenCount, hideThroughTurn }`.

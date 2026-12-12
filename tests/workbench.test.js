@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MemoryWorkbenchUI } from '../src/ui/workbench.js';
-import { applyExtractionBatch, createEmptyLedger, mergeGlobalSettings } from '../src/core/state.js';
+import { applyExtractionBatch, createEmptyLedger, mergeGlobalSettings, normalizeLedger, rollbackLedgerToTurn } from '../src/core/state.js';
+import { visibleModelState } from '../src/core/hide-manager.js';
 
 function toolsFixture(overrides = {}, savedForm = false) {
   const elements = new Map();
@@ -18,6 +19,7 @@ function toolsFixture(overrides = {}, savedForm = false) {
   const settings = overrides.settings || mergeGlobalSettings({ logisticsApi: { model: 'saved-model' } });
   const ctrl = overrides.settings ? overrides : { settings, recallCoordinator: {}, ...overrides };
   const ui = new MemoryWorkbenchUI(ctrl);
+  ui.overlay = { style: { display: 'flex' }, querySelector: () => null };
   ui.render = () => ui.renderToolsTab(container);
   ui.render();
   const values = savedForm ? {
@@ -709,4 +711,426 @@ test('v1.1.1 cross-audit UI hardening: full-width sections, host CSS/text-shadow
   assert.match(css, /\.ttm-modal\.ttm-scroll-all\s*>\s*\.ttm-header\s*\{[\s\S]*?position:\s*sticky;/);
   assert.match(css, /#ttm-workbench-overlay \.ttm-modal \.ttm-search-wrap input\[type="search"\][\s\S]*?padding-left:\s*31px;/);
   assert.doesNotMatch(css, /\.ttm-section[\s\S]{0,220}max-width:\s*960px;/);
+});
+
+test('saving the scene panel keeps inventory variants, locks, quest progress and companion cards', async () => {
+  const { controller } = await import('../index.js');
+  const c = new controller.constructor();
+  c.stableId = 'rpg';
+  c.ledger = createEmptyLedger('rpg');
+  c.getCurrentTurnIndex = () => 8;
+  c.chatHandle = { store: { async setJson({ value }) { this.saved = structuredClone(value); } } };
+  Object.assign(c.ledger.rpg, {
+    inventory: [{ name: '丹', owner: '甲', quality: '上', qty: 2, note: '回春', locked: true, lastChangedTurn: 3 },
+      { name: '丹', owner: '乙', quality: '下', qty: 1, desc: '养气' }],
+    quests: [{ name: '上山', title: '上山', status: 'active', stage: '山脚', progress: '1/3', note: '走小路' }],
+    companions: [{ name: '甲', status: '受伤' }],
+  });
+  const { container, ui, click } = toolsFixture(c, true);
+  ui.renderSceneTab(container);
+  assert.match(container.innerHTML, /丹 \| 2 \| 甲 \| 上 \| 回春/);
+  container.querySelector('#ttm-rpg-inv').value = '丹 | 3 | 乙 | 下 | 养气\n丹 | 2 | 甲 | 上 | 回春';
+  container.querySelector('#ttm-rpg-quests').value = '上山 | active | 改道';
+  await click('#ttm-save-rpg');
+  const saved = c.chatHandle.store.saved.rpg;
+  assert.deepEqual(saved.inventory.map(it => [it.owner, it.qty, it.lastChangedTurn]), [['乙', 3, 8], ['甲', 2, 3]]);
+  assert.equal(saved.inventory[1].locked, true);
+  assert.equal(saved.quests[0].progress, '1/3');
+  assert.equal(saved.quests[0].note, '改道');
+  assert.equal(saved.companions[0].status, '受伤');
+});
+
+async function sceneFixture(t) {
+  const { controller } = await import('../index.js');
+  const c = new controller.constructor();
+  c.stableId = 'cards';
+  c.ledger = createEmptyLedger('rpg');
+  c.getCurrentTurnIndex = () => 9;
+  c.chatHandle = { store: { async setJson({ value }) { this.saved = structuredClone(value); } } };
+  const previous = globalThis.window;
+  globalThis.window = { confirm: () => true };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const { ui, container } = toolsFixture(c, true);
+  ui.render = () => ui.renderSceneTab(container);
+  ui.render();
+  const fields = new Map();
+  const editor = {
+    set innerHTML(html) {
+      this.html = html;
+      for (const field of fields.values()) field.isConnected = false;
+      fields.clear();
+      for (const match of html.matchAll(/<(input|textarea|select) [^>]*name="(\w+)"([^>]*)>/g)) {
+        const [, tag, key, attrs] = match;
+        const rest = html.slice(match.index + match[0].length);
+        const value = tag === 'input' ? attrs.match(/value="([^"]*)"/)[1].replace(/[\r\n]/g, '')
+          : tag === 'textarea' ? rest.split('</textarea>')[0].replace(/\r\n?/g, '\n')
+            : rest.match(/value="([^"]*)" selected/)?.[1] || '';
+        fields.set(`[name="${key}"]`, { value, isConnected: true, removeAttribute(name) { delete this[name]; } });
+      }
+    },
+    get innerHTML() { return this.html; },
+    querySelector: selector => fields.get(selector),
+    querySelectorAll: () => fields.values(),
+  };
+  const action = (kind, action, index = null) => {
+    const group = container.querySelector(`#ttm-state-${kind}`);
+    const card = index === null ? null : { dataset: { index }, querySelector: () => editor };
+    if (!card) group.querySelector = () => editor;
+    const btn = { dataset: { action }, closest: () => card };
+    return group.listeners.click({ target: { closest: () => btn } });
+  };
+  const save = async (kind, fields, index = null) => {
+    await action(kind, index === null ? 'add' : 'edit', index);
+    for (const [name, value] of Object.entries(fields)) {
+      assert.ok(editor.innerHTML.includes(`name="${name}"`), name);
+      editor.querySelector(`[name="${name}"]`).value = String(value);
+    }
+    await action(kind, 'save', index);
+  };
+  return { c, ui, container, editor, action, save };
+}
+
+test('authority cards persist through the controller, reject duplicate keys and preserve lock on failed save', async t => {
+  const { c, ui, container, action, save } = await sceneFixture(t);
+  c.ledger.mode = 'story';
+  ui.render();
+  assert.doesNotMatch(container.innerHTML, /ttm-state-companions/);
+  const entry = { category: 'rule', key: '戒律', value: '禁飞' };
+  await save('authority', entry);
+  const store = c.chatHandle.store;
+  const id = store.saved.authority[0].id;
+  assert.equal(store.saved.authority[0].locked, true);
+  assert.match(container.innerHTML, /规则[\s\S]*戒律[\s\S]*禁飞[\s\S]*已锁定/);
+  await action('authority', 'lock', 0);
+  assert.equal(store.saved.authority[0].locked, false);
+  await save('authority', { ...entry, value: '禁言' }, 0);
+  assert.deepEqual(store.saved.authority.map(e => [e.id, e.value, e.locked]), [[id, '禁言', false]]);
+  await save('authority', entry);
+  assert.equal(store.saved.authority[0].value, '禁言');
+  const write = store.setJson;
+  store.setJson = async () => { throw new Error('quota'); };
+  await action('authority', 'lock', 0);
+  assert.match(ui.statusMessage, /quota/);
+  assert.deepEqual(c.ledger, store.saved);
+  store.setJson = write;
+  await action('authority', 'delete', 0);
+  assert.deepEqual(store.saved.authority, []);
+});
+
+test('RPG cards edit and lock scalar keys, companions, inventory variants and quest progress independently', async t => {
+  const { c, container, save, action } = await sceneFixture(t);
+  const store = c.chatHandle.store;
+  for (const [kind, key] of [['stats', '体力'], ['resources', '灵石']]) {
+    await save(kind, { key, value: 8 });
+    await action(kind, 'lock', 0);
+    await save(kind, { key, value: 0 }, 0);
+    assert.deepEqual(store.saved.rpg.lockedFields[kind], [key]);
+    assert.equal(store.saved.rpg[kind][key], 0);
+    await action(kind, 'lock', 0);
+    assert.deepEqual(store.saved.rpg.lockedFields[kind], []);
+  }
+  const person = { name: '林晚', title: '峰主', realm: '筑基', affinity: 0, status: '闭关', gear: '玉佩、折扇', note: '旧友' };
+  const item = { name: '玉符', qty: 2, quality: '上品', owner: '林晚', note: '传音' };
+  const quest = { name: '访仙', status: 'active', stage: '山脚', progress: '1/3', deadline: '初七', note: '走小路' };
+  await save('companions', person);
+  await save('inventory', item);
+  await save('inventory', { ...item, owner: '同门' });
+  await save('quests', quest);
+  const cards = container.innerHTML.split('id="ttm-save-cadence"')[0];
+  for (const text of ['林晚', '峰主', '筑基', '好感 · 0', '闭关', '玉佩、折扇', '旧友', '玉符 × 2', '上品', '归属 · 林晚', '传音', '访仙', '进行中', '山脚', '1/3', '期限 · 初七', '走小路']) {
+    assert.ok(cards.includes(text), text);
+  }
+  for (const kind of ['companions', 'inventory', 'quests']) await action(kind, 'lock', 0);
+  await save('companions', { ...person, affinity: 25 }, 0);
+  await save('inventory', { ...item, qty: 7 }, 0);
+  await save('quests', { ...quest, progress: '3/3', status: 'done' }, 0);
+  assert.match(container.innerHTML, /已完成/);
+  const { companions, inventory, quests } = store.saved.rpg;
+  assert.deepEqual(companions[0].gear, ['玉佩', '折扇']);
+  assert.equal(companions[0].affinity, 25);
+  assert.deepEqual(inventory.map(i => [i.owner, i.qty]), [['林晚', 7], ['同门', 2]]);
+  assert.deepEqual([quests[0].title, quests[0].status, quests[0].progress, quests[0].deadline], ['访仙', 'done', '3/3', '初七']);
+  for (const row of [companions[0], inventory[0], quests[0]]) assert.deepEqual([row.locked, row.lastChangedTurn], [true, 9]);
+  for (const kind of ['companions', 'inventory', 'quests']) await action(kind, 'delete', 0);
+  assert.deepEqual(store.saved.rpg.companions, []);
+  assert.deepEqual(store.saved.rpg.quests, []);
+  assert.deepEqual(store.saved.rpg.inventory.map(i => i.owner), ['同门']);
+});
+
+test('an in-flight archive may reorder inventory and change quantity while a user edits its note', async t => {
+  const { c, ui, save } = await sceneFixture(t);
+  const item = { name: '药', owner: '甲', quality: '上品', qty: 2, note: '止血' };
+  c.ledger.rpg.inventory = [item];
+  ui.render();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const archive = c.mutateAndPersistLedger(async cand => {
+    cand.rpg.inventory[0].qty = 4;
+    cand.rpg.inventory.unshift({ ...item, owner: '乙' });
+    await gate;
+  });
+  const edit = save('inventory', { ...item, note: '包扎' }, 0);
+  await new Promise(setImmediate);
+  assert.deepEqual(c.ledger.rpg.inventory, [item]);
+  release();
+  await Promise.all([archive, edit]);
+  assert.deepEqual(c.chatHandle.store.saved.rpg.inventory.map(i => [i.owner, i.qty, i.note]), [['乙', 2, '止血'], ['甲', 4, '包扎']]);
+});
+
+test('all state card text and inline editor attributes escape imported HTML; enum values cannot inject markup', async t => {
+  const { c, ui, container, editor, action } = await sceneFixture(t);
+  const payload = '"><img src=x onerror=alert(1)>&';
+  const escaped = '&quot;&gt;&lt;img src=x onerror=alert(1)&gt;&amp;';
+  const dirty = keys => Object.fromEntries(keys.map(k => [k, k + payload]));
+  c.ledger.authority = [dirty(['id', 'category', 'key', 'value'])];
+  Object.assign(c.ledger.rpg, {
+    worldLabel: payload, stats: { [payload]: payload }, resources: { [payload]: payload },
+    lockedFields: { stats: [payload], resources: [payload] },
+    companions: [dirty(['name', 'title', 'realm', 'affinity', 'status', 'gear', 'note'])],
+    inventory: [dirty(['name', 'qty', 'owner', 'quality', 'note'])],
+    quests: [dirty(['name', 'title', 'status', 'stage', 'progress', 'deadline', 'note'])],
+  });
+  ui.render();
+  assert.doesNotMatch(container.innerHTML, /<img/);
+  const cards = container.innerHTML.split('id="ttm-save-cadence"')[0];
+  for (const field of ['key', 'value', 'name', 'title', 'realm', 'affinity', 'status', 'gear', 'note', 'qty', 'owner', 'quality', 'stage', 'progress', 'deadline']) {
+    assert.ok(cards.includes(field + escaped), field);
+  }
+  for (const kind of ['authority', 'stats', 'resources', 'companions', 'inventory', 'quests']) {
+    await action(kind, 'edit', 0);
+    assert.doesNotMatch(editor.innerHTML, /<img/);
+    assert.ok(editor.innerHTML.includes(escaped), kind);
+    await action(kind, 'cancel', 0);
+  }
+});
+
+test('relationship and personal fact rows distinguish perspectives and escape both knowers and attributes', () => {
+  const ui = new MemoryWorkbenchUI({});
+  const row = (epistemic, knownBy) => ui.renderBondRowHtml({ id: 'id', object: '来访', epistemic, knownBy }, '甲');
+  assert.doesNotMatch(row('fact', []), /ttm-perspective/);
+  assert.match(row('rumor', []), /data-epistemic="rumor">传闻</);
+  assert.match(row('secret', ['甲', '乙']), /秘辛 · 仅甲、乙知晓/);
+  assert.match(row('belief', ['乙']), /乙以为/);
+  const payload = '"><svg onload=alert(1)>';
+  for (const scope of ['belief', 'secret', 'rumor', payload]) {
+    const html = row(scope, [payload]);
+    assert.doesNotMatch(html, /<svg/);
+    assert.match(html, /&quot;&gt;&lt;svg onload=alert\(1\)&gt;/);
+  }
+});
+
+test('manual perspective edits retire the selected version without overwriting a parallel rumor', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  const previous = globalThis.document;
+  globalThis.document = { createElement: () => ({}), getElementById: () => null };
+  t.after(() => { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; });
+  const field = id => container.querySelector(`#ttm-nf-${id}`);
+  container.querySelector('#ttm-svg-graph-wrap').appendChild = el => { container.emptyGraph = el; };
+  container.querySelector('#ttm-rel-toggle-edit').setAttribute = (key, val) => { container[key] = val; };
+  ui.renderRelationsTab(container);
+  field('subj').value = '甲';
+  field('pred').value = '身份';
+  field('obj').value = '商人';
+  field('epistemic').value = 'rumor';
+  await field('add').listeners.click();
+  field('obj').value = '船夫';
+  field('epistemic').value = 'secret';
+  field('known-by').value = '乙，丙、乙';
+  await field('add').listeners.click();
+  const secret = c.ledger.facts.find(f => f.epistemic === 'secret');
+  assert.deepEqual(secret.knownBy, ['丙', '乙']);
+  const inspector = container.querySelector('#ttm-graph-inspector');
+  inspector.listeners.click({ target: { closest: () => ({ dataset: { editFact: secret.id } }) } });
+  assert.equal(field('known-by').value, '丙、乙');
+  field('epistemic').value = 'belief';
+  field('known-by').value = '丁';
+  await field('add').listeners.click();
+  const facts = c.chatHandle.store.saved.facts;
+  assert.deepEqual(facts.filter(f => f.validUntilTurn === null).map(f => [f.epistemic, f.object, f.knownBy]), [
+    ['rumor', '商人', []], ['belief', '船夫', ['丁']],
+  ]);
+  assert.equal(facts.find(f => f.id === secret.id).supersededBy, facts.at(-1).id);
+});
+
+test('chronicle quotes use only grounded extraction text and escape hook content', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  applyExtractionBatch(c.ledger, { episodes: [{ title: '约定', summary: '归还', hook: '<img>还伞', quotes: ['甲：明天见', '无中生有'] }] },
+    { startTurn: 0, endTurn: 0, sourceTurns: [{ turn: 0, speaker: '甲', body: '明天见' }] });
+  c.ledger.episodes[0].pinned = true;
+  const listWrap = container.querySelector('#ttm-ep-list-wrap');
+  listWrap.querySelector = selector => listWrap.innerHTML.includes(selector.slice(1, -1)) ? container.querySelector(selector) : null;
+  ui.renderEpisodesTab(container);
+  const list = container.querySelector('#ttm-ep-list-wrap').innerHTML;
+  assert.match(list, /<blockquote[^>]*>甲：明天见<\/blockquote>/);
+  assert.match(list, /已置顶[\s\S]*未完伏笔 · &lt;img&gt;还伞/);
+  assert.doesNotMatch(list, /无中生有|<img>/);
+});
+
+test('quick RPG edits round-trip multiline values and separators without rewriting locks or hidden fields', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  applyExtractionBatch(c.ledger, { rpgPatch: {
+    stats: { HP: 100, '心:情：值': '正常\nHP: 0', MP: 20 }, resources: { 钱: '2:3' },
+    inventoryChanges: [{ name: '草|药', qty: 2, note: '止血\n药 | 5' }],
+    questChanges: [{ title: '逃|跑', progress: '2/3', note: '山|谷' }],
+  } }, { startTurn: 0, endTurn: 1 });
+  const original = c.ledger.rpg;
+  original.lockedFields.stats.push('HP');
+  original.inventory[0].locked = original.quests[0].locked = true;
+  ui.render();
+  const field = id => container.querySelector(`#ttm-rpg-${id}`);
+  const save = () => container.querySelector('#ttm-save-rpg').listeners.click();
+  for (const id of ['stats', 'res', 'inv', 'quests']) {
+    const html = container.innerHTML.split(`id="ttm-rpg-${id}"`)[1].split('</textarea>')[0];
+    field(id).value = html.slice(html.indexOf('>') + 1).replaceAll('&quot;', '"');
+  }
+  field('stats').value = field('stats').value.replace('MP: 20', 'MP: 21');
+  field('inv').value += '\n符 | 1 | 备用';
+  field('quests').value += '\n休整 | active | 等待';
+  await save();
+  const saved = c.chatHandle.store.saved.rpg;
+  assert.deepEqual(saved.stats, { ...original.stats, MP: 21 });
+  assert.equal(saved.resources.钱, '2:3');
+  assert.deepEqual(saved.inventory[0], original.inventory[0]);
+  assert.deepEqual(saved.quests[0], original.quests[0]);
+  assert.deepEqual(saved.sources.stats.HP, [0, 1]);
+  assert.equal(saved.sources.stats.MP, undefined);
+  for (const [id, value] of [['stats', 'HP: 100\nHP: 0'], ['stats', 'HP: 0'], ['stats', 'HP: 100\n坏行'],
+    ['inv', '药 | 2 | 备注 | 多余'], ['quests', '任务 | active | 1\n任务 | done | 2'], ['quests', '任务 | bad | 1']]) {
+    const prev = field(id).value;
+    field(id).value = value;
+    await save();
+    assert.match(ui.statusMessage, /失败/);
+    assert.deepEqual(c.ledger.rpg, saved);
+    field(id).value = prev;
+  }
+});
+
+test('archive, retry, backfill and vector completion preserve open editors and blurred drafts until dismissed', async t => {
+  const previous = globalThis.window;
+  globalThis.window = { confirm: () => true };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  for (const [button, selector] of [['#ttm-hdr-extract', '.ttm-state-editor'], ['#ttm-health-retry', '#ttm-rel-edit-drawer'],
+    ['#ttm-bf-start', '[data-ttm-draft]'], ['#ttm-bf-rescan-range', '#ttm-rpg-quick'], ['#ttm-vec-repair', '.ttm-state-editor'],
+    ['#ttm-vec-adopt', '#ttm-rel-edit-drawer'], ['#ttm-emb-rebuild', '[data-ttm-draft]']]) {
+    let finish;
+    const task = new Promise(resolve => { finish = resolve; });
+    const { ui, container, click } = toolsFixture({
+      chatEpoch: 1, ledger: createEmptyLedger(), chatHandle: {}, getCurrentTurnIndex: () => 2,
+      syncHealth: { state: 'error', scope: 'extract', failedRange: { startTurn: 0, endTurn: 1 } },
+      manualExtractNow: () => task, retryFailedExtraction: () => task, runLegacyBackfill: () => task, rescanTurnRange: () => task,
+      repairVectorIndexNow: () => task, adoptArchivedHiddenFloorsNow: () => task, rebuildVectorIndexNow: () => task,
+    }, true);
+    let draft = null;
+    const editor = { value: '尚未保存' };
+    ui.activeTab = 'tools';
+    ui.overlay = {
+      style: { display: 'flex' },
+      set innerHTML(html) { draft = null; this.html = html; },
+      querySelector(s) {
+        if (s === '#ttm-tab-body') return container;
+        if (s === '#ttm-hdr-extract' || s === '#ttm-health-retry') return container.querySelector(s);
+        return draft && s.includes(draft) ? editor : null;
+      },
+    };
+    ui.render = MemoryWorkbenchUI.prototype.render;
+    ui.render();
+    const pending = click(button);
+    await Promise.resolve();
+    draft = selector;
+    finish({ totalEpisodes: 2, totalBatches: 1, totalEligible: 3, totalFacts: 1 });
+    await pending;
+    assert.equal(ui.overlay.querySelector(selector)?.value, '尚未保存', button);
+    assert.equal(ui.pendingBackgroundRefresh, true);
+    draft = null;
+    ui.ctrl.ledger.lastExtractedTurn = 2;
+    ui.refreshIfOpen();
+    assert.match(ui.overlay.html, /已归档 #3/);
+    assert.equal(ui.pendingBackgroundRefresh, false);
+  }
+});
+
+test('locked card identities migrate in undo and sparse history, never duplicating on rollback', async t => {
+  const { c, ui, action, save } = await sceneFixture(t);
+  applyExtractionBatch(c.ledger, { rpgPatch: {
+    stats: { HP: 8 }, resources: { 铜币: 1 }, inventoryChanges: [{ name: '丹', owner: '甲', quality: '下', qty: 2 }],
+    companionChanges: [{ name: '乙', status: '同行' }], questChanges: [{ title: '采药' }],
+  } }, { startTurn: 0, endTurn: 0 });
+  ui.render();
+  const changes = { stats: { key: '气血' }, resources: { key: '银两' }, inventory: { name: '药', owner: '乙', quality: '上' },
+    companions: { name: '丙' }, quests: { name: '炼药' } };
+  for (const kind of Object.keys(changes)) await action(kind, 'lock', 0);
+  applyExtractionBatch(c.ledger, {}, { startTurn: 1, endTurn: 1 });
+  for (const [kind, fields] of Object.entries(changes)) await save(kind, fields, 0);
+  for (const sparse of [false, true]) {
+    const restored = normalizeLedger(c.chatHandle.store.saved);
+    if (sparse) restored.undoLog = [];
+    rollbackLedgerToTurn(restored, 0);
+    const { stats, resources, inventory, companions, quests } = restored.rpg;
+    assert.deepEqual(stats, { 气血: 8 });
+    assert.deepEqual(resources, { 银两: 1 });
+    assert.deepEqual(inventory.map(i => [i.name, i.owner, i.quality, i.qty, i.locked]), [['药', '乙', '上', 2, true]]);
+    assert.deepEqual(companions.map(i => [i.name, i.locked]), [['丙', true]]);
+    assert.deepEqual(quests.map(i => [i.title, i.locked]), [['炼药', true]]);
+  }
+});
+
+test('saving affinity preserves untouched multiline private status despite DOM newline normalization', async t => {
+  const { c, ui, action, editor } = await sceneFixture(t);
+  const status = '内应\r\n密令青龙';
+  c.ledger.rpg.companions.push({ name: '阿青' });
+  applyExtractionBatch(c.ledger, { rpgPatch: { companionChanges: [{ name: '阿青', status }] } }, { startTurn: 0, endTurn: 0 });
+  ui.render();
+  await action('companions', 'edit', 0);
+  assert.equal(editor.querySelector('[name="status"]').value, '内应\n密令青龙');
+  editor.querySelector('[name="affinity"]').value = '10';
+  await action('companions', 'save', 0);
+  const saved = c.chatHandle.store.saved;
+  assert.equal(saved.rpg.companions[0].status, status);
+  assert.deepEqual(saved.rpg.companions[0].sources.status, [0, 0]);
+  assert.deepEqual(visibleModelState(saved, [{ is_system: true }]).rpg.companions[0].affinity, 10);
+  assert.equal(visibleModelState(saved, [{ is_system: true }]).rpg.companions[0].status, undefined);
+});
+
+test('a pending lock cannot close another editor, and a saved card cannot clear a separate draft', async t => {
+  const { c, ui, action, editor, save } = await sceneFixture(t);
+  await save('authority', { category: 'world', key: '位置', value: '码头' });
+  const gate = Promise.withResolvers();
+  const store = c.chatHandle.store;
+  const write = store.setJson;
+  store.setJson = async args => { await gate.promise; await write.call(store, args); };
+  const pending = action('authority', 'lock', 0);
+  await action('companions', 'add');
+  editor.querySelector('[name="name"]').value = '阿青';
+  const other = { value: '现场草稿' };
+  ui.overlay.querySelector = s => s.includes('.ttm-state-editor') && !editor.hidden ? editor : s.includes('[data-ttm-draft]') ? other : null;
+  ui.render = () => { other.value = ''; };
+  gate.resolve();
+  await pending;
+  assert.equal(editor.hidden, false);
+  assert.equal(other.value, '现场草稿');
+  await action('companions', 'save');
+  assert.equal(store.saved.rpg.companions[0].name, '阿青');
+  assert.equal(editor.hidden, true);
+  assert.equal(other.value, '现场草稿');
+});
+
+test('drawer archive failure only updates status when a workbench draft has opened', async t => {
+  const gate = Promise.withResolvers();
+  const ui = new MemoryWorkbenchUI({ manualExtractNow: () => gate.promise });
+  const previous = globalThis.document;
+  const button = { addEventListener(_, fn) { this.click = fn; } };
+  globalThis.document = {
+    getElementById: id => id === 'extensions_settings' ? { appendChild() {} } : null,
+    createElement: () => ({ querySelector: s => s === '#ttm-quick-extract-btn' ? button : null }),
+  };
+  t.after(() => { if (previous === undefined) delete globalThis.document; else globalThis.document = previous; });
+  ui.mountMenuTriggers();
+  const pending = button.click();
+  const draft = { value: '未保存' };
+  ui.overlay = { style: { display: 'flex' }, querySelector: s => s.includes('.ttm-state-editor') ? draft : null };
+  ui.render = () => { draft.value = ''; };
+  gate.reject(new Error('offline'));
+  await pending;
+  assert.match(ui.statusMessage, /offline/);
+  assert.equal(draft.value, '未保存');
 });

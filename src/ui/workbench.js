@@ -1,18 +1,16 @@
-// 4-Tab Minimalist Editorial Workbench UI Modal for TT-Memory ("岁时记"):
-// Tab 1: 现场状态 (Cadence/Auto-hide + Scene Roster + RPG Panel)
-// Tab 2: 人物关系 (Interactive SVG Force Graph + Dossier + Bi-temporal Relationship Evolution)
-// Tab 3: 记忆纪事 (Literary Vertical Timeline + Search/Filter + Verbatim Quotes + Hooks + Inline Edit)
-// Tab 4: 接口与维护 (Logistics LLM + Collapsible Embedding/Reranker + Backfill & Backup/WorldInfo + Collapsible Preview & TriviumDB)
+// 岁时记 · four-tab memory workbench. Shared glass surfaces and host isolation live in style.css.
 
 import { resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters, syncLocalChapters } from '../core/chapters.js';
 import {
   applyFactUpdate,
-  getActiveFactsAtTurn,
+  cleanName,
+  getEffectiveHookStatus,
   getEffectiveAutoHide,
   getEffectiveInterval,
   getEffectiveKeepVisible,
-  getRelationTimeline,
+  inventoryKey,
+  perspectiveLabel,
   registerAlias,
   resolveCanonicalName,
 } from '../core/state.js';
@@ -28,6 +26,258 @@ function esc(str) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+const AUTHORITY_CATEGORIES = { world: '世界', identity: '身份', plot: '主线', rule: '规则' };
+const QUEST_STATUS = { active: '进行中', done: '已完成', failed: '已失败' };
+const STATE_GROUPS = {
+  authority: ['权威常驻状态', { category: '类别', key: '键', value: '值' }],
+  stats: ['核心属性', { key: '属性', value: '数值 / 状态' }],
+  resources: ['资源', { key: '资源', value: '数值' }],
+  companions: ['同行 / 重要 NPC', { name: '姓名', title: '头衔', realm: '境界', affinity: '好感 / 关系', status: '当前状态', gear: '关键装备（顿号分隔）', note: '备注' }],
+  inventory: ['随身背包', { name: '物品名', qty: '数量', quality: '品质', owner: '归属者', note: '备注' }],
+  quests: ['任务进度', { name: '任务名', status: '状态', stage: '阶段', progress: '进度', deadline: '期限', note: '备注' }],
+};
+
+function isMetric(kind) {
+  return kind === 'stats' || kind === 'resources';
+}
+
+function stateRows(ledger, kind) {
+  if (kind === 'authority') return ledger.authority || [];
+  const rpg = ledger.rpg;
+  if (!isMetric(kind)) return rpg[kind] || [];
+  const locked = new Set(rpg.lockedFields?.[kind]);
+  return Object.entries(rpg[kind] || {}).map(([key, value]) => ({ key, value, locked: locked.has(key) }));
+}
+
+function stateField(row, key, kind) {
+  if (key === 'name' && kind === 'quests') return row.title || row.name || '';
+  if (key === 'note') return row.note === 0 ? 0 : row.note || row.desc || '';
+  if (key === 'gear' && Array.isArray(row.gear)) return row.gear.join('、');
+  return row[key] ?? (key === 'qty' ? 1 : '');
+}
+
+function stateEditor(kind, row) {
+  const fields = Object.entries(STATE_GROUPS[kind][1]).map(([key, label]) => {
+    const value = stateField(row, key, kind);
+    const options = key === 'category' ? AUTHORITY_CATEGORIES : kind === 'quests' && key === 'status' ? QUEST_STATUS : null;
+    const control = options
+      ? `<select name="${key}">${Object.entries(options).map(([k, text]) => `<option value="${k}" ${value === k ? 'selected' : ''}>${text}</option>`).join('')}</select>`
+      : ['name', 'key', 'owner', 'quality', 'qty'].includes(key)
+        ? `<input type="text" name="${key}" value="${esc(value)}" ${key === 'qty' ? 'inputmode="decimal"' : ''}>`
+        : `<textarea name="${key}" rows="2">${esc(value)}</textarea>`;
+    return `<label class="ttm-field"><span>${label}</span>${control}</label>`;
+  });
+  return `<div class="ttm-state-fields">${fields.join('')}</div>
+    <div class="ttm-state-actions"><button type="button" class="ttm-btn" data-action="cancel">取消</button>
+    <button type="button" class="ttm-btn primary" data-action="save">保存</button></div>`;
+}
+
+function stateSummary(kind, row) {
+  const tag = (value, tone = '', prefix = '') => value || value === 0
+    ? `<span class="ttm-tag ${tone}">${prefix}${esc(value)}</span>` : '';
+  if (isMetric(kind)) return `<span class="ttm-muted">${esc(row.key)}</span><strong class="ttm-metric">${esc(row.value)}</strong>`;
+  if (kind === 'authority') return `<div class="ttm-chip-list">${tag(AUTHORITY_CATEGORIES[row.category] || '世界', 'ttm-tag-accent')}
+    <strong>${esc(row.key)}</strong></div><div>${esc(row.value)}</div>`;
+  let tags;
+  if (kind === 'companions') {
+    tags = tag(row.title) + tag(row.realm, 'ttm-tag-accent') + tag(row.affinity, 'ttm-rose', '好感 · ') + tag(row.status);
+  } else if (kind === 'inventory') {
+    tags = tag(row.quality, 'ttm-tag-accent') + tag(row.owner, '', '归属 · ');
+  } else {
+    const tone = row.status === 'failed' ? 'ttm-rose' : row.status === 'done' ? 'ttm-mint' : 'ttm-tag-accent';
+    tags = tag(QUEST_STATUS[row.status] || '进行中', tone) + tag(row.stage) + tag(row.progress) + tag(row.deadline, 'ttm-deadline', '期限 · ');
+  }
+  const gear = stateField(row, 'gear', kind);
+  const note = stateField(row, 'note', kind);
+  return `<strong>${esc(stateField(row, 'name', kind))}${kind === 'inventory' ? ` × ${esc(row.qty ?? 1)}` : ''}</strong>
+    ${tags ? `<div class="ttm-chip-list">${tags}</div>` : ''}
+    ${gear || gear === 0 ? `<div>装备 · ${esc(gear)}</div>` : ''}${note || note === 0 ? `<div class="ttm-state-note">${esc(note)}</div>` : ''}`;
+}
+
+function stateGroup(kind, rows) {
+  const title = STATE_GROUPS[kind][0];
+  return `<div id="ttm-state-${kind}" class="ttm-state-group">
+    <div class="ttm-state-head"><h3>${title} <small>${rows.length}</small></h3>
+      <button type="button" class="ttm-btn ttm-btn-sm" data-action="add">＋ 新增</button></div>
+    <div class="ttm-state-editor" hidden></div>
+    <div class="ttm-state-grid ${isMetric(kind) ? 'ttm-metrics' : ''}">${rows.map((row, i) => {
+      const hint = row.locked ? '已锁定，防止 AI 改写' : '可自动更新';
+      return `<article class="ttm-state-card" data-index="${i}">
+        <div class="ttm-state-info">${stateSummary(kind, row)}</div>
+        <div class="ttm-state-actions">
+          <button type="button" class="ttm-btn ttm-btn-sm ttm-lock" data-action="lock" aria-pressed="${Boolean(row.locked)}" title="${hint}" aria-label="${hint}，点击${row.locked ? '解锁' : '锁定'}">${row.locked ? '🔒' : '🔓'}${kind === 'authority' ? hint : ''}</button>
+          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost" data-action="edit">编辑</button>
+          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ttm-btn-danger" data-action="delete">删除</button>
+        </div><div class="ttm-state-editor" hidden></div>
+      </article>`;
+    }).join('')}</div>
+  </div>`;
+}
+
+function checkedName(raw) {
+  const name = cleanName(raw);
+  if (!name || ['__proto__', 'constructor', 'prototype'].includes(name)) throw new Error('请填写有效名称');
+  return name;
+}
+
+function metricValue(raw) {
+  if (/^[+-]?(?:nan|infinity)$/i.test(raw)) throw new Error('数值无效');
+  const num = Number(raw);
+  return raw !== '' && Number.isFinite(num) && String(num) === raw ? num : raw;
+}
+
+function itemQuantity(raw) {
+  const qty = Number(raw);
+  if (!(qty > 0 && qty <= Number.MAX_SAFE_INTEGER)) throw new Error('数量无效');
+  return qty;
+}
+
+// Quote only cells that would not round-trip through a single trimmed text column.
+function quickCell(value) {
+  const text = String(value ?? '');
+  return /["\\\r\n:：|]/.test(text) || text.trim() !== text ? JSON.stringify(text) : text;
+}
+
+function quickRows(text, columns) {
+  const separator = columns === 2 ? /[:：]/ : /\|/;
+  return text.split('\n').filter(line => line.trim()).map(line => {
+    const cells = [];
+    let rest = line.trim();
+    for (;;) {
+      if (rest.startsWith('"')) {
+        const quoted = rest.match(/^"(?:\\.|[^"\\])*"/);
+        if (!quoted) throw new Error('引号未闭合');
+        cells.push(JSON.parse(quoted[0]));
+        rest = rest.slice(quoted[0].length).trimStart();
+      } else {
+        const end = rest.search(separator);
+        cells.push((end < 0 ? rest : rest.slice(0, end)).trim());
+        rest = end < 0 ? '' : rest.slice(end);
+      }
+      if (!rest) break;
+      if (!separator.test(rest[0]) || cells.length >= columns) throw new Error('分隔符异常，请用双引号包住含分隔符的字段');
+      rest = rest.slice(1).trimStart();
+    }
+    if (cells.length !== columns) throw new Error(`每行应有 ${columns} 列`);
+    return cells;
+  });
+}
+
+function quickMetrics(fields) {
+  return Object.entries(fields || {}).map(([k, v]) => `${quickCell(k)}: ${quickCell(v)}`).join('\n');
+}
+
+function clearEditedSources(next, prev) {
+  if (!next.sources) return;
+  for (const key of Object.keys(next.sources)) if (next[key] !== prev[key]) delete next.sources[key];
+}
+
+// Resolve the displayed identity again inside the write lock: archive publication can reorder rows.
+function editRpgCard(ledger, kind, row, action, patch, turn) {
+  const { rpg } = ledger;
+  rpg.initialized = true;
+  if (isMetric(kind)) {
+    const key = row?.key || checkedName(patch.key);
+    const fields = rpg[kind];
+    if (Object.hasOwn(fields, key) !== Boolean(row)) throw new Error('键已存在或已移除');
+    const locks = new Set(rpg.lockedFields[kind]);
+    const locked = locks.delete(key);
+    if (action === 'lock') {
+      if (!locked) locks.add(key);
+    } else {
+      const previous = fields[key];
+      const source = rpg.sources[kind][key];
+      if (action === 'delete' || patch.key !== undefined) {
+        delete fields[key];
+        delete rpg.sources[kind][key];
+      }
+      if (action === 'save') {
+        const next = checkedName(patch.key ?? key);
+        if (next !== key && Object.hasOwn(fields, next)) throw new Error('键已存在');
+        if (locked) locks.add(next);
+        if (locked && next !== key) {
+          for (const { snapshot } of [...ledger.undoLog, ...ledger.sparseCheckpoints]) {
+            const past = snapshot.rpg;
+            if (!Object.hasOwn(past[kind], key)) continue;
+            if (Object.hasOwn(past[kind], next)) throw new Error('历史快照已有同名键');
+            past[kind][next] = past[kind][key];
+            delete past[kind][key];
+            const sources = past.sources[kind];
+            if (sources[key]) sources[next] = sources[key];
+            else delete sources[next];
+            delete sources[key];
+            past.lockedFields[kind] = past.lockedFields[kind].map(k => k === key ? next : k);
+          }
+        }
+        fields[next] = patch.value === undefined ? previous : metricValue(patch.value);
+        if (patch.value === undefined && source) rpg.sources[kind][next] = source;
+        else delete rpg.sources[kind][next];
+      }
+    }
+    rpg.lockedFields[kind] = [...locks];
+    return;
+  }
+  const rows = rpg[kind];
+  const identity = kind === 'inventory' ? inventoryKey : item => stateField(item, 'name', kind);
+  const key = row && identity(row);
+  const index = row ? rows.findIndex(item => identity(item) === key) : -1;
+  const prev = rows[index];
+  if (row && !prev) throw new Error('记录已移除，请刷新后重试');
+  if (action === 'delete') { rows.splice(index, 1); return; }
+  if (action === 'lock') { prev.locked = !prev.locked; return; }
+  if (!prev && kind === 'companions' && rows.length >= 12) throw new Error('同行人数已达 12 人上限');
+  const next = { ...prev, ...patch, lastChangedTurn: turn };
+  if (kind === 'inventory') next.sources ??= {};
+  next.name = checkedName(patch.name ?? stateField(prev, 'name', kind));
+  if (kind === 'quests') next.title = next.name;
+  if (kind === 'inventory') {
+    if (patch.qty !== undefined) next.qty = itemQuantity(patch.qty);
+    for (const k of ['owner', 'quality']) if (next[k]) next[k] = checkedName(next[k]);
+  }
+  if (patch.affinity === '') delete next.affinity;
+  else if (patch.affinity !== undefined) next.affinity = metricValue(patch.affinity);
+  if (patch.gear !== undefined) next.gear = patch.gear.split(/[,，、]/).map(s => s.trim()).filter(Boolean).map(checkedName);
+  if (patch.note !== undefined && prev?.desc && (!prev.note || !patch.note)) {
+    next.desc = patch.note;
+    delete next.note;
+  }
+  const nextKey = identity(next);
+  if (rows.some(item => item !== prev && identity(item) === nextKey)) throw new Error('同名记录已存在');
+  if (prev?.locked && nextKey !== key) {
+    for (const { snapshot } of [...ledger.undoLog, ...ledger.sparseCheckpoints]) {
+      const past = snapshot.rpg[kind];
+      const i = past.findIndex(item => identity(item) === key);
+      if (i < 0) continue;
+      if (past.some(item => identity(item) === nextKey)) throw new Error('历史快照已有同名记录');
+      const renamed = { ...past[i], name: next.name };
+      if (kind === 'quests') renamed.title = next.name;
+      if (kind === 'inventory') {
+        for (const k of ['owner', 'quality']) {
+          if (next[k]) renamed[k] = next[k];
+          else delete renamed[k];
+        }
+      }
+      clearEditedSources(renamed, past[i]);
+      past[i] = renamed;
+    }
+  }
+  clearEditedSources(next, prev);
+  if (prev) rows[index] = next;
+  else rows.push(next);
+}
+
+// Release only the submitted form, never changes typed while its save was pending.
+function captureDraft(root) {
+  const fields = Array.from(root?.querySelectorAll?.('input, textarea, select, [data-ttm-draft]') || []);
+  const values = fields.map(field => [field.value, field.checked, field.childElementCount]);
+  return () => {
+    if (fields.some((field, i) => !field.isConnected || field.value !== values[i][0]
+      || field.checked !== values[i][1] || field.childElementCount !== values[i][2])) return false;
+    for (const field of fields) field.removeAttribute('data-ttm-draft');
+    return true;
+  };
 }
 
 function triggerBlobDownload(filename, jsonText) {
@@ -221,11 +471,13 @@ export class MemoryWorkbenchUI {
         container.appendChild(card);
         card.querySelector('#ttm-open-workbench-btn')?.addEventListener('click', () => this.open());
         card.querySelector('#ttm-quick-extract-btn')?.addEventListener('click', async () => {
+          const { chatEpoch, ledger } = this.ctrl;
           try {
             await this.ctrl.manualExtractNow();
-            this.refreshIfOpen();
+            if (this.isCurrentChatContext(chatEpoch, ledger)) this.refreshIfOpen();
           } catch (err) {
-            this.open();
+            if (!this.isCurrentChatContext(chatEpoch, ledger)) return;
+            if (!this.overlay || this.overlay.style.display === 'none') this.open();
             this.setStatus(`归档失败：${err.message}`);
           }
         });
@@ -368,7 +620,8 @@ export class MemoryWorkbenchUI {
   refreshIfOpen({ force = false } = {}) {
     this.updateHealthIndicator();
     if (!this.overlay || this.overlay.style.display === 'none') return;
-    if (!force && (this.isUserEditingInput() || this.apiActionBusy || this.isDraggingGraph)) {
+    const editingState = this.overlay.querySelector?.('.ttm-state-editor:not([hidden]), #ttm-rpg-quick[open], #ttm-rel-edit-drawer:not([hidden]), .ttm-dos-edit-box, .ttm-tl-edit, [data-ttm-draft]');
+    if (!force && (editingState || this.isUserEditingInput() || this.apiActionBusy || this.isDraggingGraph)) {
       this.pendingBackgroundRefresh = true;
       const health = this.ctrl?.syncHealth;
       if (!this.ctrl?.vectorSyncState?.running && health && (health.state === 'error' || health.state === 'retrying') && health.message) {
@@ -383,6 +636,7 @@ export class MemoryWorkbenchUI {
   render() {
     this.updateHealthIndicator();
     if (!this.overlay) return;
+    this.pendingBackgroundRefresh = false;
 
     const prevGraphBox = this.overlay.querySelector('#ttm-svg-graph-wrap');
     if (prevGraphBox?._ttmGraphResizeObserver) {
@@ -430,6 +684,12 @@ export class MemoryWorkbenchUI {
             <button type="button" class="ttm-tbtn" id="ttm-hdr-fullscreen" aria-pressed="${this.isFullscreen ? 'true' : 'false'}">${this.isFullscreen ? '退出全屏' : '全屏'}</button>
             <button type="button" class="ttm-icon-close" id="ttm-hdr-close" aria-label="关闭">${ICON_CLOSE}</button>
           </div>
+        <nav class="ttm-tabs" aria-label="工作台分区">
+          <button type="button" class="ttm-tab ${this.activeTab === 'scene' ? 'active' : ''}" data-tab="scene" ${this.activeTab === 'scene' ? 'aria-current="page"' : ''}>现场状态</button>
+          <button type="button" class="ttm-tab ${this.activeTab === 'relations' ? 'active' : ''}" data-tab="relations" ${this.activeTab === 'relations' ? 'aria-current="page"' : ''}>人物关系</button>
+          <button type="button" class="ttm-tab ${this.activeTab === 'episodes' ? 'active' : ''}" data-tab="episodes" ${this.activeTab === 'episodes' ? 'aria-current="page"' : ''}>记忆纪事${hasChat ? `<span class="ttm-tab-count">${epCount}</span>` : ''}</button>
+          <button type="button" class="ttm-tab ${this.activeTab === 'tools' ? 'active' : ''}" data-tab="tools" ${this.activeTab === 'tools' ? 'aria-current="page"' : ''}>接口与维护</button>
+        </nav>
         </header>
 
         ${showHealth ? `
@@ -442,14 +702,8 @@ export class MemoryWorkbenchUI {
           </div>
         ` : ''}
 
-        <div id="ttm-status-banner" class="ttm-status-banner" style="display:${this.statusMessage ? 'block' : 'none'}">${esc(this.statusMessage)}</div>
+        <div id="ttm-status-banner" role="status" class="ttm-status-banner" style="display:${this.statusMessage ? 'block' : 'none'}">${esc(this.statusMessage)}</div>
 
-        <nav class="ttm-tabs" aria-label="工作台分区">
-          <button type="button" class="ttm-tab ${this.activeTab === 'scene' ? 'active' : ''}" data-tab="scene" ${this.activeTab === 'scene' ? 'aria-current="page"' : ''}>现场状态</button>
-          <button type="button" class="ttm-tab ${this.activeTab === 'relations' ? 'active' : ''}" data-tab="relations" ${this.activeTab === 'relations' ? 'aria-current="page"' : ''}>人物关系</button>
-          <button type="button" class="ttm-tab ${this.activeTab === 'episodes' ? 'active' : ''}" data-tab="episodes" ${this.activeTab === 'episodes' ? 'aria-current="page"' : ''}>记忆纪事${hasChat ? `<span class="ttm-tab-count">${epCount}</span>` : ''}</button>
-          <button type="button" class="ttm-tab ${this.activeTab === 'tools' ? 'active' : ''}" data-tab="tools" ${this.activeTab === 'tools' ? 'aria-current="page"' : ''}>接口与维护</button>
-        </nav>
 
         <main class="ttm-body" id="ttm-tab-body"></main>
       </div>
@@ -471,7 +725,7 @@ export class MemoryWorkbenchUI {
         if (this.ctrl.chatEpoch !== renderedEpoch) return;
         this.setStatus(`归档失败：${err.message}`);
       }
-      this.render();
+      this.refreshIfOpen();
     });
 
     this.overlay.querySelector('#ttm-health-retry')?.addEventListener('click', async () => {
@@ -486,8 +740,7 @@ export class MemoryWorkbenchUI {
         if (this.ctrl.chatEpoch !== renderedEpoch) return;
         this.setStatus(`重试归档失败：${err.message}`);
       }
-      this.updateHealthIndicator();
-      this.render();
+      this.refreshIfOpen();
     });
 
     const renderedEpoch = this.ctrl.chatEpoch;
@@ -502,7 +755,7 @@ export class MemoryWorkbenchUI {
           });
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           this.setStatus(ledger.mode === 'rpg' ? '已切换至 RPG 养成模式（属性与行囊面板已激活）' : '已切换至沉浸剧情模式（RPG 面板暂停注入，数据完整保留）');
-          this.render();
+          this.refreshIfOpen();
         } catch (err) {
           if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`切换模式失败：${err.message}`);
         }
@@ -519,6 +772,14 @@ export class MemoryWorkbenchUI {
 
     this.collectDraftSettings = null;
     const body = this.overlay.querySelector('#ttm-tab-body');
+    // A blurred form is still a draft. Inline editors have their own save/cancel lifecycle.
+    const markDraft = ({ target }) => {
+      if (!target.closest('.ttm-state-editor, #ttm-rel-edit-drawer, .ttm-dos-edit-box, .ttm-tl-edit, #ttm-ep-search')) {
+        target.setAttribute('data-ttm-draft', '');
+      }
+    };
+    body.addEventListener?.('input', markDraft);
+    body.addEventListener?.('change', markDraft);
     if (!hasChat && this.activeTab !== 'tools') {
       body.innerHTML = '<div class="ttm-empty-hint">请先打开一个角色聊天存档，或前往「接口与维护」配置后勤模型接口。</div>';
     } else if (this.activeTab === 'scene') {
@@ -560,6 +821,73 @@ export class MemoryWorkbenchUI {
     }
   }
 
+  bindStateGroup(group, kind, rows, epoch, ledger) {
+    const keys = Object.keys(STATE_GROUPS[kind][1]);
+    let initial;
+    group.addEventListener('click', async ev => {
+      const btn = ev.target.closest('button[data-action]');
+      if (!btn || !this.isCurrentChatContext(epoch, ledger)) return;
+      const action = btn.dataset.action;
+      const card = btn.closest('.ttm-state-card');
+      const row = card && rows[card.dataset.index];
+      const editor = (card || group).querySelector('.ttm-state-editor');
+      if (action === 'cancel') {
+        editor.hidden = true;
+        editor.innerHTML = '';
+        if (this.pendingBackgroundRefresh) this.refreshIfOpen();
+        return;
+      }
+      const open = this.overlay?.querySelector('.ttm-state-editor:not([hidden]), #ttm-rpg-quick[open]');
+      if (open && (open !== editor || action !== 'save')) {
+        this.setStatus('请先保存或关闭当前编辑');
+        open.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      if (action === 'add' || action === 'edit') {
+        editor.innerHTML = stateEditor(kind, row || {});
+        editor.hidden = false;
+        initial = keys.map(key => editor.querySelector(`[name="${key}"]`).value);
+        editor.querySelector('input')?.focus?.();
+        return;
+      }
+      if (action === 'delete' && !window.confirm(`删除「${row.key || stateField(row, 'name', kind)}」？`)) return;
+      const patch = {};
+      const release = action === 'save' && captureDraft(editor);
+      if (release) {
+        keys.forEach((key, i) => {
+          const value = editor.querySelector(`[name="${key}"]`).value;
+          if (!row || value !== initial[i]) patch[key] = value.trim();
+        });
+      }
+      btn.disabled = true;
+      try {
+        let result;
+        if (kind === 'authority') {
+          if (action === 'delete') result = await this.ctrl.removeAuthorityEntry(row.id);
+          else {
+            const entry = row ? { id: row.id } : { id: `authority:${crypto.getRandomValues(new Uint32Array(3)).join('-')}`, locked: true };
+            result = await this.ctrl.upsertAuthorityEntry(action === 'lock' ? { ...entry, locked: !row.locked } : { ...entry, ...patch });
+          }
+        } else {
+          const turn = Math.max(0, this.ctrl.getCurrentTurnIndex());
+          result = await this.ctrl.mutateAndPersistLedger(cand => editRpgCard(cand, kind, row, action, patch, turn));
+        }
+        if (!this.isCurrentChatContext(epoch, ledger)) return;
+        if (!result.changed) throw new Error('请检查键值、重复项或 20 条上限');
+        this.setStatus(`${STATE_GROUPS[kind][0]}已更新`);
+        if (release && release()) {
+          editor.hidden = true;
+          editor.innerHTML = '';
+        }
+        this.refreshIfOpen();
+      } catch (err) {
+        if (this.isCurrentChatContext(epoch, ledger)) this.setStatus(`更新失败：${err.message}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   renderSceneTab(container) {
     const ledger = this.ctrl.ledger;
     const settings = this.ctrl.settings;
@@ -568,15 +896,25 @@ export class MemoryWorkbenchUI {
     const keepVisible = getEffectiveKeepVisible(ledger, settings);
     const sc = ledger.scene || {};
     const rpg = ledger.rpg || {};
+    const showVariants = rpg.inventory?.some(it => it.owner || it.quality);
+    const kinds = ledger.mode === 'rpg' ? Object.keys(STATE_GROUPS) : ['authority'];
+    const groups = kinds.map(kind => [kind, stateRows(ledger, kind)]);
 
     container.innerHTML = `
+      <section class="ttm-section ttm-authority">${stateGroup(...groups[0])}
+        <p class="ttm-section-desc">最多 20 条 · 新增默认锁定，解锁后允许 AI 随剧情更新。</p>
+      </section>
+      ${ledger.mode === 'rpg' ? `<section class="ttm-section ttm-dashboard">
+        <div class="ttm-state-head"><h3>${esc(rpg.worldLabel || 'RPG 养成')}</h3><span class="ttm-muted">锁定后仅可手动修改</span></div>
+        ${groups.slice(1).map(group => stateGroup(...group)).join('')}
+      </section>` : ''}
       <section class="ttm-section">
         <div class="ttm-section-head">
           <div>
             <h3>归档节奏与楼层瘦身</h3>
             <p class="ttm-section-desc">控制当前聊天存档的后台提取频率与旧楼层自动折叠策略。</p>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div class="ttm-state-actions">
             <button type="button" class="ttm-btn ttm-btn-ghost" id="ttm-unhide-all">恢复全部隐藏楼层</button>
             <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-save-cadence">应用设置</button>
           </div>
@@ -646,10 +984,11 @@ export class MemoryWorkbenchUI {
         </div>
       </section>
 
-      <section class="ttm-section ${ledger.mode !== 'rpg' ? 'ttm-section-muted' : ''}">
+      <details class="ttm-section ttm-disclosure" id="ttm-rpg-quick">
+        <summary>RPG 快速编辑 · 批量文本</summary>
+        <p class="ttm-section-desc">含分隔符或换行的字段用 JSON 双引号包住，换行写作 \\n。锁定项请在卡片中修改。</p>
         <div class="ttm-section-head">
           <div>
-            <h3>RPG 状态与行囊面板</h3>
             ${ledger.mode !== 'rpg' ? '<p class="ttm-section-desc">当前处于沉浸剧情模式，此面板暂停向主模型注入，切换至 RPG 养成模式即生效。</p>' : ''}
           </div>
           <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-save-rpg">保存面板</button>
@@ -657,33 +996,38 @@ export class MemoryWorkbenchUI {
         <div class="ttm-grid-2">
           <label class="ttm-field">
             <span>面板世界观标题</span>
-            <input type="text" id="ttm-rpg-label" placeholder="如：修仙道途 / 调查员状态" value="${esc(rpg.worldLabel)}">
+            <input type="text" id="ttm-rpg-label" placeholder="如：修仙道途 / 调查员状态" value="${esc(quickCell(rpg.worldLabel))}">
           </label>
           <label class="ttm-field">
             <span>属性 / 状态（每行 键: 值）</span>
-            <textarea id="ttm-rpg-stats" rows="3">${esc(Object.entries(rpg.stats || {}).map(([k, v]) => `${k}: ${v}`).join('\n'))}</textarea>
+            <textarea id="ttm-rpg-stats" rows="3">${esc(quickMetrics(rpg.stats))}</textarea>
           </label>
           <label class="ttm-field">
             <span>资源 / 数值（每行 键: 值）</span>
-            <textarea id="ttm-rpg-res" rows="3">${esc(Object.entries(rpg.resources || {}).map(([k, v]) => `${k}: ${v}`).join('\n'))}</textarea>
+            <textarea id="ttm-rpg-res" rows="3">${esc(quickMetrics(rpg.resources))}</textarea>
           </label>
           <label class="ttm-field">
-            <span>随身物品（每行 物品名 | 数量 | 说明）</span>
-            <textarea id="ttm-rpg-inv" rows="3">${esc((rpg.inventory || []).map((it) => `${it.name} | ${it.qty ?? 1} | ${it.desc || ''}`).join('\n'))}</textarea>
+            <span>随身物品（每行 物品名 | 数量 | ${showVariants ? '持有人 | 品质 | ' : ''}说明）</span>
+            <textarea id="ttm-rpg-inv" rows="3">${esc((rpg.inventory || []).map(it => [it.name, it.qty ?? 1, ...(showVariants ? [it.owner, it.quality] : []), stateField(it, 'note', 'inventory')].map(quickCell).join(' | ')).join('\n'))}</textarea>
           </label>
         </div>
         <label class="ttm-field" style="margin-top:10px;">
           <span>任务与目标（每行 任务名 | active/done/failed | 进展说明）</span>
-          <textarea id="ttm-rpg-quests" rows="2">${esc((rpg.quests || []).map((q) => `${q.name} | ${q.status || 'active'} | ${q.desc || ''}`).join('\n'))}</textarea>
+          <textarea id="ttm-rpg-quests" rows="2">${esc((rpg.quests || []).map(q => [q.title || q.name, q.status || 'active', stateField(q, 'note', 'quests')].map(quickCell).join(' | ')).join('\n'))}</textarea>
         </label>
-      </section>
+      </details>
     `;
 
     const renderedEpoch = this.ctrl.chatEpoch;
+    for (const [kind, rows] of groups) this.bindStateGroup(container.querySelector(`#ttm-state-${kind}`), kind, rows, renderedEpoch, ledger);
+    container.querySelector('#ttm-rpg-quick')?.addEventListener('toggle', ev => {
+      if (!ev.target.open && this.pendingBackgroundRefresh) this.refreshIfOpen();
+    });
 
-    container.querySelector('#ttm-save-cadence')?.addEventListener('click', async () => {
+    container.querySelector('#ttm-save-cadence')?.addEventListener('click', async ev => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       try {
+        const release = captureDraft(ev?.currentTarget.closest('.ttm-section'));
         const cadence = {
           autoExtract: container.querySelector('#ttm-chat-auto-extract').checked,
           extractInterval: Math.min(30, Math.max(1, Number(container.querySelector('#ttm-chat-interval').value) || 4)),
@@ -695,7 +1039,8 @@ export class MemoryWorkbenchUI {
         await this.ctrl.applyAutoHideNow();
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus('已保存归档节奏并同步楼层隐藏范围');
-        this.render();
+        release();
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存归档设置失败：${err.message}`);
       }
@@ -709,30 +1054,37 @@ export class MemoryWorkbenchUI {
         const restored = await this.ctrl.restoreHiddenFloorsNow();
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus(`已恢复插件自动隐藏的 ${restored} 层对话（手动隐藏楼层未受影响）`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`恢复隐藏楼层失败：${err.message}`);
       }
     });
 
+    const rosterList = container.querySelector('#ttm-roster-list');
+    const removeRoster = row => {
+      rosterList.setAttribute('data-ttm-draft', '');
+      row?.remove();
+    };
     container.querySelector('#ttm-add-roster')?.addEventListener('click', () => {
       const row = document.createElement('div');
       row.className = 'ttm-row-3';
       row.innerHTML = '<input type="text" class="ttm-r-name" placeholder="人名"><input type="text" class="ttm-r-attire" placeholder="当前衣着 / 外貌"><div style="display:flex;gap:6px;"><input type="text" class="ttm-r-status" style="flex:1" placeholder="当前状态 / 伤势 / 动作"><button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ttm-btn-danger">移除</button></div>';
-      row.querySelector('button').addEventListener('click', () => row.remove());
-      container.querySelector('#ttm-roster-list').appendChild(row);
+      row.querySelector('button').addEventListener('click', () => removeRoster(row));
+      rosterList.appendChild(row);
+      rosterList.setAttribute('data-ttm-draft', '');
     });
 
     container.querySelectorAll?.('.ttm-del-roster')?.forEach((btn) => {
       btn.addEventListener('click', (ev) => {
         const row = ev.currentTarget.closest('.ttm-row-3');
-        row?.remove();
+        removeRoster(row);
       });
     });
 
-    container.querySelector('#ttm-save-scene')?.addEventListener('click', async () => {
+    container.querySelector('#ttm-save-scene')?.addEventListener('click', async ev => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       try {
+        const release = captureDraft(ev?.currentTarget.closest('.ttm-section'));
         const timeAndPlace = container.querySelector('#ttm-sc-timeplace').value.trim();
         const atmosphere = container.querySelector('#ttm-sc-atmo').value.trim();
         const immediateHooks = container.querySelector('#ttm-sc-hooks').value.split('\n').map(s => s.trim()).filter(Boolean);
@@ -751,7 +1103,8 @@ export class MemoryWorkbenchUI {
         });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus('即时现场与在场名册已保存');
-        this.render();
+        release();
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存即时现场失败：${err.message}`);
       }
@@ -759,59 +1112,103 @@ export class MemoryWorkbenchUI {
 
     container.querySelector('#ttm-save-rpg')?.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-      const unsafeKeys = new Set(['__proto__', 'constructor', 'prototype']);
+      const quick = container.querySelector('#ttm-rpg-quick');
+      const release = captureDraft(quick);
+      const changed = id => {
+        const input = container.querySelector(id);
+        return input.value !== input.defaultValue;
+      };
       const parseKv = (txt) => {
         const out = {};
-        for (const line of txt.split('\n')) {
-          const idx = line.search(/[:：]/);
-          if (idx <= 0) continue;
-          const k = line.slice(0, idx).trim();
-          const rawV = line.slice(idx + 1).trim();
-          if (!k || unsafeKeys.has(k)) continue;
-          const num = Number(rawV);
-          out[k] = rawV !== '' && Number.isFinite(num) && String(num) === rawV ? num : rawV;
+        for (const [key, rawV] of quickRows(txt, 2)) {
+          const k = checkedName(key);
+          if (Object.hasOwn(out, k)) throw new Error(`${k} 重复`);
+          out[k] = metricValue(rawV);
         }
         return out;
       };
-      const splitTriple = (line) => {
-        const parts = line.split('|');
-        return [
-          (parts[0] || '').trim(),
-          (parts[1] || '').trim(),
-          parts.slice(2).join('|').trim(),
-        ];
-      };
+      const parseRows = (id, columns) => quickRows(container.querySelector(id).value, columns);
       try {
-        const worldLabel = container.querySelector('#ttm-rpg-label').value.trim();
-        const stats = parseKv(container.querySelector('#ttm-rpg-stats').value);
-        const resources = parseKv(container.querySelector('#ttm-rpg-res').value);
+        const label = container.querySelector('#ttm-rpg-label').value.trim();
+        const worldLabel = label.startsWith('"') ? JSON.parse(label) : label;
+        const stats = changed('#ttm-rpg-stats') ? parseKv(container.querySelector('#ttm-rpg-stats').value) : null;
+        const resources = changed('#ttm-rpg-res') ? parseKv(container.querySelector('#ttm-rpg-res').value) : null;
         const curTurn = Math.max(0, this.ctrl.getCurrentTurnIndex?.() ?? 0);
-        const inventory = container.querySelector('#ttm-rpg-inv').value
-          .split('\n')
-          .map(splitTriple)
-          .filter(([name]) => Boolean(name))
-          .map(([name, qty, desc]) => ({ name, qty: Number.isFinite(Number(qty)) && qty !== '' ? Number(qty) : (qty || 1), desc }));
-        const quests = container.querySelector('#ttm-rpg-quests').value
-          .split('\n')
-          .map(splitTriple)
-          .filter(([name]) => Boolean(name))
-          .map(([name, status, desc]) => ({
-            name,
-            status: ['active', 'done', 'failed'].includes(status) ? status : 'active',
-            desc: desc || '',
-          }));
+        const items = changed('#ttm-rpg-inv') ? parseRows('#ttm-rpg-inv', showVariants ? 5 : 3) : null;
+        const goals = changed('#ttm-rpg-quests') ? parseRows('#ttm-rpg-quests', 3) : null;
         await this.ctrl.mutateAndPersistLedger(cand => {
-          const previous = new Map(cand.rpg.inventory.map(it => [it.name, it]));
-          for (const item of inventory) {
-            const prev = previous.get(item.name);
-            const stamp = prev && prev.qty === item.qty && (prev.desc || '') === item.desc ? prev.lastChangedTurn : curTurn;
-            if (Number.isInteger(stamp) && stamp >= 0) item.lastChangedTurn = stamp;
+          const target = cand.rpg;
+          target.initialized = true;
+          if (worldLabel !== rpg.worldLabel) {
+            target.worldLabel = worldLabel;
+            delete target.sources.worldLabel;
           }
-          Object.assign(cand.rpg, { initialized: true, worldLabel, stats, resources, inventory, quests });
+          for (const [kind, values] of Object.entries({ stats, resources })) {
+            if (!values) continue;
+            const locks = new Set(target.lockedFields[kind]);
+            for (const key of new Set([...Object.keys(rpg[kind]), ...Object.keys(values)])) {
+              const exists = Object.hasOwn(values, key);
+              if (exists && Object.hasOwn(rpg[kind], key) && String(values[key]) === String(rpg[kind][key])) continue;
+              if (locks.has(key)) throw new Error(`${key} 已锁定，请用卡片编辑`);
+              if (exists) target[kind][key] = values[key];
+              else delete target[kind][key];
+              delete target.sources[kind][key];
+            }
+          }
+          // Keep rows added during archive I/O and untouched values that changed since render.
+          for (const [kind, rows, keyOf] of [['inventory', items, inventoryKey], ['quests', goals, q => q.title || q.name]]) {
+            if (!rows) continue;
+            const original = new Map(rpg[kind].map(row => [keyOf(row), row]));
+            const current = new Map(target[kind].map(row => [keyOf(row), row]));
+            if (original.size !== rpg[kind].length || current.size !== target[kind].length) throw new Error('存在重复记录');
+            const merged = [];
+            const seen = new Set();
+            for (const [rawName, value, ...rest] of rows) {
+              const name = checkedName(rawName);
+              const item = { name };
+              if (kind === 'inventory' && showVariants) {
+                for (const field of ['owner', 'quality']) {
+                  const text = rest.shift();
+                  if (text) item[field] = checkedName(text);
+                }
+              }
+              const key = keyOf(item), old = original.get(key), live = current.get(key);
+              if (seen.has(key)) throw new Error(`${name} 重复`);
+              seen.add(key);
+              const next = { ...live, ...item };
+              if (kind === 'inventory') {
+                if (!old || String(old.qty ?? 1) !== value) next.qty = itemQuantity(value);
+              } else {
+                if (!live) next.title = name;
+                if (!Object.hasOwn(QUEST_STATUS, value)) throw new Error('任务状态无效');
+                if (old?.status !== value) next.status = value;
+              }
+              const [note] = rest;
+              if (!old || note !== String(stateField(old, 'note', kind))) next[live?.note ? 'note' : 'desc'] = note;
+              if (old && !live) {
+                if (next.qty !== undefined || next.status !== undefined || next.desc !== undefined) throw new Error(`${name} 已移除，请刷新后重试`);
+                continue;
+              }
+              if (!live || Object.keys(next).some(k => next[k] !== live[k])) {
+                if (live?.locked) throw new Error(`${name} 已锁定，请用卡片编辑`);
+                clearEditedSources(next, live);
+                if (kind === 'inventory') next.sources ??= {};
+                next.lastChangedTurn = curTurn;
+              }
+              merged.push(next);
+              current.delete(key);
+            }
+            for (const [key, row] of current) {
+              if (!original.has(key)) merged.push(row);
+              else if (row.locked) throw new Error(`${row.name} 已锁定，请用卡片编辑`);
+            }
+            target[kind] = merged;
+          }
         });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus('RPG 状态面板已保存');
-        this.render();
+        if (release()) quick.open = false;
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存 RPG 状态失败：${err.message}`);
       }
@@ -856,11 +1253,11 @@ export class MemoryWorkbenchUI {
             <span>人物关系</span>
             <div class="ttm-rel-actions">
               <button type="button" class="ttm-tbtn" id="ttm-rel-fullscreen" aria-pressed="${this.isFullscreen ? 'true' : 'false'}">${this.isFullscreen ? '退出全屏' : '全屏查看'}</button>
-              <button type="button" class="ttm-tbtn" id="ttm-rel-toggle-edit" aria-pressed="${this.relEditDrawerOpen ? 'true' : 'false'}">${this.relEditDrawerOpen ? '收起编辑' : '编辑关系'}</button>
+              <button type="button" class="ttm-tbtn" id="ttm-rel-toggle-edit" aria-pressed="false">编辑关系</button>
             </div>
           </div>
 
-          <div class="ttm-edit-drawer" id="ttm-rel-edit-drawer" ${this.relEditDrawerOpen ? '' : 'hidden'}>
+          <div class="ttm-edit-drawer" id="ttm-rel-edit-drawer" hidden>
             <div class="ttm-field">
               <label for="ttm-nf-subj">主体人名</label>
               <input type="text" id="ttm-nf-subj" placeholder="如：华仔" value="${esc(activePerson)}">
@@ -876,6 +1273,7 @@ export class MemoryWorkbenchUI {
                 <option value="生死相托">生死相托</option>
                 <option value="亲密">亲密</option>
                 <option value="信赖">信赖</option>
+                <option value="投缘">投缘</option>
                 <option value="缓和">缓和</option>
                 <option value="陌生">陌生</option>
                 <option value="戒备">戒备</option>
@@ -887,6 +1285,15 @@ export class MemoryWorkbenchUI {
               <label for="ttm-nf-pred">属性 / 谓词</label>
               <input type="text" id="ttm-nf-pred" placeholder="态度 / 身份">
             </div>
+            <label class="ttm-field"><span>认知类型</span>
+              <select id="ttm-nf-epistemic">
+                <option value="fact">客观事实</option><option value="rumor">传闻</option>
+                <option value="secret">秘辛</option><option value="belief">个人认知</option>
+              </select>
+            </label>
+            <label class="ttm-field"><span>知情者 / 持此看法的人</span>
+              <input type="text" id="ttm-nf-known-by" placeholder="多人用顿号或逗号分隔">
+            </label>
             <div class="ttm-field" style="grid-column:1 / -1;">
               <label for="ttm-nf-obj">关系描述 / 事实内容</label>
               <div style="display:flex;gap:8px;flex-wrap:wrap;">
@@ -907,6 +1314,13 @@ export class MemoryWorkbenchUI {
             </div>
           ` : ''}
 
+          ${people.length ? `<div class="ttm-graph-tools">
+            <span class="ttm-graph-legend"><span>向外</span><span>向内</span> · 拖动节点，点按切换</span>
+            <div class="ttm-state-actions">
+              <button type="button" class="ttm-btn" id="ttm-graph-less" aria-label="缩小图谱">−</button>
+              <button type="button" class="ttm-btn" id="ttm-graph-reset">复位</button>
+              <button type="button" class="ttm-btn" id="ttm-graph-more" aria-label="放大图谱">＋</button>
+            </div></div>` : ''}
           <div id="ttm-svg-graph-wrap"></div>
         </div>
 
@@ -937,9 +1351,7 @@ export class MemoryWorkbenchUI {
       this.renderGraphInspector(inspectorBox, this.ctrl.getCurrentTurnIndex(), people, syncSelectedPerson);
     };
 
-    this.relationGraphHandle = renderRelationGraphSvg(graphBox, ledger, {
-      protagonistName: protag,
-      currentTurn,
+    this.relationGraphHandle = renderRelationGraphSvg(graphBox, graphData, {
       selectedPersonName: activePerson,
       selectedKey: this.selectedGraphItem?.key || '',
       onDragStateChange: (dragging) => {
@@ -956,6 +1368,9 @@ export class MemoryWorkbenchUI {
         if (sel?.name) syncSelectedPerson(sel.name, { relayoutGraph: false });
       },
     });
+    container.querySelector('#ttm-graph-less')?.addEventListener('click', () => this.relationGraphHandle?.zoom(-0.25));
+    container.querySelector('#ttm-graph-more')?.addEventListener('click', () => this.relationGraphHandle?.zoom(0.25));
+    container.querySelector('#ttm-graph-reset')?.addEventListener('click', () => this.relationGraphHandle?.reset());
 
     this.renderGraphInspector(inspectorBox, currentTurn, people, syncSelectedPerson);
 
@@ -969,38 +1384,73 @@ export class MemoryWorkbenchUI {
       this.toggleFullscreen();
     });
 
-    container.querySelector('#ttm-rel-toggle-edit')?.addEventListener('click', () => {
-      this.relEditDrawerOpen = !this.relEditDrawerOpen;
-      const drawer = container.querySelector('#ttm-rel-edit-drawer');
-      const btn = container.querySelector('#ttm-rel-toggle-edit');
-      if (drawer) drawer.hidden = !this.relEditDrawerOpen;
-      if (btn) {
-        btn.setAttribute('aria-pressed', this.relEditDrawerOpen ? 'true' : 'false');
-        btn.textContent = this.relEditDrawerOpen ? '收起编辑' : '编辑关系';
-      }
+    const drawer = container.querySelector('#ttm-rel-edit-drawer');
+    const toggle = container.querySelector('#ttm-rel-toggle-edit');
+    const add = container.querySelector('#ttm-nf-add');
+    this.relEditDrawerOpen = false;
+    let editingId = null;
+    const setDrawer = (open, fact = null) => {
+      this.relEditDrawerOpen = open;
+      drawer.hidden = !open;
+      toggle.setAttribute('aria-pressed', String(open));
+      toggle.textContent = open ? '取消编辑' : '编辑关系';
+      editingId = fact?.id ?? null;
+      add.textContent = fact ? '保存修改' : '写入关系';
+      subjTouched = Boolean(fact);
+      subjInput.value = fact?.subject || this.selectedGraphItem?.name || '';
+      container.querySelector('#ttm-nf-target').value = fact?.target || '';
+      container.querySelector('#ttm-nf-pred').value = fact?.predicate || '';
+      container.querySelector('#ttm-nf-obj').value = fact?.object || '';
+      container.querySelector('#ttm-nf-trend').value = fact?.trend || '';
+      container.querySelector('#ttm-nf-epistemic').value = fact?.epistemic || 'fact';
+      container.querySelector('#ttm-nf-known-by').value = fact?.knownBy?.join('、') || '';
+      if (open) drawer.scrollIntoView?.({ block: 'nearest' });
+      else if (this.pendingBackgroundRefresh) this.refreshIfOpen();
+    };
+    toggle.addEventListener('click', () => setDrawer(!this.relEditDrawerOpen));
+    inspectorBox.addEventListener('click', ev => {
+      const btn = ev.target.closest('[data-edit-fact]');
+      if (!btn) return;
+      const fact = ledger.facts.find(f => f.id === btn.dataset.editFact);
+      if (fact) setDrawer(true, fact);
     });
 
     const renderedEpoch = this.ctrl.chatEpoch;
-    container.querySelector('#ttm-nf-add')?.addEventListener('click', async () => {
+    add.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      const release = captureDraft(drawer);
       const subject = container.querySelector('#ttm-nf-subj').value.trim();
       const target = container.querySelector('#ttm-nf-target').value.trim() || null;
       const trend = container.querySelector('#ttm-nf-trend').value || null;
       const predicate = container.querySelector('#ttm-nf-pred').value.trim() || (target ? '态度' : '设定');
       const object = container.querySelector('#ttm-nf-obj').value.trim();
+      const epistemic = container.querySelector('#ttm-nf-epistemic').value;
+      const knownBy = container.querySelector('#ttm-nf-known-by').value.split(/[,，、]/).map(cleanName).filter(Boolean);
+      const factId = editingId;
       if (!subject || !object) {
         this.setStatus('请至少填写「主体人名」和「关系描述 / 事实内容」');
         return;
       }
       try {
-        const syncRes = await this.ctrl.mutateAndPersistLedger(cand => Boolean(applyFactUpdate(cand, {
-          subject,
-          target,
-          isRelation: Boolean(target),
-          predicate,
-          object,
-          trend,
-        }, Math.max(0, currentTurn), { trustedUserEdit: true })), { syncGraph: true });
+        const syncRes = await this.ctrl.mutateAndPersistLedger(cand => {
+          const old = factId && cand.facts.find(f => f.id === factId && f.validUntilTurn === null);
+          if (factId && !old) return false;
+          const turn = Math.max(0, currentTurn);
+          const count = cand.facts.length;
+          const next = applyFactUpdate(cand, {
+            subject, target, predicate, object, trend, epistemic, knownBy, pinned: old?.pinned,
+          }, turn, { trustedUserEdit: true });
+          if (!next) return false;
+          // Changing scope must not silently replace an independent fact in the destination scope.
+          if (old && old !== next && old.validUntilTurn === null) {
+            if (next.evolvedFrom || cand.facts.length === count) throw new Error('目标视角已有同类事实，请直接编辑该条');
+            old.validUntilTurn = turn;
+            old.supersededBy = next.id;
+            next.evolvedFrom = old.id;
+          }
+          syncLocalChapters(cand, this.ctrl.getChatArray());
+          return true;
+        }, { syncGraph: true });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         if (!syncRes.changed) {
           this.setStatus('写入事实未生效，请检查输入内容');
@@ -1008,11 +1458,14 @@ export class MemoryWorkbenchUI {
         }
         const canon = resolveCanonicalName(ledger.aliases, subject);
         this.selectedGraphItem = { type: 'node', key: `node:${canon}`, name: canon };
-        this.relEditDrawerOpen = false;
+        if (editingId === factId && release()) {
+          this.relEditDrawerOpen = false;
+          drawer.hidden = true;
+        }
         this.setStatus(syncRes?.synced === false
           ? '已写入事实到本地，但检索库同步未完成（可稍后重试）'
           : '已写入关系事实，旧状态已自动归入历史记录');
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`写入事实失败：${err.message}`);
       }
@@ -1024,14 +1477,17 @@ export class MemoryWorkbenchUI {
       ? `${f.object}（${f.predicate}）`
       : f.object;
     const turnBadge = showTurns
-      ? `<span class="ttm-muted" style="margin-right:6px;font-variant-numeric:tabular-nums;">[${f.validUntilTurn !== null ? `#${f.validFromTurn + 1}–#${f.validUntilTurn}` : `#${f.validFromTurn + 1}起`}]</span>`
+      ? `<span class="ttm-muted" style="margin-right:6px;font-variant-numeric:tabular-nums;">[${esc(f.validUntilTurn !== null ? `#${f.validFromTurn + 1}–#${f.validUntilTurn}` : `#${f.validFromTurn + 1}起`)}]</span>`
       : '';
+    const perspective = perspectiveLabel(f).slice(1, -1).replace('·', ' · ');
+    const badge = perspective ? `<span class="ttm-tag ttm-perspective" data-epistemic="${esc(f.epistemic || 'fact')}">${esc(perspective)}</span>` : '';
     return `
       <div class="ttm-bond">
         <span class="ttm-bond-who">${esc(labelName)}：</span>
-        <span class="ttm-bond-desc">${turnBadge}${esc(desc)}</span>
+        <span class="ttm-bond-desc">${turnBadge}${badge}${esc(desc)}</span>
         <span class="ttm-bond-end">
           ${f.trend ? `<span class="ttm-trend" data-trend="${esc(f.trend)}">${esc(f.trend)}</span>` : ''}
+          ${!showTurns ? `<button type="button" class="ttm-act" data-edit-fact="${esc(f.id)}" aria-label="编辑事实">编辑</button>` : ''}
           ${showPin ? `<button type="button" class="ttm-act ${f.pinned ? 'is-pinned' : ''}" data-pin-fact="${esc(f.id)}" title="${f.pinned ? '取消钉住' : '钉住此事实'}" aria-label="${f.pinned ? '取消钉住' : '钉住'}">${f.pinned ? '★' : '☆'}</button>` : ''}
           <button type="button" class="ttm-act" data-del-fact="${esc(f.id)}" title="删除此条记录" aria-label="删除">×</button>
         </span>
@@ -1200,11 +1656,14 @@ export class MemoryWorkbenchUI {
       this.dossierEditing = !this.dossierEditing;
       this.renderGraphInspector(box, currentTurn, people, onPickPerson);
       if (this.dossierEditing) box.querySelector('#ttm-dos-sum')?.focus?.();
+      else if (this.pendingBackgroundRefresh) this.refreshIfOpen();
     });
 
     box.querySelector('#ttm-dos-save')?.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
       try {
+        const editor = box.querySelector('.ttm-dos-edit-box');
+        const release = captureDraft(editor);
         const nextCore = box.querySelector('#ttm-dos-core')?.value.trim() ?? (dossier.core || '');
         const nextSum = box.querySelector('#ttm-dos-sum').value.trim();
         const nextTags = box.querySelector('#ttm-dos-tags').value.split(/[,，]/).map((s) => s.trim()).filter(Boolean).slice(-12);
@@ -1217,9 +1676,11 @@ export class MemoryWorkbenchUI {
         };
         await this.ctrl.mutateAndPersistLedger(cand => { cand.dossiers[name] = nextEntry; });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        if (!release()) return;
         this.dossierEditing = false;
+        editor.remove();
         this.setStatus(`已保存「${name}」人物档案`);
-        this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex(), people, onPickPerson);
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存档案失败：${err.message}`);
       }
@@ -1232,6 +1693,7 @@ export class MemoryWorkbenchUI {
 
     box.querySelector('#ttm-al-add')?.addEventListener('click', async () => {
       if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+      const release = captureDraft(aliasDisc);
       const from = box.querySelector('#ttm-al-from').value.trim();
       const to = box.querySelector('#ttm-al-to').value.trim();
       try {
@@ -1242,7 +1704,8 @@ export class MemoryWorkbenchUI {
         }
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus(`已将「${from}」归并至「${to}」`);
-        this.render();
+        release();
+        this.refreshIfOpen();
       } catch (err) {
         if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`保存别名失败：${err.message}`);
       }
@@ -1254,7 +1717,7 @@ export class MemoryWorkbenchUI {
         try {
           await this.ctrl.mutateAndPersistLedger(cand => { delete cand.aliases[btn.dataset.alias]; }, { syncGraph: true });
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-          this.render();
+          this.refreshIfOpen();
         } catch (err) {
           if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`移除别名失败：${err.message}`);
         }
@@ -1272,7 +1735,7 @@ export class MemoryWorkbenchUI {
             f.userLocked = true;
           }, { syncGraph: true });
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-          this.renderGraphInspector(box, this.ctrl.getCurrentTurnIndex(), people, onPickPerson);
+          this.refreshIfOpen();
         } catch (err) {
           if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`更新钉住状态失败：${err.message}`);
         }
@@ -1285,10 +1748,11 @@ export class MemoryWorkbenchUI {
         try {
           await this.ctrl.mutateAndPersistLedger(cand => {
             cand.facts = cand.facts.filter(x => x.id !== btn.dataset.delFact);
+            syncLocalChapters(cand, this.ctrl.getChatArray());
             cand.indexMeta.dirty = true;
           }, { syncGraph: true });
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
-          this.render();
+          this.refreshIfOpen();
         } catch (err) {
           if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`删除事实失败：${err.message}`);
         }
@@ -1379,7 +1843,7 @@ export class MemoryWorkbenchUI {
       const baseList = [...(ledger.episodes || [])].reverse();
       const filtered = baseList.filter((ep) => {
         if (this.episodeFilter === 'pinned' && !ep.pinned) return false;
-        if (this.episodeFilter === 'hooks' && !(ep.hook && !ep.hookResolved)) return false;
+        if (this.episodeFilter === 'hooks' && getEffectiveHookStatus(ep) !== 'open') return false;
         if (!q) return true;
         const hay = `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.entities || []).join(' ')} ${ep.hook || ''}`.toLowerCase();
         return hay.includes(q);
@@ -1414,6 +1878,7 @@ export class MemoryWorkbenchUI {
                 </li>
               ` : '';
               const isEditing = this.editingEpisodeId === ep.id;
+              const hookStatus = getEffectiveHookStatus(ep);
               const floorText = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}–#${ep.endTurn + 1}`;
               const itemClasses = [
                 'ttm-tl-item',
@@ -1425,7 +1890,7 @@ export class MemoryWorkbenchUI {
                 <li class="${itemClasses}">
                   <div class="ttm-tl-meta">
                     <span class="ttm-tl-floor">${floorText}</span>
-                    ${ep.pinned ? '<span class="ttm-tl-mark">已钉住</span>' : ''}
+                    ${ep.pinned ? '<span class="ttm-tl-mark ttm-tag ttm-tag-warn">已置顶</span>' : ''}
                     ${ep.importance === 'milestone' ? '<span class="ttm-tl-mark is-milestone">里程碑</span>' : ''}
                   </div>
                   <div class="ttm-tl-main">
@@ -1448,11 +1913,11 @@ export class MemoryWorkbenchUI {
                         <h4 class="ttm-tl-title">${esc(ep.title)}</h4>
                       </div>
                       <p class="ttm-tl-summary">${esc(ep.summary)}</p>
-                      ${(ep.quotes || []).length > 0 ? `<blockquote class="ttm-tl-quotes">${ep.quotes.map((qt) => `「${esc(qt)}」`).join(' · ')}</blockquote>` : ''}
+                      ${(ep.quotes || []).map(qt => `<blockquote class="ttm-tl-quotes">${esc(qt)}</blockquote>`).join('')}
                       <div class="ttm-tl-foot">
                         <div class="ttm-tl-tags">
                           ${(ep.entities || []).map((e) => `<span class="ttm-tl-entity">${esc(e)}</span>`).join('')}
-                          ${ep.hook ? `<button type="button" class="ttm-tag ${ep.hookResolved ? 'ttm-tag-muted' : 'ttm-tag-warn'}" data-toggle-hook="${esc(ep.id)}" title="点击切换伏笔回收状态">${ep.hookResolved ? '已回收 · ' : '伏笔 · '}${esc(ep.hook)}</button>` : ''}
+                          ${hookStatus ? `<button type="button" class="ttm-tag ${hookStatus === 'open' ? 'ttm-tag-warn' : 'ttm-tag-muted'}" data-toggle-hook="${esc(ep.id)}" aria-pressed="${hookStatus === 'resolved'}" title="点击切换伏笔回收状态">${hookStatus === 'resolved' ? '已回收' : hookStatus === 'abandoned' ? '已搁置' : '未完伏笔'} · ${esc(ep.hook)}</button>` : ''}
                         </div>
                         <div class="ttm-tl-actions">
                           <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ${ep.pinned ? 'ttm-btn-primary' : ''}" data-pin-ep="${esc(ep.id)}" title="钉住后每轮常驻注入">${ep.pinned ? '取消钉住' : '钉住'}</button>
@@ -1478,7 +1943,7 @@ export class MemoryWorkbenchUI {
               ep.pinned = !ep.pinned;
               ep.userLocked = true;
             }, { syncGraph: true });
-            if (this.isCurrentChatContext(renderedEpoch, ledger)) renderList();
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) this.refreshIfOpen();
           } catch (err) {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`更新钉住状态失败：${err.message}`);
           }
@@ -1492,7 +1957,8 @@ export class MemoryWorkbenchUI {
             await this.ctrl.mutateAndPersistLedger(cand => {
               const ep = cand.episodes.find(x => x.id === btn.dataset.toggleHook);
               if (!ep) return false;
-              ep.hookResolved = !ep.hookResolved;
+              ep.hookResolved = getEffectiveHookStatus(ep) === 'open';
+              delete ep.hookStatus;
               ep.hookResolvedAtTurn = ep.hookResolved ? Math.max(0, this.ctrl.getCurrentTurnIndex()) : null;
               ep.userLocked = true;
               // Consolidation undo must not revert an explicit user decision.
@@ -1501,7 +1967,7 @@ export class MemoryWorkbenchUI {
               delete ep.dormantBy;
               delete ep.dormantAtTurn;
             }, { syncGraph: true });
-            if (this.isCurrentChatContext(renderedEpoch, ledger)) renderList();
+            if (this.isCurrentChatContext(renderedEpoch, ledger)) this.refreshIfOpen();
           } catch (err) {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) this.setStatus(`更新伏笔状态失败：${err.message}`);
           }
@@ -1541,11 +2007,14 @@ export class MemoryWorkbenchUI {
         this.newEpisodeDraft = null;
         this.episodeEditDraft = null;
         renderList();
+        if (this.pendingBackgroundRefresh) this.refreshIfOpen();
       });
 
       listWrap.querySelectorAll?.('[data-save-ep]')?.forEach((btn) => {
         btn.addEventListener('click', async () => {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+          const editor = btn.closest('.ttm-tl-edit');
+          const release = captureDraft(editor);
           const isDraft = btn.dataset.saveEp === '__draft__';
           const title = listWrap.querySelector('#ttm-ed-title').value.trim() || '未命名事件';
           const summary = listWrap.querySelector('#ttm-ed-sum').value.trim();
@@ -1597,6 +2066,7 @@ export class MemoryWorkbenchUI {
           try {
             const { changed, synced } = await this.ctrl.mutateAndPersistLedger(applyEpisodeEdit, { syncGraph: true });
             if (!changed || !this.isCurrentChatContext(renderedEpoch, ledger)) return;
+            if (!release()) return;
             if (isDraft) this.newEpisodeDraft = null;
             this.editingEpisodeId = null;
             this.episodeEditDraft = null;
@@ -1604,7 +2074,8 @@ export class MemoryWorkbenchUI {
               ? '纪事已保存到本地，但检索库同步未完成（可稍后重试）'
               : '纪事已更新并同步至检索库');
             this.syncHeaderCounts();
-            renderList();
+            editor.remove();
+            this.refreshIfOpen();
           } catch (err) {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) {
               this.setStatus(`保存纪事失败：${err.message}`);
@@ -1629,7 +2100,7 @@ export class MemoryWorkbenchUI {
             await this.ctrl.mutateAndPersistLedger(applyDel, { syncGraph: true });
             if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
             this.syncHeaderCounts();
-            renderList();
+            this.refreshIfOpen();
           } catch (err) {
             if (this.isCurrentChatContext(renderedEpoch, ledger)) {
               this.setStatus(`删除纪事失败：${err.message}`);
@@ -2256,6 +2727,7 @@ export class MemoryWorkbenchUI {
     // Drafts must never mutate live generation settings before explicit Save succeeds.
     const applyDraftBackToSettingsMemory = (draft) => {
       this.settingsDraft = draft;
+      container.querySelectorAll?.('[data-ttm-draft]:not([id^="ttm-bf-"])').forEach(field => field.removeAttribute('data-ttm-draft'));
     };
 
     const bindModelSelect = (selectId, inputId) => {
@@ -2282,7 +2754,7 @@ export class MemoryWorkbenchUI {
           draft.logisticsApi.model = models[0];
         }
         this.setStatus(`已拉取 ${models.length} 个模型，可在输入框下方下拉选择`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`拉取后勤模型失败：${err.message}`);
       }
@@ -2300,7 +2772,7 @@ export class MemoryWorkbenchUI {
           draft.embeddingApi.model = models[0];
         }
         this.setStatus(`已拉取 ${models.length} 个模型，可在下方下拉框选择`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`拉取向量模型失败：${err.message}`);
       }
@@ -2318,7 +2790,7 @@ export class MemoryWorkbenchUI {
           draft.rerankApi.model = models[0];
         }
         this.setStatus(`已拉取 ${models.length} 个模型，可在下方下拉框选择`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`拉取重排模型失败：${err.message}`);
       }
@@ -2361,6 +2833,7 @@ export class MemoryWorkbenchUI {
     const embTestBtn = container.querySelector('#ttm-emb-test');
     embTestBtn?.addEventListener('click', () => withBusyButton(embTestBtn, '探测维度中...', async () => {
       const draft = collectDraftSettings();
+      applyDraftBackToSettingsMemory(draft);
       this.openDisclosures.emb = true;
       this.setStatus('正在测试向量接口并探测维度（最长等待 15 秒）...');
       try {
@@ -2372,7 +2845,7 @@ export class MemoryWorkbenchUI {
         this.setStatus(nextEmb.enabled
           ? `向量接口连接成功（维度 ${res.dims}），已回填维度，请点击「保存全部接口设置」生效`
           : `向量接口连接成功（维度 ${res.dims}），已回填维度；如需启用请勾选开关并点击「保存全部接口设置」`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`向量连接失败：${err.message}`);
       }
@@ -2381,6 +2854,7 @@ export class MemoryWorkbenchUI {
     const rerankTestBtn = container.querySelector('#ttm-rerank-test');
     rerankTestBtn?.addEventListener('click', () => withBusyButton(rerankTestBtn, '测试重排中...', async () => {
       const draft = collectDraftSettings();
+      applyDraftBackToSettingsMemory(draft);
       this.openDisclosures.rerank = true;
       this.setStatus('正在测试重排 Reranker 接口（最长等待 15 秒）...');
       try {
@@ -2390,7 +2864,7 @@ export class MemoryWorkbenchUI {
         this.setStatus(draft.rerankApi.enabled
           ? `重排接口连接成功（相关性得分 ${res.topScore}），请点击「保存全部接口设置」生效`
           : `重排接口连接成功（相关性得分 ${res.topScore}）；如需启用请勾选开关并点击「保存全部接口设置」`);
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`重排连接失败：${err.message}`);
       }
@@ -2399,6 +2873,7 @@ export class MemoryWorkbenchUI {
     const saveApiBtn = container.querySelector('#ttm-save-api');
     saveApiBtn?.addEventListener('click', () => withBusyButton(saveApiBtn, '保存中...', async () => {
       const draft = collectDraftSettings();
+      applyDraftBackToSettingsMemory(draft);
       try {
         const prevEffective = resolveEffectiveSubApi(this.ctrl.settings.embeddingApi, this.ctrl.settings.logisticsApi);
         const nextEffective = resolveDraftEmb(draft);
@@ -2411,7 +2886,7 @@ export class MemoryWorkbenchUI {
         await this.ctrl.updateSettings(draft);
         this.settingsDraft = null;
         this.setStatus('接口配置已全局保存');
-        this.render();
+        this.refreshIfOpen();
       } catch (err) {
         this.setStatus(`接口配置未保存：${err.message}`);
       }
@@ -2435,7 +2910,7 @@ export class MemoryWorkbenchUI {
           this.setStatus(`补齐缺漏失败：${err.message}`);
         }
       }
-      this.render();
+      this.refreshIfOpen();
     });
 
     const adoptBtn = container.querySelector('#ttm-vec-adopt');
@@ -2449,7 +2924,7 @@ export class MemoryWorkbenchUI {
       const cancelGen = this.ctrl.vectorSyncCancelGen;
       this.openDisclosures.emb = true;
       try {
-        this.render();
+        this.refreshIfOpen();
         const { adoptedFloors, synced } = await this.ctrl.adoptArchivedHiddenFloorsNow();
         if (!this.isCurrentChatContext(chatEpoch, ledger)) return;
         if (this.ctrl.vectorSyncCancelGen !== cancelGen) {
@@ -2464,7 +2939,7 @@ export class MemoryWorkbenchUI {
       } finally {
         if (this.adoptionTask === task) {
           this.adoptionTask = null;
-          this.render();
+          if (this.isCurrentChatContext(chatEpoch, ledger)) this.refreshIfOpen();
         }
       }
     });
@@ -2472,7 +2947,7 @@ export class MemoryWorkbenchUI {
     container.querySelector('#ttm-vec-cancel')?.addEventListener('click', () => {
       this.ctrl.cancelVectorSync?.();
       this.setStatus('已停止向量同步，已完成批次已保留，可随时点击「补齐缺漏」继续');
-      this.render();
+      this.refreshIfOpen();
     });
 
     container.querySelector('#ttm-emb-rebuild')?.addEventListener('click', async () => {
@@ -2491,7 +2966,7 @@ export class MemoryWorkbenchUI {
           this.setStatus(`重建索引失败：${err.message}`);
         }
       }
-      this.render();
+      this.refreshIfOpen();
     });
 
     container.querySelector('#ttm-export-json')?.addEventListener('click', () => {
@@ -2537,7 +3012,7 @@ export class MemoryWorkbenchUI {
             if (!ok) {
               this.setStatus('已取消跨存档覆盖导入');
               importFileInput.value = '';
-              this.render();
+              this.refreshIfOpen();
               return;
             }
             res = await this.ctrl.importLedgerBackup?.(text, { expectedEpoch, expectedStableId, allowCrossChat: true });
@@ -2550,7 +3025,7 @@ export class MemoryWorkbenchUI {
         this.setStatus(`导入记忆备份失败：${err.message}`);
       }
       importFileInput.value = '';
-      this.render();
+      this.refreshIfOpen();
     });
 
     const ensureLogisticsReadyBeforeScan = async (draft) => {
@@ -2588,6 +3063,7 @@ export class MemoryWorkbenchUI {
       const includeHidden = Boolean(container.querySelector('#ttm-bf-include-hidden')?.checked);
       if (includeHidden && !this.checkVectorDraft()) return;
       const draft = includeHidden ? this.settingsDraft : collectDraftSettings();
+      this.settingsDraft = draft;
       const rangeStart = Number(container.querySelector('#ttm-bf-range-start').value) || 1;
       const rangeEnd = Number(container.querySelector('#ttm-bf-range-end').value) || (this.ctrl.getCurrentTurnIndex() + 1);
       const task = { batchSize, includeHidden, rangeStart, rangeEnd, running: true,
@@ -2612,7 +3088,7 @@ export class MemoryWorkbenchUI {
       }
       task.running = false;
       this.setStatus(task.text);
-      this.render();
+      this.refreshIfOpen();
     };
     container.querySelector('#ttm-bf-start')?.addEventListener('click', () => startScan(false));
     container.querySelector('#ttm-bf-rescan-range')?.addEventListener('click', () => startScan(true));
@@ -2654,7 +3130,7 @@ export class MemoryWorkbenchUI {
       } catch (err) {
         this.setStatus(`清空记忆失败：${err.message}`);
       }
-      this.render();
+      this.refreshIfOpen();
     });
 
     container.querySelector('#ttm-bf-stop')?.addEventListener('click', () => {
@@ -2676,7 +3152,7 @@ export class MemoryWorkbenchUI {
       } catch (err) {
         this.setStatus(`试算失败：${err.message}`);
       }
-      this.render();
+      this.refreshIfOpen();
     });
 
     container.querySelector('#ttm-inspect-db')?.addEventListener('click', async () => {
@@ -2694,7 +3170,7 @@ export class MemoryWorkbenchUI {
         if (this.inspectReqId !== reqId || this.ctrl.chatEpoch !== epoch || this.ctrl.stableId !== sid) return;
         this.setStatus(`读取数据库状态失败：${err.message}`);
       }
-      this.render();
+      this.refreshIfOpen();
     });
   }
 }

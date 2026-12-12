@@ -36,12 +36,15 @@ import {
   cloneJson,
   createEmptyLedger,
   detectRecommendedModeFromCard,
+  editAuthority,
   getActiveFactsAtTurn,
   getEffectiveAutoHide,
   getEffectiveInterval,
   getEffectiveKeepVisible,
   mergeGlobalSettings,
+  needsLedgerRollback,
   normalizeLedger,
+  perspectiveLabel,
   resolveCanonicalName,
   rollbackLedgerToTurn,
   undoConsolidationRun,
@@ -527,23 +530,23 @@ class TtMemoryController {
 
   async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true, explicitDelete = false, fromHydrate = false } = {}) {
     if (!this.ledger || !this.chatHandle) return { deferredHydrate: false };
-    const pending = this.pendingMutations.get(this.stableId);
-    if (pending) {
-      const epoch = this.chatEpoch;
-      await pending;
-      if (epoch !== this.chatEpoch || !this.ledger) return { deferredHydrate: false };
+    const live = this.ledger;
+    while (!explicitDelete && this.pendingMutations.has(this.stableId)) {
+      await this.pendingMutations.get(this.stableId);
+      if (this.ledger !== live) return { deferredHydrate: false };
     }
     const chatState = this.getChatState();
     // Never destructively roll back an existing ledger when host chat is unavailable or transiently empty during hydrate
-    if (!chatState.ready) return { deferredHydrate: fromHydrate };
-    if (!explicitDelete && !this.isChatLoadedForLedger(chatState, this.ledger)) return { deferredHydrate: fromHydrate };
+    if (!chatState.ready || (!explicitDelete && !this.isChatLoadedForLedger(chatState, live))) {
+      return { deferredHydrate: fromHydrate };
+    }
     const chat = chatState.chat;
     const liveMax = chat.length - 1;
     let maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
     // Detect mid-chat single-message deletion or replacement by scanning persisted per-turn content hashes
-    const hashes = this.ledger.turnHashes;
-    if (hashes && typeof hashes === 'object' && this.ledger.lastExtractedTurn >= 0) {
-      const scanHi = Math.min(this.ledger.lastExtractedTurn, maxTurn);
+    const hashes = live.turnHashes;
+    if (hashes && live.lastExtractedTurn >= 0) {
+      const scanHi = Math.min(live.lastExtractedTurn, maxTurn);
       for (let t = 0; t <= scanHi; t++) {
         const expected = hashes[String(t)];
         if (!expected) continue;
@@ -555,31 +558,31 @@ class TtMemoryController {
         }
       }
     }
-    const prevWatermark = this.ledger.lastExtractedTurn;
-    const deepDivergenceFloors = prevWatermark >= 0 ? Math.max(0, prevWatermark - maxTurn) : 0;
-    {
-      const rb = rollbackLedgerToTurn(this.ledger, maxTurn);
-      if (rb.rolledBack) {
-        this.recallCoordinator.invalidate();
-        if (deepDivergenceFloors >= 100) {
-          // Persist deep-rollback pause on ledger so switching chats cannot silently resume auto-extracting hundreds of floors!
-          this.ledger.deepRollbackPaused = true;
-          this.setSyncHealth({
-            state: 'error',
-            scope: 'rollback',
-            message: `检测到中段大跨度删楼/变更（影响 ${deepDivergenceFloors} 楼），已回滚至 #${this.ledger.lastExtractedTurn + 1} 楼并暂停自动重扫以防误烧额度；请确认后手动点击归档、继续补齐或区间补扫恢复。`,
-          }, { epoch: this.chatEpoch, stableId: this.stableId, toastLevel: 'warning' });
-        }
-        if (awaitGraphSync) {
-          await this.persistAndSyncGraph();
-        } else {
-          await this.persistLedger();
-          void this.syncGraphQuietly();
-        }
-        await this.applyAutoHideNow();
-        this.ui.refreshIfOpen();
-      }
+    // Avoid bumping the mutation revision on every unchanged generation.
+    if (!explicitDelete && !needsLedgerRollback(live, maxTurn)) return;
+    await this.rollbackTimeline(maxTurn, awaitGraphSync);
+  }
+
+  async rollbackTimeline(maxTurn, awaitGraphSync) {
+    const live = this.ledger;
+    const result = await this.mutateAndPersistLedger(candidate => {
+      const depth = candidate.lastExtractedTurn - maxTurn;
+      if (!rollbackLedgerToTurn(candidate, maxTurn).rolledBack) return false;
+      if (depth >= 100) candidate.deepRollbackPaused = true;
+      return depth;
+    }, { timeline: true });
+    if (!result.changed || this.ledger !== live) return;
+    if (result.value >= 100) {
+      this.setSyncHealth({
+        state: 'error', scope: 'rollback',
+        message: `检测到中段大跨度删楼/变更（影响 ${result.value} 楼），已回滚至 #${live.lastExtractedTurn + 1} 楼并暂停自动重扫以防误烧额度；请确认后手动点击归档、继续补齐或区间补扫恢复。`,
+      }, { epoch: this.chatEpoch, stableId: this.stableId, toastLevel: 'warning' });
     }
+    if (awaitGraphSync) await this.syncGraphQuietly();
+    else void this.syncGraphQuietly();
+    if (this.ledger !== live) return;
+    await this.applyAutoHideNow();
+    if (this.ledger === live) this.ui.refreshIfOpen();
   }
 
   async onMessageSwiped(mesId) {
@@ -587,15 +590,7 @@ class TtMemoryController {
     this.recallCoordinator.invalidate();
     this.clearAllPrompts();
     const turn = Number.isInteger(Number(mesId)) ? Number(mesId) : this.getCurrentTurnIndex();
-    // If the user swiped a floor that had already been extracted into ledger, roll back to turn - 1
-    // so the abandoned swipe candidate's events/state never bleed into the new swipe!
-    const rb = rollbackLedgerToTurn(this.ledger, turn - 1);
-    if (rb.rolledBack) {
-      this.recallCoordinator.invalidate();
-      await this.persistAndSyncGraph();
-      await this.applyAutoHideNow();
-      this.ui.refreshIfOpen();
-    }
+    await this.rollbackTimeline(turn - 1, true);
   }
 
   async onMessageEdited(mesId) {
@@ -624,11 +619,11 @@ class TtMemoryController {
       }
       await saveChatLedger(handle, ledger);
       return rolledBack;
-    });
+    }, { timeline: true });
     if (!commit.committed || this.ledger !== live) return;
     await this.syncGraphQuietly();
     if (commit.result && this.ledger === live) await this.applyAutoHideNow();
-    this.ui.refreshIfOpen();
+    if (this.ledger === live) this.ui.refreshIfOpen();
   }
 
   queueChatMutation(stableId, fn) {
@@ -652,7 +647,9 @@ class TtMemoryController {
     expectedMutationSeq = null,
     onStale = null,
     invalidateRecall = true,
+    timeline = false,
   } = {}) {
+    const originalHandle = this.chatHandle;
     return this.queueChatMutation(expectedStableId, async () => {
       if (
         !this.chatHandle
@@ -661,13 +658,18 @@ class TtMemoryController {
         || (expectedLedger && this.ledger !== expectedLedger)
         || (expectedMutationSeq !== null && this.ledgerMutationSeq !== expectedMutationSeq)
       ) {
+        // Timeline events outlive the view. A preceding save may have reached disk without publishing.
+        if (timeline) {
+          const ledger = await loadChatLedger(originalHandle, expectedLedger.mode);
+          await fn({ handle: originalHandle, ledger });
+        }
         if (onStale) await onStale();
         return { committed: false, reason: 'stale' };
       }
       const liveHandle = this.chatHandle;
       this.ledgerMutationSeq++;
       const res = await fn({ handle: liveHandle, ledger: this.ledger });
-      this.ledgerMutationSeq++;
+      if (this.chatEpoch === expectedEpoch) this.ledgerMutationSeq++;
       if (invalidateRecall && this.chatEpoch === expectedEpoch && this.chatHandle === liveHandle) {
         this.recallCoordinator.invalidate();
       }
@@ -680,7 +682,7 @@ class TtMemoryController {
    * Clones live ledger INSIDE the lock, runs `mutator(candidate)`, persists `candidate` first,
    * re-checks chat identity after await, and only then publishes the mutated fields onto `live`.
    */
-  async mutateAndPersistLedger(mutator, { expectedEpoch = this.chatEpoch, expectedLedger = this.ledger, syncGraph = false } = {}) {
+  async mutateAndPersistLedger(mutator, { expectedEpoch = this.chatEpoch, expectedLedger = this.ledger, syncGraph = false, timeline = false } = {}) {
     if (!this.chatHandle || this.chatEpoch !== expectedEpoch || this.ledger !== expectedLedger) {
       throw new Error('聊天已切换，已取消本次保存');
     }
@@ -696,7 +698,8 @@ class TtMemoryController {
       for (const k of Object.keys(live)) delete live[k];
       Object.assign(live, candidate);
       return { changed: true, value: out };
-    }, { expectedEpoch, expectedStableId, expectedLedger });
+    }, { expectedEpoch, expectedStableId, expectedLedger, timeline });
+    if (timeline && (!res.committed || res.result?.staleAfterSave)) return { changed: false };
     if (!res.committed || res.result?.staleAfterSave) {
       throw new Error('聊天已切换，已取消本次保存');
     }
@@ -704,6 +707,14 @@ class TtMemoryController {
       res.result.synced = Boolean(await this.syncGraphQuietly());
     }
     return res.result;
+  }
+
+  upsertAuthorityEntry(entry) {
+    return this.mutateAndPersistLedger(candidate => editAuthority(candidate, entry));
+  }
+
+  removeAuthorityEntry(id) {
+    return this.mutateAndPersistLedger(candidate => editAuthority(candidate, { id }, true));
   }
 
   async persistLedger() {
@@ -889,16 +900,6 @@ class TtMemoryController {
     return work;
   }
 
-  async persistAndSyncGraph() {
-    const ledger = this.ledger;
-    await this.persistLedger();
-    if (this.ledger === ledger && this.settings?.enabled) {
-      const db = await this.syncGraphQuietly();
-      return { synced: Boolean(db) };
-    }
-    return { synced: false };
-  }
-
   async saveHideChanges(chat, mutate, start = 0, end = chat.length - 1) {
     const { ledger, chatEpoch, chatHandle, stableId } = this;
     if (this.savingChat === ledger && ledger) throw new Error('正在保存隐藏楼层，请稍后重试');
@@ -1045,7 +1046,7 @@ class TtMemoryController {
 
           // Stop once remaining unarchived turns are fewer than the configured interval
           const remaining = collectEligibleTurnsInRange(this.getChatArray(), cur, this.getCurrentTurnIndex());
-          if (remaining.length < stepInterval) break;
+          if (cur > hi && remaining.length < stepInterval) break;
         }
       } catch (err) {
         console.warn('[TT-Memory] Background auto-extract failed:', err?.message || err);
@@ -1207,6 +1208,8 @@ class TtMemoryController {
       return { abortedStale: true };
     }
 
+    endTurn = res.endTurn;
+    failedRangeMeta.endTurn = endTurn;
     // Stamp pre-extraction content hashes so future mid-chat deletions are caught accurately
     this.stampBatchTurnHashes(ledger, chat, startTurn, endTurn, preBatchHashes, { includeHidden, skipped: res.skipped });
 
@@ -1480,7 +1483,7 @@ class TtMemoryController {
         totalEpisodes += res.episodesCount || 0;
         totalFacts += res.factsCount || 0;
       }
-      cur = Math.max(hi + 1, (this.ledger?.lastExtractedTurn ?? hi) + 1);
+      cur = Math.max((res.endTurn ?? hi) + 1, (this.ledger?.lastExtractedTurn ?? hi) + 1);
     }
     if (totalEligible === 0) {
       return { message: `#${initialStart + 1}~#${maxTurn + 1} 楼无可提炼的可见对话（若楼层被其他插件隐藏，请用「旧存档扫描补建」勾选包含已隐藏楼层）` };
@@ -1682,7 +1685,7 @@ class TtMemoryController {
             if (chatSignal?.aborted) onChat();
             else chatSignal?.addEventListener('abort', onChat, { once: true });
             try {
-              for (let cur = replayStart; cur <= rangeEnd; cur += batchSize) {
+              for (let cur = replayStart; cur <= rangeEnd;) {
                 if (replayAbort.signal.aborted) break;
                 if (this.chatEpoch !== epoch || this.stableId !== expectedId || this.ledger !== targetLedger) {
                   throw new Error('聊天已切换');
@@ -1735,7 +1738,8 @@ class TtMemoryController {
                   throw err;
                 }
                 if (res.abortedStale) throw new Error('聊天已切换或发生变动');
-                this.stampBatchTurnHashes(workingLedger, liveChat, cur, hi, preHashes, { includeHidden, skipped: res.skipped });
+                this.stampBatchTurnHashes(workingLedger, liveChat, cur, res.endTurn, preHashes, { includeHidden, skipped: res.skipped });
+                cur = res.endTurn + 1;
                 if (!res.skipped) {
                   totalBatches++;
                   totalEligible += res.eligibleCount || 0;
@@ -1779,17 +1783,16 @@ class TtMemoryController {
             retireEpisodeIdsOnSuccess.add(ep.id);
           }
         }
-        const batchSourceMatches = new Map();
-        for (let cur = rangeStart; cur <= rangeEnd; cur += batchSize) {
-          const hi = Math.min(rangeEnd, cur + batchSize - 1);
-          batchSourceMatches.set(cur, captureChatRange(chat, cur, hi));
-        }
-        for (let cur = rangeStart; cur <= rangeEnd; cur += batchSize) {
+        // A status-heavy batch can end early. Keep untouched floors guarded across prior adoptions.
+        const matches = Array.from({ length: rangeEnd - rangeStart + 1 }, (_, i) =>
+          captureChatRange(chat, rangeStart + i, rangeStart + i));
+        for (let cur = rangeStart; cur <= rangeEnd;) {
           if (controller.signal.aborted) break;
           if (this.chatEpoch !== epoch || this.stableId !== expectedId || this.ledger !== targetLedger) {
             throw new Error('聊天已切换');
           }
           const hi = Math.min(rangeEnd, cur + batchSize - 1);
+          const guards = matches.slice(cur - rangeStart, hi - rangeStart + 1);
           onProgress(`正在补扫区间 #${cur + 1} ~ #${hi + 1} / 目标 #${rangeEnd + 1} 楼（已补回 ${totalEpisodes} 条事件）...`);
           const res = await this.runExtractionStep(expectedId, cur, hi, {
             signal: controller.signal,
@@ -1798,9 +1801,10 @@ class TtMemoryController {
             skipAutoHide: true,
             retryRange,
             retireEpisodeIdsOnSuccess,
-            sourceMatches: batchSourceMatches.get(cur),
+            sourceMatches: () => guards.every(check => check()),
           });
           if (res.abortedStale) throw new Error('聊天已切换或发生变动');
+          cur = res.endTurn + 1;
           if (!res.skipped) {
             totalBatches++;
             totalEligible += res.eligibleCount || 0;
@@ -2075,7 +2079,7 @@ class TtMemoryController {
         retryRange: fr,
       });
       if (res.abortedStale) throw new Error('聊天已切换或发生变动，未归档过期内容');
-      return { message: `已重试并归档 #${fr.startTurn + 1}~#${fr.endTurn + 1} 楼（新增 ${res.episodesCount || 0} 条事件、${res.factsCount || 0} 条关系/事实）` };
+      return { message: `已重试并归档 #${fr.startTurn + 1}~#${(res.endTurn ?? fr.endTurn) + 1} 楼（新增 ${res.episodesCount || 0} 条事件、${res.factsCount || 0} 条关系/事实）` };
     }
     if (this.syncHealth.scope === 'extract') throw new Error('归档来源已变动，请重新选择区间');
     return this.manualExtractNow();
@@ -2256,7 +2260,7 @@ class TtMemoryController {
         lines.push(`${name}${dos.tags?.length ? ` [${dos.tags.join('/')}]` : ''}：${dos.summary}`);
       }
       for (const f of rels) {
-        const subj = resolveCanonicalName(ledger.aliases, f.subject);
+        const subj = perspectiveLabel(f) + resolveCanonicalName(ledger.aliases, f.subject);
         const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
         if (f.isRelation && tgt) {
           lines.push(`- ${subj} → ${tgt}（${f.predicate}）：${f.trend ? `[${f.trend}] ` : ''}${f.object}`);
@@ -2402,14 +2406,16 @@ class TtMemoryController {
 
         const liveChat = this.getChatArray();
         // On swipe, exclude the abandoned AI reply still at the tail of `chat` so recall queries pre-swipe context
-        const isSwipeGen = type === 'swipe' && liveChat.length > 1 && !liveChat[liveChat.length - 1]?.is_user;
+        const isSwipeGen = type === 'swipe' && liveChat.length > 0 && !liveChat.at(-1)?.is_user;
         const recallChat = isSwipeGen ? liveChat.slice(0, -1) : liveChat;
-        const recallTurn = Math.max(0, recallChat.length - 1);
+        const recallTurn = recallChat.length - 1;
+        const recallLedger = isSwipeGen ? cloneJson(ledger) : ledger;
+        if (isSwipeGen) rollbackLedgerToTurn(recallLedger, recallTurn);
 
         return await this.recallCoordinator.prepareForGeneration({
           db: this.db,
           stableId: this.stableId,
-          ledger,
+          ledger: recallLedger,
           chat: recallChat,
           currentTurn: recallTurn,
           settings: this.settings,

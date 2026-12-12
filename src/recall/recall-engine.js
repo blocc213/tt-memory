@@ -5,7 +5,7 @@ import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLite
 import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEligibleForMemory, isEpisodeManuallyHidden, isFactManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
+import { buildManualHideFingerprint, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
 import {
   getActiveFactsAtTurn,
@@ -315,7 +315,7 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     }
   }
   for (const f of ledger.facts || []) {
-    if (chat && isFactManuallyHidden(f, chat)) continue;
+    if (!isFactVisible(f, chat)) continue;
     if (f?.subject && !surfaceToCanon.has(f.subject)) surfaceToCanon.set(f.subject, resolveCanonicalName(ledger.aliases, f.subject));
     if (f?.target && !surfaceToCanon.has(f.target)) surfaceToCanon.set(f.target, resolveCanonicalName(ledger.aliases, f.target));
   }
@@ -633,7 +633,7 @@ async function runExperimentalAnaphoraRewrite({
     const raw = await llmFn(
       [{ role: 'system', content: sys }, { role: 'user', content: usr }],
       { ...api, maxTokens: 160 },
-      { timeoutMs },
+      { timeoutMs, chat },
     );
     const parsed = JSON.parse(sanitizeJsonStringLiterals(extractJsonObjectString(raw)));
     const pickedEntities = new Set(
@@ -851,9 +851,7 @@ export function scoreFactsLocally(ledger, queryInfo, {
   chat = null,
   topK = 8,
 } = {}) {
-  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => !(
-    chat && isFactManuallyHidden(f, chat)
-  ));
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter(f => isFactVisible(f, chat));
   if (activeFacts.length === 0) return [];
   const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
   const latestToks = queryInfo.latestTurnTokens || dialogueToks;
@@ -1081,7 +1079,7 @@ export async function recallRelevantEpisodes({
   // Fuse DB fact hits + local fact relevance hits via RRF, strictly re-validating against live active facts & manual hide
   const activeFactById = new Map(
     getActiveFactsAtTurn(ledger, currentTurn)
-      .filter((f) => !(chat && isFactManuallyHidden(f, chat)))
+      .filter(f => isFactVisible(f, chat))
       .map((f) => [f.id, f]),
   );
   const factRrfScores = new Map();
@@ -1355,16 +1353,6 @@ export function computeInjectionDepth(chat, ledger, settings) {
     : Math.max(2, Math.min(keepVisible, visibleCount || keepVisible));
 }
 
-function buildManualHideFingerprint(chat, currentTurn) {
-  if (!Array.isArray(chat) || chat.length === 0) return '';
-  const hi = Math.min(chat.length - 1, Math.max(0, currentTurn));
-  const hidden = [];
-  for (let i = 0; i <= hi; i++) {
-    if (isUserManuallyHidden(chat[i])) hidden.push(i);
-  }
-  return hidden.join(',');
-}
-
 /**
  * Stateful recall coordinator managing speculative prefetch, same-turn swipe reuse,
  * and last-injection diagnostics for the Workbench UI preview tab.
@@ -1388,7 +1376,9 @@ export class RecallCoordinator {
     const chList = Array.isArray(ledger?.chapters) ? ledger.chapters : [];
     const chFlag = `ch:${chList.length}:${chList.at(-1)?.sourceFp || ''}:${chList.at(-1)?.status || ''}`;
     const mhFlag = `mh:${buildManualHideFingerprint(chat, currentTurn)}`;
-    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}`;
+    // A checkpoint-free swipe can keep the same watermark but has no trusted scene, aliases or RPG state.
+    const checkpoint = ledger.undoLog?.at(-1)?.endTurn ?? ledger.sparseCheckpoints?.at(-1)?.endTurn ?? -1;
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${checkpoint}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}`;
   }
 
   invalidate() {
