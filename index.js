@@ -24,13 +24,16 @@ import {
 } from './src/core/consolidation.js';
 import {
   adoptHiddenFloorsInRange,
-  isEligibleForMemory,
+  hasUnloadedFloorInRange,
+  isUserManuallyHidden,
+  persistHideChanges,
   reconcileAutoHide,
   releaseAllManagedHideFlags,
   restoreAllAutoHidden,
 } from './src/core/hide-manager.js';
 import {
   DEFAULT_GLOBAL_SETTINGS,
+  cloneJson,
   createEmptyLedger,
   detectRecommendedModeFromCard,
   getActiveFactsAtTurn,
@@ -45,12 +48,15 @@ import {
 } from './src/core/state.js';
 import {
   TriviumMemoryGraph,
+  archivedHiddenFloors,
   fnv1aHex,
+  getCurrentChatHandle,
   getStContext,
-  loadCurrentChatLedger,
+  loadChatLedger,
   loadGlobalSettings,
   saveChatLedger,
   saveGlobalSettings,
+  turnContentHash,
   waitForTauriTavern,
 } from './src/host/tt-host.js';
 import {
@@ -59,6 +65,22 @@ import {
   RecallCoordinator,
 } from './src/recall/recall-engine.js';
 import { MemoryWorkbenchUI } from './src/ui/workbench.js';
+
+function captureChatRange(chat, start, end) {
+  const { chatId } = getStContext();
+  const refs = chat.slice(start, end + 1);
+  const fingerprint = () => JSON.stringify(refs.map(m => m && [
+    m.mes, m.name, m.is_user, m.role, m.swipe_id, m.tool_call_id, m.extra?.type,
+    m.is_system, m.tt_memory_hidden, m.tt_memory_adopted, m.tt_memory_user_visible,
+    Object.hasOwn(m, 'tt_memory_hidden'), Object.hasOwn(m, 'tt_memory_adopted'),
+  ]));
+  const original = fingerprint();
+  return () => {
+    const ctx = globalThis.SillyTavern?.getContext?.();
+    return ctx?.chat === chat && ctx.chatId === chatId && refs.every((msg, i) => msg === chat[start + i])
+      && fingerprint() === original;
+  };
+}
 
 class TtMemoryController {
   constructor() {
@@ -73,10 +95,12 @@ class TtMemoryController {
     this.ui = new MemoryWorkbenchUI(this);
     this.extractQueue = Promise.resolve();
     this.backfillAbort = null;
+    this.savingChat = null;
+    this.adopting = null;
     this.initialized = false;
     this.chatEpoch = 0;
     this.graphQueue = Promise.resolve();
-    this.mutationQueue = Promise.resolve();
+    this.pendingMutations = new Map();
     this.lastConsolidationAttemptByChat = new Map();
     this.autoExtractRunning = false;
     this.autoExtractPending = false;
@@ -180,7 +204,7 @@ class TtMemoryController {
         visible: true,
         tone: 'error',
         text: this.syncHealth.message || '记忆同步异常',
-        meta: '点此查看/重试',
+        meta: this.syncHealth.scope === 'extract' && !this.syncHealth.failedRange ? '点此查看' : '点此查看/重试',
         actionTab: 'tools',
         openPreview: false,
       };
@@ -312,7 +336,7 @@ class TtMemoryController {
       ledger && (ledger.lastExtractedTurn >= 0 || (ledger.episodes?.length || 0) > 0 || (ledger.facts?.length || 0) > 0),
     );
     if (chatState.chat.length === 0 && hasArchivedHistory) return false;
-    return true;
+    return chatState.chat.length > (ledger?.lastExtractedTurn ?? -1);
   }
 
   getCurrentTurnIndex() {
@@ -431,6 +455,7 @@ class TtMemoryController {
     }
     this.chatAbortController = new AbortController();
     this.stopLegacyBackfill();
+    this.rescanning = false;
     this.cancelVectorSync();
     this.vectorSyncState = { running: false, done: 0, total: 0, pct: 0, text: '' };
     this.chatHandle = null;
@@ -443,6 +468,7 @@ class TtMemoryController {
     this.ui.newEpisodeDraft = null;
     this.ui.episodeEditDraft = null;
     this.ui.dbInspection = null;
+    this.ui.resetChatStatus();
     this.ui.clearResetConfirm?.();
     this.autoExtractPending = false;
     this.syncHealth = this.createIdleHealth();
@@ -452,11 +478,16 @@ class TtMemoryController {
     this.ui.updateHealthIndicator?.();
     this.recallCoordinator.invalidate();
     this.ui.refreshIfOpen({ force: true });
-    const loaded = await loadCurrentChatLedger(this.settings.defaultMode);
+    const handle = await getCurrentChatHandle();
+    const stableId = handle ? await handle.stableId() : '';
+    // The canonical store may still hold a provisional batch until saveChat or its compensation finishes.
+    await this.pendingMutations.get(stableId);
     if (epoch !== this.chatEpoch) return;
-    this.chatHandle = loaded.handle;
-    this.stableId = loaded.stableId;
-    this.ledger = loaded.ledger;
+    const ledger = await loadChatLedger(handle, this.settings.defaultMode);
+    if (epoch !== this.chatEpoch) return;
+    this.chatHandle = handle;
+    this.stableId = stableId;
+    this.ledger = ledger;
     this.db = null;
 
     if (!this.chatHandle || !this.ledger) {
@@ -491,23 +522,23 @@ class TtMemoryController {
   }
 
   computeTurnContentHash(msg) {
-    if (!msg || typeof msg !== 'object') return '';
-    return fnv1aHex(`${msg.swipe_id ?? 0}|${msg.is_user ? 1 : 0}|${String(msg.mes ?? '')}`);
+    return turnContentHash(msg);
   }
 
   async reconcileTimelineBounds(overrideMaxTurn = null, { awaitGraphSync = true, explicitDelete = false, fromHydrate = false } = {}) {
     if (!this.ledger || !this.chatHandle) return { deferredHydrate: false };
+    const pending = this.pendingMutations.get(this.stableId);
+    if (pending) {
+      const epoch = this.chatEpoch;
+      await pending;
+      if (epoch !== this.chatEpoch || !this.ledger) return { deferredHydrate: false };
+    }
     const chatState = this.getChatState();
     // Never destructively roll back an existing ledger when host chat is unavailable or transiently empty during hydrate
-    if (!chatState.ready) return { deferredHydrate: false };
+    if (!chatState.ready) return { deferredHydrate: fromHydrate };
     if (!explicitDelete && !this.isChatLoadedForLedger(chatState, this.ledger)) return { deferredHydrate: fromHydrate };
     const chat = chatState.chat;
     const liveMax = chat.length - 1;
-    // During initial hydrate/F5, a transiently truncated non-empty chat array shorter than the archived ledger
-    // must not destructively wipe archived memories before host finishes loading or user confirms via send/delete.
-    if (fromHydrate && !explicitDelete && this.ledger.lastExtractedTurn >= 0 && liveMax < this.ledger.lastExtractedTurn) {
-      return { deferredHydrate: true };
-    }
     let maxTurn = Number.isInteger(overrideMaxTurn) ? Math.min(liveMax, overrideMaxTurn) : liveMax;
     // Detect mid-chat single-message deletion or replacement by scanning persisted per-turn content hashes
     const hashes = this.ledger.turnHashes;
@@ -572,45 +603,46 @@ class TtMemoryController {
     this.recallCoordinator.invalidate();
     this.clearAllPrompts();
     const turn = Number.isInteger(Number(mesId)) ? Number(mesId) : -1;
-    // Only auto-rollback L2 summary batch if the edit falls inside the latest undo batch;
-    // for older archived floors, preserve L2 history while re-syncing TriviumDB so L1 raw_chunk nodes update immediately.
-    const latestFrame = this.ledger.undoLog?.at(-1);
-    if (latestFrame && turn >= latestFrame.startTurn && turn <= this.ledger.lastExtractedTurn) {
-      const rb = rollbackLedgerToTurn(this.ledger, latestFrame.prevLastExtractedTurn);
-      if (rb.rolledBack) {
-        await this.persistAndSyncGraph();
-        await this.applyAutoHideNow();
-        this.ui.refreshIfOpen();
-        return;
-      }
-    }
-    if (turn >= 0 && turn <= this.ledger.lastExtractedTurn) {
-      // Update persisted content hash synchronously BEFORE first await so next generation does not mistake this edit for mid-chat deletion!
-      const editedMsg = this.getChatArray()[turn];
-      if (editedMsg) {
-        const nextHash = this.computeTurnContentHash(editedMsg);
-        if (nextHash) {
-          this.ledger.turnHashes ||= {};
-          this.ledger.turnHashes[String(turn)] = nextHash;
+    const live = this.ledger;
+    if (turn < 0 || turn > live.lastExtractedTurn) return;
+    const nextHash = this.computeTurnContentHash(this.getChatArray()[turn]);
+    const commit = await this.commitChatMutation(async ({ ledger, handle }) => {
+      if (turn > ledger.lastExtractedTurn) return;
+      const latest = ledger.undoLog?.at(-1);
+      const rolledBack = latest && turn >= latest.startTurn && rollbackLedgerToTurn(ledger, latest.prevLastExtractedTurn).rolledBack;
+      if (!rolledBack) {
+        // Timeline detection follows the edit; archive provenance must not.
+        ledger.turnHashes ||= {};
+        if (!nextHash || ledger.turnHashes[turn] !== nextHash) {
+          ledger.invalidatedTurns ||= {};
+          ledger.invalidatedTurns[turn] = true;
+          if (nextHash) ledger.turnHashes[turn] = nextHash;
         }
+        const prevDirty = ledger.chapterBuild?.dirtyFrom ?? Infinity;
+        ledger.chapterBuild = { scannedThrough: ledger.chapterBuild?.scannedThrough ?? -1, dirtyFrom: Math.min(prevDirty, turn) };
+        ledger.chapters = ledger.chapters.filter(ch => ch.endTurn < turn);
       }
-      // Invalidate any L3 chapters covering or past the edited historical floor until rescanned
-      const prevDirty = Number.isInteger(this.ledger.chapterBuild?.dirtyFrom) ? this.ledger.chapterBuild.dirtyFrom : Infinity;
-      this.ledger.chapterBuild = {
-        scannedThrough: Number.isInteger(this.ledger.chapterBuild?.scannedThrough) ? this.ledger.chapterBuild.scannedThrough : -1,
-        dirtyFrom: Math.min(prevDirty, turn),
-      };
-      if (Array.isArray(this.ledger.chapters)) {
-        this.ledger.chapters = this.ledger.chapters.filter((ch) => ch && Number.isInteger(ch.endTurn) && ch.endTurn < turn);
-      }
-      await this.persistLedger();
-      await this.syncGraphQuietly();
-      this.ui.refreshIfOpen();
-    }
+      await saveChatLedger(handle, ledger);
+      return rolledBack;
+    });
+    if (!commit.committed || this.ledger !== live) return;
+    await this.syncGraphQuietly();
+    if (commit.result && this.ledger === live) await this.applyAutoHideNow();
+    this.ui.refreshIfOpen();
+  }
+
+  queueChatMutation(stableId, fn) {
+    const previous = this.pendingMutations.get(stableId) || Promise.resolve();
+    const run = previous.then(fn);
+    const done = run.catch(() => {}).finally(() => {
+      if (this.pendingMutations.get(stableId) === done) this.pendingMutations.delete(stableId);
+    });
+    this.pendingMutations.set(stableId, done);
+    return run;
   }
 
   /**
-   * Single canonical write funnel per controller instance: serializes every ledger persistence,
+   * Single canonical write funnel per chat: serializes every ledger persistence,
    * verifies chat epoch/identity/revision inside the lock, and bumps `ledgerMutationSeq` around I/O.
    */
   commitChatMutation(fn, {
@@ -618,9 +650,10 @@ class TtMemoryController {
     expectedStableId = this.stableId,
     expectedLedger = this.ledger,
     expectedMutationSeq = null,
+    onStale = null,
     invalidateRecall = true,
   } = {}) {
-    const run = this.mutationQueue.then(async () => {
+    return this.queueChatMutation(expectedStableId, async () => {
       if (
         !this.chatHandle
         || this.chatEpoch !== expectedEpoch
@@ -628,6 +661,7 @@ class TtMemoryController {
         || (expectedLedger && this.ledger !== expectedLedger)
         || (expectedMutationSeq !== null && this.ledgerMutationSeq !== expectedMutationSeq)
       ) {
+        if (onStale) await onStale();
         return { committed: false, reason: 'stale' };
       }
       const liveHandle = this.chatHandle;
@@ -639,8 +673,6 @@ class TtMemoryController {
       }
       return { committed: true, result: res };
     });
-    this.mutationQueue = run.catch(() => {});
-    return run;
   }
 
   /**
@@ -648,13 +680,13 @@ class TtMemoryController {
    * Clones live ledger INSIDE the lock, runs `mutator(candidate)`, persists `candidate` first,
    * re-checks chat identity after await, and only then publishes the mutated fields onto `live`.
    */
-  async mutateAndPersistLedger(mutator, { expectedEpoch = this.chatEpoch, expectedLedger = this.ledger } = {}) {
+  async mutateAndPersistLedger(mutator, { expectedEpoch = this.chatEpoch, expectedLedger = this.ledger, syncGraph = false } = {}) {
     if (!this.chatHandle || this.chatEpoch !== expectedEpoch || this.ledger !== expectedLedger) {
       throw new Error('聊天已切换，已取消本次保存');
     }
     const expectedStableId = this.stableId;
     const res = await this.commitChatMutation(async ({ handle, ledger: live }) => {
-      const candidate = JSON.parse(JSON.stringify(live));
+      const candidate = cloneJson(live);
       const out = await mutator(candidate);
       if (out === false) return { changed: false };
       await saveChatLedger(handle, candidate);
@@ -668,36 +700,19 @@ class TtMemoryController {
     if (!res.committed || res.result?.staleAfterSave) {
       throw new Error('聊天已切换，已取消本次保存');
     }
+    if (syncGraph && res.result.changed && this.ledger === expectedLedger) {
+      res.result.synced = Boolean(await this.syncGraphQuietly());
+    }
     return res.result;
   }
 
   async persistLedger() {
     if (!this.chatHandle || !this.ledger) return { committed: false };
-    const expectedEpoch = this.chatEpoch;
-    const expectedStableId = this.stableId;
-    const expectedLedger = this.ledger;
     const targetHandle = this.chatHandle;
-    const snapshot = JSON.parse(JSON.stringify(this.ledger));
-    const res = await this.commitChatMutation(async ({ handle, ledger }) => {
-      await saveChatLedger(handle, ledger);
-    }, { expectedEpoch, expectedStableId, expectedLedger });
-    if (!res.committed) {
-      // User already switched chats while queued: still persist captured snapshot to its own handle without touching active chat UI!
-      await saveChatLedger(targetHandle, snapshot);
-    }
-    return res;
-  }
-
-  async persistCandidateLedger(candidate, { expectedEpoch = this.chatEpoch, expectedLedger = this.ledger } = {}) {
-    if (!this.chatHandle || this.chatEpoch !== expectedEpoch || this.ledger !== expectedLedger) {
-      throw new Error('聊天已切换，已取消本次保存');
-    }
-    const res = await this.commitChatMutation(async ({ handle }) => {
-      await saveChatLedger(handle, candidate);
-    }, { expectedEpoch, expectedStableId: this.stableId, expectedLedger });
-    if (!res.committed) {
-      throw new Error('聊天已切换，已取消本次保存');
-    }
+    const snapshot = cloneJson(this.ledger);
+    return this.commitChatMutation(({ handle, ledger }) => saveChatLedger(handle, ledger), {
+      onStale: () => saveChatLedger(targetHandle, snapshot),
+    });
   }
 
   getEffectiveEmbeddingConfig(settings = this.settings) {
@@ -712,6 +727,7 @@ class TtMemoryController {
   syncGraphQuietly({ forceWhenDisabled = false } = {}) {
     const { graph, stableId, ledger, chatHandle, settings, chatEpoch } = this;
     if (!graph || !stableId || !ledger || (!settings?.enabled && !forceWhenDisabled)) return Promise.resolve(null);
+    if (this.savingChat === ledger) return Promise.resolve(null);
     const effectiveEmb = this.getEffectiveEmbeddingConfig(settings);
     const queuedCancelGen = this.vectorSyncCancelGen;
     const work = this.graphQueue.then(async () => {
@@ -721,14 +737,14 @@ class TtMemoryController {
       let wasRebuildBefore = false;
       let prevNamespace = '';
       try {
-        if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
+        if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.savingChat === ledger) return null;
         const original = JSON.stringify(ledger);
         const prevIndexMetaJson = JSON.stringify(ledger.indexMeta || {});
         wasRebuildBefore = Boolean(ledger.indexMeta?.rebuild);
         prevNamespace = ledger.indexMeta?.namespace || '';
         const snapshot = JSON.parse(original);
         const chatState = this.getChatState();
-        // Defer graph sync completely when host chat is transiently empty for an existing ledger (prevents re-embedding hidden L2!)
+        // Never prune nodes against a transiently truncated history.
         if (!this.isChatLoadedForLedger(chatState, ledger)) {
           return null;
         }
@@ -882,27 +898,105 @@ class TtMemoryController {
     return { synced: false };
   }
 
+  async saveHideChanges(chat, mutate, start = 0, end = chat.length - 1) {
+    const { ledger, chatEpoch, chatHandle, stableId } = this;
+    if (this.savingChat === ledger && ledger) throw new Error('正在保存隐藏楼层，请稍后重试');
+    if (chat !== this.getChatArray()) throw new Error('聊天已切换或发生变动');
+    const ctx = getStContext();
+    const { chatId } = ctx;
+    const watermark = ledger?.lastExtractedTurn;
+    try {
+      let stale = false;
+      const result = await persistHideChanges(mutate, async (restore, { reapply, markPersisted }) => {
+        if (typeof ctx.saveChat !== 'function') throw new Error('宿主未提供 saveChat，无法保存隐藏楼层');
+        const save = async () => {
+          if (await ctx.saveChat() === false) throw new Error('宿主 saveChat 保存失败');
+        };
+        const unchanged = captureChatRange(chat, start, end);
+        this.savingChat = ledger;
+        await save();
+        markPersisted(true);
+        // A successful host write belongs to the original chat. Never undo it only in RAM or save into another chat.
+        stale = this.chatEpoch !== chatEpoch || this.chatHandle !== chatHandle || this.stableId !== stableId
+          || this.ledger !== ledger || this.getChatArray() !== chat || getStContext().chatId !== chatId;
+        if (!stale && (ledger?.lastExtractedTurn !== watermark || !unchanged())) {
+          restore();
+          try {
+            await save();
+            markPersisted(false);
+          } catch (rollbackErr) {
+            reapply();
+            throw new Error('保存期间聊天发生变动且撤销写盘失败，聊天文件仍保留托管标记，请刷新后核对隐藏楼层', { cause: rollbackErr });
+          }
+          stale = true;
+        }
+      });
+      if (stale) throw new Error('聊天已切换或发生变动，已停止后续同步');
+      return result;
+    } finally {
+      if (this.savingChat === ledger) this.savingChat = null;
+    }
+  }
+
+  async commitExtraction(candidate, sourceMatches, expectedMutationSeq, range) {
+    const { ledger, chatEpoch: epoch, stableId, chatHandle } = this;
+    const { startTurn, endTurn, includeHidden } = range;
+    const watermark = ledger.lastExtractedTurn;
+    const verify = () => {
+      if (this.chatEpoch !== epoch || this.ledger !== ledger || this.chatHandle !== chatHandle
+        || this.stableId !== stableId || ledger.lastExtractedTurn !== watermark || !sourceMatches()) {
+        throw new Error('聊天已切换或发生变动，已取消归档');
+      }
+    };
+    try {
+      const commit = await this.commitChatMutation(async ({ handle }) => {
+        verify();
+        await saveChatLedger(handle, candidate);
+        let adopted = 0;
+        try {
+          verify();
+          if (includeHidden) {
+            const chat = this.getChatArray();
+            adopted = await this.saveHideChanges(chat, before => adoptHiddenFloorsInRange(
+              chat, startTurn, endTurn, before, candidate.invalidatedTurns,
+            ), startTurn, endTurn);
+          }
+        } catch (err) {
+          // Still inside the same revision-checked write lock; never compensate through the new chat's handle.
+          await saveChatLedger(handle, ledger);
+          throw err;
+        }
+        Object.assign(ledger, candidate);
+        return adopted;
+      }, { expectedEpoch: epoch, expectedStableId: stableId, expectedLedger: ledger, expectedMutationSeq });
+      if (!commit.committed) throw new Error('聊天已切换或发生变动，已取消归档');
+      return commit.result;
+    } catch (err) {
+      const retryable = this.chatEpoch === epoch && this.ledger === ledger && sourceMatches();
+      this.setSyncHealth({
+        state: 'error', scope: 'extract', failedRange: retryable ? { ...range, sourceMatches } : null,
+        rawError: String(err?.message || err),
+        message: retryable ? explainApiError(err, `保存归档 #${startTurn + 1}~#${endTurn + 1} 楼`) : '归档来源已变动，请重新选择区间',
+      }, { epoch, stableId, toastLevel: 'error' });
+      throw err;
+    }
+  }
+
   async applyAutoHideNow() {
-    if (!this.ledger) return 0;
+    if (!this.ledger || this.savingChat === this.ledger || !this.isChatLoadedForLedger()) return 0;
     const chat = this.getChatArray();
-    const res = reconcileAutoHide(chat, {
+    const res = await this.saveHideChanges(chat, before => reconcileAutoHide(chat, {
       enabled: this.settings.enabled && getEffectiveAutoHide(this.ledger, this.settings),
       lastExtractedTurn: this.ledger.lastExtractedTurn,
       keepVisibleTurns: getEffectiveKeepVisible(this.ledger, this.settings),
       hysteresis: this.settings.autoHideHysteresis ?? 12,
-    });
-    if (res.changedCount > 0) {
-      await getStContext().saveChat?.();
-    }
+    }, before));
     return res.changedCount;
   }
 
   async restoreHiddenFloorsNow() {
     const chat = this.getChatArray();
-    const res = restoreAllAutoHidden(chat);
-    if (res.changedCount > 0) {
-      await getStContext().saveChat?.();
-    }
+    const res = await this.saveHideChanges(chat, before => restoreAllAutoHidden(chat, before));
     return res.changedCount;
   }
 
@@ -977,22 +1071,46 @@ class TtMemoryController {
     return work;
   }
 
+  stampBatchTurnHashes(targetLedger, chat, startTurn, endTurn, preBatchHashes, { includeHidden = false, skipped = false } = {}) {
+    targetLedger.turnHashes ||= {};
+    for (let t = startTurn; t <= endTurn; t++) {
+      const k = String(t);
+      const h = preBatchHashes[k];
+      if (!h) continue;
+      // Never endorse unextracted hidden floors as verified archive provenance.
+      const unextracted = Boolean(skipped || (!includeHidden && isUserManuallyHidden(chat[t])));
+      if (unextracted) {
+        if (targetLedger.turnHashes[k] !== h) {
+          targetLedger.invalidatedTurns ||= {};
+          targetLedger.invalidatedTurns[k] = true;
+        }
+      } else if (targetLedger.invalidatedTurns) {
+        delete targetLedger.invalidatedTurns[k];
+      }
+      targetLedger.turnHashes[k] = h;
+    }
+  }
+
   async extractStep(expectedStableId, startTurn, endTurn, {
     signal,
     includeHidden = false,
     allowReextract = false,
     skipAutoHide = false,
     retireEpisodeIdsOnSuccess = null,
+    retryRange = null,
+    sourceMatches: expectedSourceMatches = null,
   } = {}) {
     if (!this.ledger || this.stableId !== expectedStableId) return { abortedStale: true };
-    const ledger = this.ledger;
+    if (includeHidden && this.adopting === this.ledger) throw new Error('正在接管隐藏楼层');
+    if (retryRange) this.checkRetryRange(retryRange, startTurn, endTurn);
+    const live = this.ledger;
     if (!allowReextract) {
-      startTurn = Math.max(startTurn, ledger.lastExtractedTurn + 1);
+      startTurn = Math.max(startTurn, live.lastExtractedTurn + 1);
     }
     if (startTurn > endTurn) return { skipped: true, eligibleCount: 0, episodesCount: 0, factsCount: 0 };
     const chat = this.getChatArray();
     if (chat.length - 1 < endTurn) return { abortedStale: true };
-    if (chat.slice(startTurn, endTurn + 1).some((msg) => !msg)) {
+    if (chat.length <= live.lastExtractedTurn || hasUnloadedFloorInRange(chat, startTurn, endTurn)) {
       throw new Error('待归档范围包含未加载的历史楼层，请加载后再试');
     }
     const epoch = this.chatEpoch;
@@ -1009,32 +1127,23 @@ class TtMemoryController {
     else chatSignal?.addEventListener('abort', onChatAbort, { once: true });
     const stepSignal = stepAbort.signal;
 
-    // Track content + memory eligibility (so manual user hide aborts commit/retry while auto-hide does not)
-    const fingerprint = () => JSON.stringify(
-      this.getChatArray().slice(startTurn, endTurn + 1).map((m) => (m ? {
-        mes: m.mes ?? '',
-        name: m.name ?? '',
-        is_user: Boolean(m.is_user),
-        role: m.role ?? '',
-        swipe_id: m.swipe_id ?? 0,
-        eligible: isEligibleForMemory(m, { includeHidden }),
-      } : null)),
-    );
-    const original = fingerprint();
-    const lastExtractedTurn = ledger.lastExtractedTurn;
+    const sourceMatches = expectedSourceMatches || captureChatRange(chat, startTurn, endTurn);
+    if (!sourceMatches()) return { abortedStale: true };
+    const revision = this.ledgerMutationSeq;
+    const ledger = cloneJson(live);
     const verifyStillCurrent = () => (
-      !stepSignal.aborted && this.chatEpoch === epoch && this.ledger === ledger
-      && (allowReextract || ledger.lastExtractedTurn === lastExtractedTurn)
-      && fingerprint() === original
+      !stepSignal.aborted && this.chatEpoch === epoch && this.ledger === live
+      && this.ledgerMutationSeq === revision && live.lastExtractedTurn === ledger.lastExtractedTurn
+      && sourceMatches()
     );
 
     const isMidRangeRepair = Boolean(allowReextract);
-    const failedRangeMeta = { startTurn, endTurn, includeHidden, allowReextract };
+    const failedRangeMeta = { startTurn, endTurn, includeHidden, allowReextract, sourceMatches };
     this.setSyncHealth({
       state: 'running',
       scope: 'extract',
       message: `正在归档 #${startTurn + 1}~#${endTurn + 1} 楼...`,
-      failedRange: failedRangeMeta,
+      failedRange: null,
     }, { epoch, stableId: expectedStableId });
 
     // Capture content hashes BEFORE calling the LLM so mid-flight edits can never be stamped onto old summaries
@@ -1043,11 +1152,10 @@ class TtMemoryController {
       const h = this.computeTurnContentHash(chat[t]);
       if (h) preBatchHashes[String(t)] = h;
     }
-    let preApplySnapshot = null;
     let res;
     try {
       res = await extractRangeIntoLedger({
-        ledger: this.ledger,
+        ledger,
         chat,
         startTurn,
         endTurn,
@@ -1056,10 +1164,6 @@ class TtMemoryController {
         charName: this.getCharName(),
         cardBrief: this.getCardBrief(),
         verifyStillCurrent,
-        onBeforeApply: () => {
-          // Snapshot right before synchronous mutation so concurrent saved UI edits are preserved if disk persist fails
-          preApplySnapshot = JSON.stringify(ledger);
-        },
         includeHidden,
         isMidRangeRepair,
         onRetry: ({ nextAttempt, maxAttempts, error, startTurn: s, endTurn: e }) => {
@@ -1067,7 +1171,6 @@ class TtMemoryController {
             state: 'retrying',
             scope: 'extract',
             message: `归档 #${s + 1}~#${e + 1} 楼遇到波动，正在自动重试 (${nextAttempt}/${maxAttempts})：${String(error?.message || error).slice(0, 60)}`,
-            failedRange: { startTurn: s, endTurn: e, includeHidden, allowReextract },
           }, { epoch, stableId: expectedStableId });
         },
         signal: stepSignal,
@@ -1084,7 +1187,7 @@ class TtMemoryController {
           scope: 'extract',
           message: humanMsg,
           rawError: String(err?.message || err),
-          failedRange: failedRangeMeta,
+          failedRange: sourceMatches() ? failedRangeMeta : null,
         }, { epoch, stableId: expectedStableId, toastLevel: 'error' });
         const wrapped = new Error(humanMsg, { cause: err });
         throw wrapped;
@@ -1096,9 +1199,7 @@ class TtMemoryController {
       chatSignal?.removeEventListener('abort', onChatAbort);
     }
 
-    // Staleness was already verified synchronously inside extractRangeIntoLedger right before applyExtractionBatch.
-    // Never re-run verifyStillCurrent() here (applyExtractionBatch just advanced lastExtractedTurn!) and never overwrite concurrent edits!
-    if (res.abortedStale || this.ledger !== ledger || this.chatEpoch !== epoch) {
+    if (res.abortedStale || this.ledger !== live || this.chatEpoch !== epoch) {
       if (this.syncHealth.state === 'running' || this.syncHealth.state === 'retrying') {
         this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedStableId });
       }
@@ -1106,8 +1207,7 @@ class TtMemoryController {
     }
 
     // Stamp pre-extraction content hashes so future mid-chat deletions are caught accurately
-    ledger.turnHashes ||= {};
-    Object.assign(ledger.turnHashes, preBatchHashes);
+    this.stampBatchTurnHashes(ledger, chat, startTurn, endTurn, preBatchHashes, { includeHidden, skipped: res.skipped });
 
     if (retireEpisodeIdsOnSuccess && retireEpisodeIdsOnSuccess.size > 0 && !res.skipped && res.episodesCount > 0) {
       // Preserve hook resolution timestamps from retired originals onto overlapping replacement episodes
@@ -1138,48 +1238,21 @@ class TtMemoryController {
     syncLocalChapters(ledger, this.getChatArray());
     const newlySealedLocalChapters = (ledger.chapters || []).filter((c) => c.status === 'local' && !prevChapterIds.has(c.id));
 
-    try {
-      await this.persistLedger();
-    } catch (saveErr) {
-      // Canonical disk save failed: restore pre-apply fields in-place so live state matches disk without breaking ledger object identity
-      if (this.ledger === ledger && this.chatEpoch === epoch && preApplySnapshot) {
-        const restored = JSON.parse(preApplySnapshot);
-        for (const k of Object.keys(ledger)) delete ledger[k];
-        Object.assign(ledger, restored);
-      }
-      const humanMsg = explainApiError(saveErr, `保存归档 #${startTurn + 1}~#${endTurn + 1} 楼`);
-      this.setSyncHealth({
-        state: 'error',
-        scope: 'extract',
-        message: humanMsg,
-        rawError: String(saveErr?.message || saveErr),
-        failedRange: failedRangeMeta,
-      }, { epoch, stableId: expectedStableId, toastLevel: 'error' });
-      throw saveErr;
-    }
-
-    // Adopt hidden floors BEFORE graph sync so their L1 raw chunks are immediately indexed and searchable (#24)
-    let adoptedCount = 0;
-    if (includeHidden && !res.skipped) {
-      adoptedCount = adoptHiddenFloorsInRange(chat, startTurn, endTurn);
-    }
-
-    if (this.ledger === ledger && this.chatEpoch === epoch) {
-      await this.syncGraphQuietly();
-    }
-    if (this.ledger !== ledger || this.chatEpoch !== epoch) return { abortedStale: true };
+    const adoptedCount = await this.commitExtraction(ledger, sourceMatches, revision, {
+      ...failedRangeMeta, includeHidden: includeHidden && !res.skipped,
+    });
+    if (this.ledger !== live || this.chatEpoch !== epoch) return { abortedStale: true };
+    await this.syncGraphQuietly();
+    if (this.ledger !== live || this.chatEpoch !== epoch) return { abortedStale: true };
     if (this.syncHealth.scope === 'extract') {
       this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch, stableId: expectedStableId });
     }
     if (!skipAutoHide) {
-      const hiddenChanged = await this.applyAutoHideNow();
-      if (adoptedCount > 0 && hiddenChanged === 0) {
-        await getStContext().saveChat?.();
-      }
+      await this.applyAutoHideNow();
       this.ui.refreshIfOpen();
       // Auto-polish newly sealed chapters in the background when enabled (skip during bulk backfill batches)
       if (this.settings.autoChapterLlm && newlySealedLocalChapters.length > 0 && !this.backfillAbort) {
-        void this.polishChaptersInBackground(newlySealedLocalChapters.map((c) => c.id), epoch, ledger);
+        void this.polishChaptersInBackground(newlySealedLocalChapters.map((c) => c.id), epoch, live);
       }
       // Quietly run background sleep consolidation every >=100 floors on chapter seal when enabled
       if (this.settings.autoSleepConsolidation && newlySealedLocalChapters.length > 0 && !this.backfillAbort) {
@@ -1188,7 +1261,7 @@ class TtMemoryController {
         const lastCheckTurn = Math.max(lastLogTurn, lastAttemptTurn);
         if ((ledger.lastExtractedTurn - lastCheckTurn) >= 100) {
           this.lastConsolidationAttemptByChat.set(expectedStableId, ledger.lastExtractedTurn);
-          void this.runSleepConsolidationNow({ expectedEpoch: epoch, expectedLedger: ledger });
+          void this.runSleepConsolidationNow({ expectedEpoch: epoch, expectedLedger: live });
         }
       }
     } else if (adoptedCount > 0) {
@@ -1436,14 +1509,14 @@ class TtMemoryController {
       throw new Error(`当前归档进度已达末尾 (#${initialMax + 1}/#${initialMax + 1})。若之前漏扫或删了记忆，请点右侧「🗑️ 清空当前档记忆」后重扫，或使用下方「区间补扫」！`);
     }
 
-    if (this.rescanning) throw new Error('已有归档扫描任务正在进行，请稍候或先停止当前任务');
+    if (this.rescanning || this.adopting === expectedLedger) throw new Error('已有归档或接管任务正在进行，请稍候或先停止当前任务');
     this.stopLegacyBackfill();
     this.rescanning = true;
     if (this.ledger?.deepRollbackPaused) {
       this.ledger.deepRollbackPaused = false;
       try { await this.persistLedger(); } catch { /* continue */ }
       if (this.chatEpoch !== expectedEpoch || this.ledger !== expectedLedger || this.stableId !== expectedId) {
-        this.rescanning = false;
+        if (this.chatEpoch === expectedEpoch) this.rescanning = false;
         throw new Error('聊天已切换，已取消旧档扫描');
       }
     }
@@ -1454,12 +1527,11 @@ class TtMemoryController {
     let totalEligible = 0;
     let totalEpisodes = 0;
     let totalFacts = 0;
-    let totalAdopted = 0;
 
     try {
       await this.extractQueue.catch(() => {});
       while (!controller.signal.aborted) {
-        if (this.stableId !== expectedId || !this.ledger) throw new Error('聊天已切换');
+        if (this.chatEpoch !== expectedEpoch || this.stableId !== expectedId || this.ledger !== expectedLedger) throw new Error('聊天已切换');
         const maxTurn = this.getCurrentTurnIndex();
         const startTurn = Math.max(0, this.ledger.lastExtractedTurn + 1);
         if (startTurn > maxTurn) break;
@@ -1476,7 +1548,6 @@ class TtMemoryController {
           totalEligible += res.eligibleCount || 0;
           totalEpisodes += res.episodesCount || 0;
           totalFacts += res.factsCount || 0;
-          totalAdopted += res.adoptedHiddenFloors || 0;
         }
       }
       if (controller.signal.aborted) throw controller.signal.reason;
@@ -1486,15 +1557,12 @@ class TtMemoryController {
       return { totalBatches, totalEligible, totalEpisodes, totalFacts };
     } finally {
       if (this.backfillAbort === controller) this.backfillAbort = null;
-      this.rescanning = false;
-      if (this.stableId === expectedId && this.ledger) {
-        const hiddenChanged = await this.applyAutoHideNow();
-        if (totalAdopted > 0 && hiddenChanged === 0) {
-          await getStContext().saveChat?.();
-        }
+      if (this.chatEpoch === expectedEpoch) this.rescanning = false;
+      if (this.chatEpoch === expectedEpoch && this.stableId === expectedId && this.ledger === expectedLedger && this.syncHealth.scope !== 'extract') {
+        await this.applyAutoHideNow();
         this.ui.refreshIfOpen();
       }
-      if (this.autoExtractPending) {
+      if (this.chatEpoch === expectedEpoch && this.ledger === expectedLedger && this.autoExtractPending && this.syncHealth.state !== 'error') {
         this.autoExtractPending = false;
         this.scheduleAutoExtractIfNeeded();
       }
@@ -1506,6 +1574,7 @@ class TtMemoryController {
     endFloor,
     batchSize = 8,
     includeHidden = true,
+    retryRange = null,
     onProgress = () => {},
     expectedEpoch = this.chatEpoch,
     expectedLedger = this.ledger,
@@ -1528,7 +1597,7 @@ class TtMemoryController {
     const expectedId = this.stableId;
     const targetLedger = this.ledger;
 
-    if (this.rescanning) throw new Error('已有归档扫描任务正在进行，请稍候或先停止当前任务');
+    if (this.rescanning || this.adopting === targetLedger) throw new Error('已有归档或接管任务正在进行，请稍候或先停止当前任务');
     this.stopLegacyBackfill();
     this.rescanning = true;
     try {
@@ -1536,6 +1605,7 @@ class TtMemoryController {
       if (this.chatEpoch !== epoch || this.ledger !== targetLedger || this.stableId !== expectedId || this.chatHandle !== handle) {
         throw new Error('聊天已切换，已取消区间重扫');
       }
+      if (retryRange) this.checkRetryRange(retryRange, sFloor - 1, eFloor - 1);
 
       let rangeStart = sFloor - 1;
       const liveMaxTurn = this.getCurrentTurnIndex();
@@ -1565,22 +1635,14 @@ class TtMemoryController {
       }
 
       const chat = this.getChatArray();
-      if (chat.slice(rangeStart, rangeEnd + 1).some((msg) => !msg)) {
+      if (chat.length <= targetLedger.lastExtractedTurn || hasUnloadedFloorInRange(chat, rangeStart, rangeEnd)) {
         throw new Error('所选补扫范围包含未加载的历史楼层，请先向上滚动加载后再试');
       }
 
       const controller = new AbortController();
       this.backfillAbort = controller;
-      const backupLedger = JSON.parse(JSON.stringify(targetLedger));
-      const timelineFingerprint = () => JSON.stringify(
-        this.getChatArray().map((m) => (m ? {
-          mes: m.mes ?? '',
-          swipe_id: m.swipe_id ?? 0,
-          is_system: Boolean(m.is_system),
-          tt_memory_hidden: Boolean(m.tt_memory_hidden),
-        } : null)),
-      );
-      const initialTimelineFp = timelineFingerprint();
+      const sourceMatches = captureChatRange(chat, 0, liveMaxTurn);
+      if (this.syncHealth.scope === 'extract') this.setSyncHealth(this.createIdleHealth());
 
       // If rescan reaches or passes the current archive watermark, roll back cleanly to rangeStart - 1
       // so facts, scene, RPG and episodes all replay atomically from rangeStart;
@@ -1597,15 +1659,17 @@ class TtMemoryController {
       let totalEligible = 0;
       let totalEpisodes = 0;
       let totalFacts = 0;
-      let totalAdopted = 0;
 
       try {
+        if (retryRange) this.checkRetryRange(retryRange, rangeStart, rangeEnd);
         if (isFullTailReplay) {
           // Replay tail onto a PRIVATE candidate ledger so live `this.ledger`, disk, and DB stay untouched if any batch fails or concurrent edits/imports occur!
           const initialLedgerSeq = this.ledgerMutationSeq;
-          const workingLedger = JSON.parse(JSON.stringify(targetLedger));
+          const workingLedger = cloneJson(targetLedger);
           rollbackLedgerToTurn(workingLedger, rangeStart - 1, { preservePinned: true });
           const replayStart = Math.max(0, workingLedger.lastExtractedTurn + 1);
+          if (retryRange && replayStart < rangeStart) this.checkRetryRange(retryRange, replayStart, rangeEnd);
+          if (hasUnloadedFloorInRange(chat, replayStart, rangeEnd)) throw new Error('重放范围包含未加载的历史楼层');
           const chatSignal = this.chatAbortController?.signal || null;
           const runReplay = this.extractQueue.then(async () => {
             const replayAbort = new AbortController();
@@ -1636,7 +1700,7 @@ class TtMemoryController {
                   && this.stableId === expectedId
                   && this.ledger === targetLedger
                   && this.ledgerMutationSeq === initialLedgerSeq
-                  && timelineFingerprint() === initialTimelineFp
+                  && sourceMatches()
                 );
                 let res;
                 try {
@@ -1663,15 +1727,14 @@ class TtMemoryController {
                       scope: 'extract',
                       message: humanMsg,
                       rawError: String(err?.message || err),
-                      failedRange: { startTurn: cur, endTurn: hi, includeHidden, allowReextract: false },
+                      failedRange: sourceMatches() ? { startTurn: replayStart, endTurn: rangeEnd, includeHidden, allowReextract: true, sourceMatches, batchSize } : null,
                     }, { epoch, stableId: expectedId, toastLevel: 'error' });
                     throw new Error(humanMsg, { cause: err });
                   }
                   throw err;
                 }
                 if (res.abortedStale) throw new Error('聊天已切换或发生变动');
-                workingLedger.turnHashes ||= {};
-                Object.assign(workingLedger.turnHashes, preHashes);
+                this.stampBatchTurnHashes(workingLedger, liveChat, cur, hi, preHashes, { includeHidden, skipped: res.skipped });
                 if (!res.skipped) {
                   totalBatches++;
                   totalEligible += res.eligibleCount || 0;
@@ -1688,40 +1751,17 @@ class TtMemoryController {
                 || this.stableId !== expectedId
                 || this.ledger !== targetLedger
                 || this.ledgerMutationSeq !== initialLedgerSeq
-                || timelineFingerprint() !== initialTimelineFp
+                || !sourceMatches()
               ) {
                 throw new Error('聊天已切换或发生变动');
               }
-              // Atomic commit through single write funnel: persist candidate ledger FIRST, RE-CHECK chat identity after await, THEN publish!
-              const commitRes = await this.commitChatMutation(async ({ handle: liveHandle }) => {
-                if (timelineFingerprint() !== initialTimelineFp) {
-                  throw new Error('聊天已切换或发生变动');
-                }
-                if (workingLedger.chapterBuild) workingLedger.chapterBuild.dirtyFrom = null;
-                syncLocalChapters(workingLedger, this.getChatArray());
-                await saveChatLedger(liveHandle, workingLedger);
-                if (
-                  this.chatEpoch !== epoch
-                  || this.chatHandle !== liveHandle
-                  || this.stableId !== expectedId
-                  || this.ledger !== targetLedger
-                ) {
-                  return { staleAfterSave: true };
-                }
-                this.ledger = workingLedger;
-                return { staleAfterSave: false };
-              }, {
-                expectedEpoch: epoch,
-                expectedStableId: expectedId,
-                expectedLedger: targetLedger,
-                expectedMutationSeq: initialLedgerSeq,
+              if (workingLedger.chapterBuild) workingLedger.chapterBuild.dirtyFrom = null;
+              syncLocalChapters(workingLedger, chat);
+              await this.commitExtraction(workingLedger, sourceMatches, initialLedgerSeq, {
+                startTurn: replayStart, endTurn: rangeEnd, includeHidden, allowReextract: true, batchSize,
               });
-              if (!commitRes.committed || commitRes.result?.staleAfterSave) {
-                throw new Error('聊天已切换或发生变动');
-              }
-              if (includeHidden) {
-                totalAdopted = adoptHiddenFloorsInRange(this.getChatArray(), replayStart, rangeEnd);
-              }
+              if (this.chatEpoch !== epoch || this.ledger !== targetLedger) throw new Error('聊天已切换');
+              if (this.syncHealth.scope === 'extract') this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedId });
               await this.syncGraphQuietly();
               return { totalBatches, totalEligible, totalEpisodes, totalFacts };
             } finally {
@@ -1738,6 +1778,11 @@ class TtMemoryController {
             retireEpisodeIdsOnSuccess.add(ep.id);
           }
         }
+        const batchSourceMatches = new Map();
+        for (let cur = rangeStart; cur <= rangeEnd; cur += batchSize) {
+          const hi = Math.min(rangeEnd, cur + batchSize - 1);
+          batchSourceMatches.set(cur, captureChatRange(chat, cur, hi));
+        }
         for (let cur = rangeStart; cur <= rangeEnd; cur += batchSize) {
           if (controller.signal.aborted) break;
           if (this.chatEpoch !== epoch || this.stableId !== expectedId || this.ledger !== targetLedger) {
@@ -1750,7 +1795,9 @@ class TtMemoryController {
             includeHidden,
             allowReextract: true,
             skipAutoHide: true,
+            retryRange,
             retireEpisodeIdsOnSuccess,
+            sourceMatches: batchSourceMatches.get(cur),
           });
           if (res.abortedStale) throw new Error('聊天已切换或发生变动');
           if (!res.skipped) {
@@ -1758,7 +1805,6 @@ class TtMemoryController {
             totalEligible += res.eligibleCount || 0;
             totalEpisodes += res.episodesCount || 0;
             totalFacts += res.factsCount || 0;
-            totalAdopted += res.adoptedHiddenFloors || 0;
           }
         }
         if (controller.signal.aborted) throw controller.signal.reason;
@@ -1768,17 +1814,14 @@ class TtMemoryController {
         return { totalBatches, totalEligible, totalEpisodes, totalFacts };
       } finally {
         if (this.backfillAbort === controller) this.backfillAbort = null;
-        if (this.chatEpoch === epoch && this.stableId === expectedId && this.ledger) {
-          const hiddenChanged = await this.applyAutoHideNow();
-          if (totalAdopted > 0 && hiddenChanged === 0) {
-            await getStContext().saveChat?.();
-          }
+        if (this.chatEpoch === epoch && this.stableId === expectedId && this.ledger === targetLedger && this.syncHealth.scope !== 'extract') {
+          await this.applyAutoHideNow();
           this.ui.refreshIfOpen();
         }
       }
     } finally {
-      this.rescanning = false;
-      if (this.autoExtractPending) {
+      if (this.chatEpoch === epoch) this.rescanning = false;
+      if (this.chatEpoch === epoch && this.ledger === targetLedger && this.autoExtractPending && this.syncHealth.state !== 'error') {
         this.autoExtractPending = false;
         this.scheduleAutoExtractIfNeeded();
       }
@@ -1789,6 +1832,7 @@ class TtMemoryController {
     if (!this.ledger || !this.chatHandle || !this.stableId) {
       throw new Error('当前没有打开的聊天存档');
     }
+    if (this.adopting === this.ledger || this.savingChat === this.ledger) throw new Error('正在接管或保存隐藏楼层，不能清空存档');
     const targetHandle = this.chatHandle;
     const targetSid = this.stableId;
     const targetChat = this.getChatArray();
@@ -1807,6 +1851,8 @@ class TtMemoryController {
     this.activeRecallToken = 0;
     this.generateInterceptSeq++;
     const resetEpoch = ++this.chatEpoch;
+    this.ui.resetChatStatus();
+    this.ui.clearResetConfirm();
     this.recallCoordinator.invalidate();
     this.clearAllPrompts();
 
@@ -1834,11 +1880,9 @@ class TtMemoryController {
 
     try {
       await this.extractQueue.catch(() => {});
-      // Persist clean ledger to targetHandle serialized through mutationQueue; restore `prev` if canonical save rejects
+      // Restore `prev` if the canonical save rejects.
       try {
-        const resetSave = this.mutationQueue.then(() => saveChatLedger(targetHandle, fresh));
-        this.mutationQueue = resetSave.catch(() => {});
-        await resetSave;
+        await this.queueChatMutation(targetSid, () => saveChatLedger(targetHandle, fresh));
       } catch (saveErr) {
         if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
           this.ledger = prev;
@@ -1874,19 +1918,14 @@ class TtMemoryController {
       }
       fresh.indexMeta.knownNamespaces = Array.from(new Set(remainingNamespaces));
       try {
-        const nsSave = this.mutationQueue.then(() => saveChatLedger(targetHandle, fresh));
-        this.mutationQueue = nsSave.catch(() => {});
-        await nsSave;
+        await this.queueChatMutation(targetSid, () => saveChatLedger(targetHandle, fresh));
       } catch { /* ignore */ }
 
       if (this.chatEpoch !== resetEpoch || this.chatHandle !== targetHandle || this.stableId !== targetSid) {
         throw new Error('清空期间聊天已切换：原存档记忆与历史索引已清除，如需恢复原存档隐藏楼层请切回该存档操作');
       }
 
-      const releaseRes = releaseAllManagedHideFlags(targetChat);
-      if (releaseRes.changedCount > 0 || releaseRes.releasedAdopted > 0) {
-        await getStContext().saveChat?.();
-      }
+      const releaseRes = await this.saveHideChanges(targetChat, before => releaseAllManagedHideFlags(targetChat, before));
 
       let activeDbSynced = true;
       if (this.chatEpoch === resetEpoch && this.ledger === fresh) {
@@ -1902,7 +1941,7 @@ class TtMemoryController {
         activeDbSynced,
       };
     } finally {
-      this.rescanning = false;
+      if (this.chatEpoch === resetEpoch) this.rescanning = false;
     }
   }
 
@@ -1953,6 +1992,28 @@ class TtMemoryController {
     }) || null;
   }
 
+  async adoptArchivedHiddenFloorsNow() {
+    const { ledger, chatEpoch } = this;
+    if (!ledger || !this.stableId) throw new Error('当前未打开聊天存档');
+    if (this.adopting === ledger || this.savingChat === ledger || this.rescanning) throw new Error('正在接管或扫描隐藏楼层');
+    const chat = this.getChatArray();
+    const floors = archivedHiddenFloors(ledger, chat);
+    if (!floors) throw new Error('聊天尚未加载完整或无法核验归档来源，请加载历史或使用区间补扫');
+    if (!floors.length) return { adoptedFloors: 0, synced: false };
+    const unchanged = captureChatRange(chat, 0, ledger.lastExtractedTurn);
+    this.adopting = ledger;
+    try {
+      const commit = await this.commitChatMutation(() => {
+        if (!unchanged()) throw new Error('聊天已发生变动，请重新确认接管');
+        return this.saveHideChanges(chat, before => adoptHiddenFloorsInRange(floors, 0, floors.length - 1, before), 0, ledger.lastExtractedTurn);
+      }, { expectedMutationSeq: this.ledgerMutationSeq });
+      if (!commit.committed || this.chatEpoch !== chatEpoch || this.ledger !== ledger) throw new Error('聊天已切换或发生变动，已取消补建索引');
+      return { adoptedFloors: commit.result, synced: Boolean(await this.syncGraphQuietly()) };
+    } finally {
+      if (this.adopting === ledger) this.adopting = null;
+    }
+  }
+
   async repairVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     const startCancelGen = this.vectorSyncCancelGen;
@@ -1970,6 +2031,7 @@ class TtMemoryController {
 
   async rebuildVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
+    if (this.savingChat === this.ledger || !this.isChatLoadedForLedger()) throw new Error('正在保存或聊天尚未加载完整，不能重建索引');
     const startCancelGen = this.vectorSyncCancelGen;
     this.ledger.indexMeta.rebuild = true;
     const db = await this.syncGraphQuietly();
@@ -1980,29 +2042,41 @@ class TtMemoryController {
     return this.getVectorIndexIntegrity();
   }
 
+  checkRetryRange(range, start, end) {
+    if (start >= range.startTurn && end <= range.endTurn && range.sourceMatches?.()) return;
+    const message = '归档来源已变动，请重新选择区间';
+    this.setSyncHealth({ state: 'error', scope: 'extract', message, failedRange: null });
+    throw new Error(message);
+  }
+
   async retryFailedExtraction() {
     if (!this.ledger || !this.stableId) throw new Error('当前未打开聊天存档');
     if (this.syncHealth.scope === 'embedding') {
-      await this.repairVectorIndexNow();
-      return { message: '已增量补齐缺失的向量索引' };
+      const result = await this.repairVectorIndexNow();
+      return { message: result?.complete && !result.needsVerify ? '已增量补齐缺失的向量索引' : '索引同步已结束，仍有记录待核验' };
     }
     const fr = this.syncHealth.failedRange;
     if (fr && Number.isInteger(fr.startTurn) && Number.isInteger(fr.endTurn) && fr.endTurn >= fr.startTurn) {
+      this.checkRetryRange(fr, fr.startTurn, fr.endTurn);
       if (fr.allowReextract) {
         const stats = await this.rescanTurnRange({
           startFloor: fr.startTurn + 1,
           endFloor: fr.endTurn + 1,
           includeHidden: Boolean(fr.includeHidden),
+          retryRange: fr,
+          batchSize: fr.batchSize ?? fr.endTurn - fr.startTurn + 1,
         });
         return { message: `已重试并修复 #${fr.startTurn + 1}~#${fr.endTurn + 1} 楼（新增或更新 ${stats.totalEpisodes || 0} 条事件）` };
       }
       const res = await this.runExtractionStep(this.stableId, fr.startTurn, fr.endTurn, {
         includeHidden: Boolean(fr.includeHidden),
         allowReextract: false,
+        retryRange: fr,
       });
       if (res.abortedStale) throw new Error('聊天已切换或发生变动，未归档过期内容');
       return { message: `已重试并归档 #${fr.startTurn + 1}~#${fr.endTurn + 1} 楼（新增 ${res.episodesCount || 0} 条事件、${res.factsCount || 0} 条关系/事实）` };
     }
+    if (this.syncHealth.scope === 'extract') throw new Error('归档来源已变动，请重新选择区间');
     return this.manualExtractNow();
   }
 
@@ -2082,6 +2156,7 @@ class TtMemoryController {
       if (isCrossChatMigration) {
         // Strip source-chat timeline hashes & undo/sparse snapshots so Chat A's hashes never trigger destructive rollback on Chat B!
         candidate.turnHashes = {};
+        candidate.invalidatedTurns = {};
         candidate.undoLog = [];
         candidate.sparseCheckpoints = [];
         candidate.deepRollbackPaused = false;

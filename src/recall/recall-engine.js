@@ -5,7 +5,7 @@ import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLite
 import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEligibleForMemory, isEpisodeManuallyHidden, isFactManuallyHidden, isUserManuallyHidden, OWNED_HIDE_FLAG } from '../core/hide-manager.js';
+import { isEligibleForMemory, isEpisodeManuallyHidden, isFactManuallyHidden, isUserManuallyHidden } from '../core/hide-manager.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
 import {
   getActiveFactsAtTurn,
@@ -43,7 +43,7 @@ function archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName) {
       r === null
       || m.mes !== r.mes
       || Boolean(m.is_system) !== r.is_system
-      || Boolean(m[OWNED_HIDE_FLAG]) !== r.owned
+      || isEligibleForMemory(m) !== r.eligible
       || Boolean(m.is_user) !== r.is_user
       || (m.name || '') !== r.name
     ) {
@@ -68,7 +68,7 @@ function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', char
       ? {
         mes: m.mes,
         is_system: Boolean(m.is_system),
-        owned: Boolean(m[OWNED_HIDE_FLAG]),
+        eligible: isEligibleForMemory(m),
         is_user: Boolean(m.is_user),
         name: m.name || '',
       }
@@ -671,7 +671,7 @@ async function runExperimentalAnaphoraRewrite({
 
 function canRecallRawChunk(chunk, currentTurn, fullVisibleStartTurn, chat) {
   if (!chunk || chunk.turn > currentTurn) return false;
-  if (chat && isUserManuallyHidden(chat[chunk.turn])) return false;
+  if (chat && !isEligibleForMemory(chat[chunk.turn])) return false;
   const isHiddenFloor = Boolean(chat?.[chunk.turn]?.is_system);
   return isHiddenFloor || chunk.turn < fullVisibleStartTurn;
 }

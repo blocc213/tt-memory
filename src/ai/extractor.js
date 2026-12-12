@@ -195,7 +195,6 @@ export function buildExtractionMessages(ledger, chatSlice, {
   cardBrief = '',
   isMidRangeRepair = false,
   chat = null,
-  includeHidden = false,
 }) {
   const isRpg = ledger.mode === 'rpg';
   const sliceText = chatSlice
@@ -229,7 +228,8 @@ export function buildExtractionMessages(ledger, chatSlice, {
   }
   const relevantNames = new Set([...mentionedNames, ...presentNames]);
 
-  const filterHiddenRefs = Array.isArray(chat) && !includeHidden;
+  // Permission to extract a hidden slice does not extend to unrelated L2 references.
+  const filterHiddenRefs = Array.isArray(chat);
   const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter((f) => (
     !filterHiddenRefs || !isFactManuallyHidden(f, chat)
   ));
@@ -556,7 +556,6 @@ export async function extractRangeIntoLedger({
     cardBrief,
     isMidRangeRepair,
     chat,
-    includeHidden,
   });
 
   const maxAttempts = 2;
@@ -622,6 +621,9 @@ export async function extractRangeIntoLedger({
       protectedNames,
       sliceText: cleanedSliceText,
     });
+    if (ledger.invalidatedTurns) {
+      for (const { turn } of slice) delete ledger.invalidatedTurns[turn];
+    }
     return {
       skipped: false,
       eligibleCount: slice.length,

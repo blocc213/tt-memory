@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { controller } from '../index.js';
 import {
   buildExtractionMessages,
   cleanSourceMessageText,
@@ -25,8 +26,10 @@ import {
   applyExtractionBatch,
   createEmptyLedger,
   mergeGlobalSettings,
+  normalizeLedger,
   rollbackLedgerToTurn,
 } from '../src/core/state.js';
+import { isEligibleForMemory, isFactManuallyHidden, isUserManuallyHidden } from '../src/core/hide-manager.js';
 import { TriviumMemoryGraph } from '../src/host/tt-host.js';
 import {
   RecallCoordinator,
@@ -91,6 +94,497 @@ function createMockGraphDbApi() {
     },
   };
 }
+
+function archivedChatFixture(t, chat, saveChat) {
+  const ctrl = new controller.constructor();
+  ctrl.stableId = 'archive';
+  ctrl.ledger = createEmptyLedger('story');
+  ctrl.chatHandle = { store: {
+    async setJson({ value }) { this.saved = structuredClone(value); },
+  } };
+  ctrl.settings.logisticsApi = { source: 'custom', format: 'openai', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k', useTtProxy: false };
+  const ctx = { chat, saveChat };
+  const previous = globalThis.SillyTavern;
+  globalThis.SillyTavern = { getContext: () => ctx };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.SillyTavern;
+    else globalThis.SillyTavern = previous;
+  });
+  return ctrl;
+}
+
+function stampArchive(c, chat) {
+  for (let t = 0; t <= c.ledger.lastExtractedTurn; t++) c.ledger.turnHashes[t] = c.computeTurnContentHash(chat[t]);
+}
+
+function mockExtraction(t) {
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"episodes":[]}' } }] })));
+}
+
+const archiveVectors = { enabled: true, embedRawChunks: true, dims: 2, model: 'm', baseUrl: 'https://mock.test/v1', apiKey: 'k', useTtProxy: false };
+
+test('integrity separates hidden records from unloaded sources and repairable gaps', async () => {
+  const graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+  const ledger = createEmptyLedger('story');
+  applyExtractionBatch(ledger, {
+    episodes: [{ summary: '初遇', startTurn: 0, endTurn: 0 }, { summary: '同行', startTurn: 0, endTurn: 1 }],
+    facts: [{ subject: '甲', predicate: '身份', object: '旅人' }],
+  }, { startTurn: 0, endTurn: 1 });
+  applyExtractionBatch(ledger, {
+    episodes: [{ summary: '暂别', startTurn: 1, endTurn: 2 }],
+    facts: [{ subject: '乙', predicate: '身份', object: '船夫' }],
+  }, { startTurn: 1, endTurn: 2 });
+  const cfg = DEFAULT_GLOBAL_SETTINGS.embeddingApi;
+  const options = { chat: [{ is_system: true, mes: '私密' }, { mes: '公开' }], enableRawChunks: false };
+  await graph.syncLedgerToDb('archive', ledger, cfg, null, options);
+  const s = graph.getIntegritySummary('archive', ledger, cfg, options);
+  assert.deepEqual([s.excludedHiddenEpisodes, s.excludedHiddenFacts, s.excludedHiddenTotal], [2, 1, 3]);
+  assert.deepEqual([s.unloadedCount, s.totalIndexed, s.missingTotal], [2, 0, 0]);
+  for (const chat of [[], undefined]) {
+    const empty = graph.getIntegritySummary('archive', ledger, cfg, { chat });
+    assert.deepEqual([empty.unloadedCount, empty.excludedHiddenTotal], [0, 0]);
+  }
+});
+
+test('archive rescue saves only covered hidden dialogue before incrementally syncing', async (t) => {
+  const chat = Array.from({ length: 9 }, (_, i) => ({ mes: `楼${i}`, is_system: i !== 1 }));
+  chat[2].role = 'tool';
+  const saved = [];
+  const c = archivedChatFixture(t, chat, async () => saved.push(structuredClone(chat)));
+  c.ledger.lastExtractedTurn = 7;
+  stampArchive(c, chat);
+  c.ledger.episodes.push({ startTurn: 0, endTurn: 3 }, { startTurn: 6, endTurn: 8 });
+  c.ledger.facts.push({ sourceStartTurn: 3, validFromTurn: 4, validUntilTurn: null },
+    { validFromTurn: 7, validUntilTurn: null }, { validFromTurn: 5, validUntilTurn: 6 },
+    { sourceStartTurn: 6, validFromTurn: 8, validUntilTurn: null });
+  c.graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+  assert.equal(c.getVectorIndexIntegrity().adoptableFloorCount, 4);
+  const original = structuredClone(chat);
+  const sync = t.mock.method(c, 'syncGraphQuietly', async () => {
+    assert.equal(saved.length, 1);
+    return {};
+  });
+  assert.deepEqual(await c.adoptArchivedHiddenFloorsNow(), { adoptedFloors: 4, synced: true });
+  for (const i of [0, 3, 4, 7]) Object.assign(original[i], { tt_memory_hidden: true, tt_memory_adopted: true });
+  assert.deepEqual(saved, [original]);
+  assert.deepEqual(await c.adoptArchivedHiddenFloorsNow(), { adoptedFloors: 0, synced: false });
+  const remaining = c.getVectorIndexIntegrity();
+  assert.equal(remaining.adoptableFloorCount, 0);
+  assert.ok(remaining.excludedHiddenTotal > 0);
+  assert.equal(sync.mock.callCount(), 1);
+  assert.equal(saved.length, 1);
+});
+
+test('failed rescue remains private and a chat switch during retry never syncs the new chat', async (t) => {
+  const chat = [{ mes: '灰楼', is_system: true }];
+  let fail = true;
+  const c = archivedChatFixture(t, chat, async () => {
+    if (fail) throw new Error('disk full');
+    c.chatEpoch++;
+  });
+  c.ledger.lastExtractedTurn = 0;
+  stampArchive(c, chat);
+  c.ledger.episodes.push({ startTurn: 0, endTurn: 0 });
+  const sync = t.mock.method(c, 'syncGraphQuietly');
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /disk full/);
+  assert.deepEqual(chat, [{ mes: '灰楼', is_system: true }]);
+  fail = false;
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /聊天已切换/);
+  assert.equal(sync.mock.callCount(), 0);
+  assert.equal(chat[0].tt_memory_adopted, true, 'a completed save must not be undone only in memory');
+});
+
+test('legacy backfill saves each adopted batch before indexing, not just in finally', async (t) => {
+  const chat = [{ mes: '初遇' }, { mes: '同行' }, { mes: '分别' }];
+  chat[0].is_system = chat[2].is_system = true;
+  const saves = [];
+  const c = archivedChatFixture(t, chat, async () => saves.push(chat.map(m => Boolean(m.tt_memory_adopted))));
+  mockExtraction(t);
+  const savesAtSync = [];
+  t.mock.method(c, 'syncGraphQuietly', async () => savesAtSync.push(saves.length));
+  await c.runLegacyBackfill({ batchSize: 1, includeHidden: true });
+  assert.deepEqual(savesAtSync, [1, 1, 2]);
+  assert.deepEqual(saves, [[true, false, false], [true, false, true]]);
+  assert.equal(c.chatHandle.store.saved.lastExtractedTurn, 2);
+});
+
+test('pending rescue isolates L1/L2, rejects reentry and restores exact own fields on save failure', async t => {
+  const chat = [
+    { mes: '私密甲', is_system: true, tt_memory_hidden: false, tt_memory_adopted: 'old' },
+    { mes: '私密乙', is_system: true, tt_memory_adopted: true },
+    { mes: '私密丙', is_system: true, tt_memory_hidden: undefined },
+  ];
+  const before = structuredClone(chat);
+  let fail;
+  const c = archivedChatFixture(t, chat, () => new Promise((_, reject) => { fail = reject; }));
+  applyExtractionBatch(c.ledger, {
+    episodes: [{ summary: '私密', startTurn: 0, endTurn: 2 }],
+    facts: [{ subject: '甲', predicate: '秘密', object: '丙' }],
+  }, { startTurn: 0, endTurn: 2 });
+  stampArchive(c, chat);
+  c.settings.embeddingApi = archiveVectors;
+  c.graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('private input'); });
+  const pending = c.adoptArchivedHiddenFloorsNow();
+  await Promise.resolve(); // enter the chat write queue
+  assert.ok(chat.every(m => m.tt_memory_hidden && isUserManuallyHidden(m) && !isEligibleForMemory(m)));
+  assert.equal(c.getVectorIndexIntegrity().excludedHiddenTotal, 2);
+  assert.equal(c.getVectorIndexIntegrity().chunks.expected, 0);
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /接管/);
+  await assert.rejects(c.rebuildVectorIndexNow(), /保存/);
+  assert.equal(await c.syncGraphQuietly(), null);
+  assert.equal(c.ledger.indexMeta.rebuild, false);
+  assert.equal(fetch.mock.callCount(), 0);
+  fail(new Error('full'));
+  await assert.rejects(pending, /full/);
+  assert.deepEqual(chat, before);
+  assert.ok(chat.every(isUserManuallyHidden));
+});
+
+test('archive adoption rejects unverifiable, truncated, replaced and changed sources', async t => {
+  const chat = [{ mes: '原文', is_system: true }, { mes: '后续' }];
+  const c = archivedChatFixture(t, chat, async () => {});
+  c.ledger.lastExtractedTurn = 1;
+  c.ledger.episodes.push({ startTurn: 0, endTurn: 0 });
+  const ctx = globalThis.SillyTavern.getContext();
+  const sync = t.mock.method(c, 'syncGraphQuietly');
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /核验/);
+  stampArchive(c, chat);
+  ctx.chat = chat.slice(0, 1);
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /加载/);
+  ctx.chat = chat;
+  chat[0].mes = '被替换';
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /核验/);
+  chat[0].mes = '原文';
+  ctx.saveChat = async () => { ctx.chat = [{ mes: '原文', is_system: true }, chat[1]]; };
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /变动/);
+  assert.equal(chat[0].tt_memory_adopted, true, 'saved flags stay on the detached original');
+  assert.ok(isUserManuallyHidden(ctx.chat[0]));
+  const writes = [];
+  ctx.saveChat = async () => {
+    writes.push(structuredClone(ctx.chat));
+    ctx.chat[0].mes = '私密';
+  };
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /变动/);
+  assert.ok(isUserManuallyHidden(ctx.chat[0]));
+  assert.deepEqual(writes.map(saved => saved[0].tt_memory_adopted), [true, undefined]);
+  assert.deepEqual(writes.at(-1), ctx.chat);
+  assert.equal(sync.mock.callCount(), 0);
+});
+
+for (const path of ['backfill', 'tail', 'middle']) {
+  test(`${path} compensates the persisted candidate and retries save before graph sync`, async t => {
+    const chat = [{ mes: '私密', is_system: true, tt_memory_hidden: false }, { mes: '下一楼' }];
+    const c = archivedChatFixture(t, chat, async () => { throw new Error('chat failed'); });
+    mockExtraction(t);
+    if (path !== 'backfill') {
+      applyExtractionBatch(c.ledger, { episodes: [{ summary: '原记忆', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 1 });
+      stampArchive(c, chat);
+    }
+    const original = structuredClone(c.ledger);
+    const before = structuredClone(chat);
+    const order = [];
+    t.mock.method(c, 'syncGraphQuietly', async () => {
+      assert.ok(!isUserManuallyHidden(chat[0]));
+      order.push('sync');
+    });
+    const scan = () => path === 'backfill' ? c.runLegacyBackfill({ batchSize: 1 })
+      : c.rescanTurnRange({ startFloor: 1, endFloor: path === 'tail' ? 2 : 1 });
+    await assert.rejects(scan(), /chat failed/);
+    assert.deepEqual(c.ledger, original);
+    assert.deepEqual(c.chatHandle.store.saved, original);
+    assert.deepEqual(chat, before);
+    assert.equal(c.syncHealth.state, 'error');
+    assert.equal(c.rescanning, false);
+    const ctx = globalThis.SillyTavern.getContext();
+    delete ctx.saveChat;
+    await assert.rejects(c.retryFailedExtraction(), /saveChat/);
+    assert.deepEqual(c.chatHandle.store.saved, original);
+    ctx.saveChat = async () => {
+      assert.ok(isUserManuallyHidden(chat[0]));
+      order.push('save');
+    };
+    await c.retryFailedExtraction();
+    assert.deepEqual(order, ['save', 'sync']);
+    assert.ok(chat[0].tt_memory_adopted);
+    assert.equal(c.chatHandle.store.saved.lastExtractedTurn, path === 'backfill' ? 0 : 1);
+    assert.equal(c.syncHealth.failedRange, null);
+  });
+}
+
+for (const change of ['shift', 'replace', 'hide', 'edit']) {
+  test(`batch rejects ${change} during ledger I/O before touching ownership`, async t => {
+    const chat = [{ mes: '甲' }, { mes: '乙', is_system: true }, { mes: '不可接管', is_system: true }];
+    let saves = 0;
+    const c = archivedChatFixture(t, chat, async () => { saves++; });
+    mockExtraction(t);
+    const store = c.chatHandle.store;
+    const put = store.setJson.bind(store);
+    store.setJson = async op => {
+      await put(op);
+      if (op.value.lastExtractedTurn === -1) return;
+      if (change === 'shift') chat.shift();
+      if (change === 'replace') chat[1] = { ...chat[1] };
+      if (change === 'hide') chat[0].is_system = true;
+      if (change === 'edit') chat[1].mes = '改写';
+    };
+    await assert.rejects(c.runLegacyBackfill({ batchSize: 2 }), /变动/);
+    assert.equal(saves, 0);
+    assert.ok(chat.every(m => !m.tt_memory_adopted));
+    assert.equal(store.saved.lastExtractedTurn, -1);
+    assert.equal(c.syncHealth.state, 'error');
+    assert.equal(c.syncHealth.failedRange, null);
+    await assert.rejects(c.retryFailedExtraction(), /重新选择/);
+    assert.equal(fetch.mock.callCount(), 1);
+  });
+}
+
+for (const replay of [false, true]) {
+  test(`retry checks the original source before sending ${replay ? 'tail' : 'backfill'} to the model`, async t => {
+    const chat = [{ mes: '甲' }, { mes: '乙', is_system: true }, { mes: '私密', is_system: true }];
+    const c = archivedChatFixture(t, chat, async () => { throw new Error('disk full'); });
+    mockExtraction(t);
+    await assert.rejects(replay ? c.rescanTurnRange({ startFloor: 1, endFloor: 2 })
+      : c.runLegacyBackfill({ batchSize: 2 }), /disk full/);
+    assert.ok(c.syncHealth.failedRange.includeHidden);
+    const retry = c.retryFailedExtraction();
+    chat.shift(); // after clicking, before the queued model call
+    await assert.rejects(retry, /重新选择/);
+    assert.equal(c.syncHealth.failedRange, null);
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.ok(isUserManuallyHidden(chat[1]));
+  });
+}
+
+test('A → B → A waits for A compensation before reading its watermark, not before opening B', async t => {
+  const chat = [{ mes: '待归档', is_system: true }];
+  let release;
+  const c = archivedChatFixture(t, chat, () => new Promise(resolve => { release = resolve; }));
+  mockExtraction(t);
+  const ctx = globalThis.SillyTavern.getContext();
+  ctx.chatId = c.stableId;
+  const a = c.chatHandle;
+  const reads = [];
+  a.stableId = () => 'archive';
+  a.store.listKeys = () => ['ledger'];
+  a.store.getJson = () => {
+    reads.push(a.store.saved.lastExtractedTurn);
+    return structuredClone(a.store.saved);
+  };
+  const b = { stableId: () => 'B', store: { listKeys: () => [] } };
+  const previous = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = { api: { chat: { current: { ref: () => ctx.chatId }, open: id => id === 'B' ? b : a } } };
+  t.after(() => { if (previous === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = previous; });
+  const scan = c.runLegacyBackfill();
+  await new Promise(setImmediate);
+  assert.equal(a.store.saved.lastExtractedTurn, 0);
+  Object.assign(ctx, { chatId: 'B', chat: [{ mes: '别档' }] });
+  await c.hydrateCurrentChat();
+  assert.equal(c.stableId, 'B');
+  Object.assign(ctx, { chatId: 'archive', chat: [{ mes: '待归档', is_system: true }] });
+  const reopen = c.hydrateCurrentChat();
+  await new Promise(setImmediate);
+  assert.deepEqual(reads, []);
+  assert.equal(c.ledger, null);
+  release();
+  await assert.rejects(scan, /聊天已切换/);
+  await reopen;
+  assert.deepEqual(reads, [-1]);
+  assert.equal(c.ledger.lastExtractedTurn, -1);
+  ctx.saveChat = async () => {};
+  await c.runLegacyBackfill();
+  assert.equal(ctx.chat[0].tt_memory_adopted, true);
+});
+
+test('v2.0.0 hashes alone authorize 886 hidden sources; edited and hashless edits need actual re-extraction', async t => {
+  const chat = Array.from({ length: 886 }, (_, i) => ({ mes: `旧楼${i}`, is_system: true }));
+  const c = archivedChatFixture(t, chat, async () => {});
+  const raw = {
+    lastExtractedTurn: 885,
+    episodes: [{ id: 'ep-1', summary: '旧纪事', startTurn: 0, endTurn: 885, pinned: true }],
+    turnHashes: Object.fromEntries(chat.map((m, i) => [i, c.computeTurnContentHash(m)])),
+  };
+  c.ledger = normalizeLedger(raw);
+  assert.equal((await c.adoptArchivedHiddenFloorsNow()).adoptedFloors, 886);
+  for (const m of chat) {
+    delete m.tt_memory_adopted;
+    delete m.tt_memory_hidden;
+  }
+  delete c.ledger.turnHashes[1];
+  for (const i of [0, 1]) {
+    chat[i].mes += '改写';
+    await c.onMessageEdited(i);
+  }
+  c.ledger = normalizeLedger(c.chatHandle.store.saved);
+  await c.reconcileTimelineBounds();
+  assert.equal(c.ledger.lastExtractedTurn, 885);
+  assert.equal((await c.adoptArchivedHiddenFloorsNow()).adoptedFloors, 884);
+  assert.ok(chat.slice(0, 2).every(isUserManuallyHidden));
+  mockExtraction(t);
+  await c.rescanTurnRange({ startFloor: 1, endFloor: 3, includeHidden: false });
+  assert.equal((await c.adoptArchivedHiddenFloorsNow()).adoptedFloors, 0);
+  await c.rescanTurnRange({ startFloor: 1, endFloor: 1, includeHidden: true });
+  delete chat[0].tt_memory_adopted;
+  delete chat[0].tt_memory_hidden;
+  c.ledger = normalizeLedger(c.chatHandle.store.saved);
+  assert.equal((await c.adoptArchivedHiddenFloorsNow()).adoptedFloors, 1);
+  assert.ok(chat[0].tt_memory_adopted && isUserManuallyHidden(chat[1]));
+});
+
+test('hidden legacy system sources cannot leak into L1, L2 embeddings or extraction references', async t => {
+  const chat = [{ role: 'system', is_system: true, mes: '系统私密原文' }];
+  const c = archivedChatFixture(t, chat);
+  applyExtractionBatch(c.ledger, {
+    episodes: [{ summary: '私密纪事', hook: '私密伏笔', startTurn: 0, endTurn: 0 }],
+    facts: [{ subject: '张三', predicate: '身份', object: '私密事实' }],
+  }, { startTurn: 0, endTurn: 0 });
+  stampArchive(c, chat);
+  c.graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+  c.settings.embeddingApi = archiveVectors;
+  const sent = [];
+  await c.graph.syncLedgerToDb(c.stableId, c.ledger, archiveVectors, async texts => {
+    sent.push(...texts);
+    return texts.map(() => [1, 0]);
+  }, { chat });
+  assert.deepEqual(sent, []);
+  const info = c.getVectorIndexIntegrity();
+  assert.deepEqual([info.excludedHiddenEpisodes, info.excludedHiddenFacts, info.adoptableFloorCount], [1, 1, 0]);
+  const messages = buildExtractionMessages(c.ledger, [{ turn: 1, msg: { mes: '张三来了' } }], { startTurn: 1, endTurn: 1, chat, includeHidden: true });
+  assert.doesNotMatch(JSON.stringify(messages), /私密/);
+});
+
+test('truncated chat preserves paid chunks and wholly unloaded facts across reload', async t => {
+  const chat = Array.from({ length: 7 }, (_, i) => ({ mes: `对话 ${i}` }));
+  const c = archivedChatFixture(t, chat);
+  const fixture = createMockGraphDbApi();
+  c.graph = new TriviumMemoryGraph(fixture.api);
+  c.settings.embeddingApi = archiveVectors;
+  applyExtractionBatch(c.ledger, {
+    facts: [{ subject: '甲', predicate: '身份', object: '船夫' }],
+    episodes: [{ summary: '出航', startTurn: 5, endTurn: 6 }],
+  }, { startTurn: 5, endTurn: 6 });
+  const inputs = [];
+  const embed = async texts => { inputs.push(...texts); return texts.map(() => [1, 0]); };
+  await c.graph.syncLedgerToDb('archive', c.ledger, archiveVectors, embed, { chat });
+  assert.equal(inputs.length, 9);
+  inputs.length = 0;
+  c.ledger = normalizeLedger(structuredClone(c.ledger));
+  const nodes = fixture.databases.get(c.ledger.indexMeta.namespace);
+  const original = structuredClone(nodes);
+  const ctx = globalThis.SillyTavern.getContext();
+  ctx.chat = [{ mes: '私密', is_system: true }];
+  assert.equal(isFactManuallyHidden(c.ledger.facts[0], ctx.chat), false);
+  assert.equal(isFactManuallyHidden({ validFromTurn: 6 }, ctx.chat), false);
+  const s = c.getVectorIndexIntegrity();
+  assert.deepEqual([s.excludedHiddenFacts, s.unloadedCount, s.missingTotal, s.complete], [0, 2, 0, false]);
+  await c.reconcileTimelineBounds();
+  assert.equal(c.ledger.lastExtractedTurn, 6);
+  assert.equal(await c.syncGraphQuietly(), null);
+  await assert.rejects(c.rebuildVectorIndexNow(), /加载/);
+  await c.graph.syncLedgerToDb('archive', c.ledger, archiveVectors, embed, { chat: ctx.chat });
+  assert.deepEqual(nodes, original);
+  ctx.chat = chat;
+  await c.graph.syncLedgerToDb('archive', c.ledger, archiveVectors, embed, { chat });
+  assert.equal(c.getVectorIndexIntegrity().complete, true);
+  assert.deepEqual(inputs, []);
+});
+
+test('predicate whitespace migration reuses paid vectors with and without the commit marker', async () => {
+  const chat = [{ mes: '张三向李四示好' }];
+  for (const trustMarker of [true, false]) {
+    const graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+    const ledger = createEmptyLedger();
+    applyExtractionBatch(ledger, { facts: [
+      { subject: '张三', predicate: '对李四的 态度', target: '李四', isRelation: true, object: '友好' },
+    ] }, { startTurn: 0, endTurn: 0 });
+    assert.equal(ledger.facts[0].predicate, '态度');
+    ledger.facts[0].predicate = ' 态度';
+    const inputs = [];
+    const sync = l => graph.syncLedgerToDb('archive', l, archiveVectors, async texts => {
+      inputs.push(...texts);
+      return texts.map(() => [0, 1]);
+    }, { chat });
+    await sync(ledger);
+    assert.equal(inputs.length, 2);
+    inputs.length = 0;
+    const reloaded = normalizeLedger(structuredClone(ledger));
+    if (!trustMarker) reloaded.indexMeta.commitId = '';
+    await sync(reloaded);
+    await sync(normalizeLedger(structuredClone(reloaded)));
+    assert.deepEqual(inputs, []);
+    reloaded.facts[0].predicate = '信任';
+    await sync(reloaded);
+    assert.equal(inputs.length, 1);
+    assert.match(inputs[0], /信任/);
+  }
+});
+
+test('skipped extraction never endorses unverified hidden floors for archive adoption', async t => {
+  const chat = [{ mes: '私密灰楼', is_system: true }, { mes: '公开楼层' }];
+  const c = archivedChatFixture(t, chat, async () => {});
+  c.ledger.lastExtractedTurn = 1;
+  c.ledger.episodes.push({ id: 'ep-0', startTurn: 0, endTurn: 0, summary: '旧纪事' });
+  c.ledger.turnHashes = { 1: c.computeTurnContentHash(chat[1]) };
+  const res = await c.runExtractionStep(c.stableId, 0, 0, { includeHidden: false, allowReextract: true, skipAutoHide: true });
+  assert.equal(res.skipped, true);
+  assert.equal(c.ledger.invalidatedTurns?.['0'], true);
+  const adopted = await c.adoptArchivedHiddenFloorsNow();
+  assert.deepEqual(adopted, { adoptedFloors: 0, synced: false });
+  assert.ok(isUserManuallyHidden(chat[0]));
+});
+
+test('multi-batch mid-range rescan blocks shifted private floor before second batch calls LLM', async t => {
+  const chat = [
+    { mes: '一楼' }, { mes: '二楼' }, { mes: '三楼' },
+    { mes: '四楼' }, { mes: '五楼私密', is_system: true }, { mes: '六楼' },
+  ];
+  const c = archivedChatFixture(t, chat, async () => {});
+  c.ledger.lastExtractedTurn = 5;
+  stampArchive(c, chat);
+  let llmCalls = 0;
+  mockExtraction(t);
+  const origSync = c.syncGraphQuietly.bind(c);
+  t.mock.method(c, 'syncGraphQuietly', async (...args) => {
+    llmCalls++;
+    if (llmCalls === 1) {
+      // Delete floor #3 (index 2) and append a new tail floor so length stays >= lastExtractedTurn
+      // while private floor #5 shifts into #4 (index 3)
+      chat.splice(2, 1);
+      chat.push({ mes: '新七楼' });
+    }
+    return origSync(...args);
+  });
+  await assert.rejects(
+    c.rescanTurnRange({ startFloor: 1, endFloor: 4, batchSize: 2, includeHidden: true }),
+    /聊天已切换或发生变动/,
+  );
+  assert.equal(llmCalls, 1);
+  assert.ok(isUserManuallyHidden(chat[3]), 'shifted private floor must remain un-adopted');
+});
+
+test('failed compensating rollback keeps RAM aligned with persisted disk flags and blocks sync', async t => {
+  const chat = [{ mes: '原文', is_system: true }, { mes: '后续' }];
+  const c = archivedChatFixture(t, chat, async () => {});
+  c.ledger.lastExtractedTurn = 1;
+  c.ledger.episodes.push({ id: 'ep-0', startTurn: 0, endTurn: 0, summary: '旧纪事' });
+  stampArchive(c, chat);
+  const sync = t.mock.method(c, 'syncGraphQuietly');
+  const ctx = globalThis.SillyTavern.getContext();
+  let saveCalls = 0;
+  ctx.saveChat = async () => {
+    saveCalls++;
+    if (saveCalls === 1) {
+      chat[0].mes = '保存期间被修改';
+      return true;
+    }
+    throw new Error('rollback disk write failed');
+  };
+  await assert.rejects(c.adoptArchivedHiddenFloorsNow(), /撤销写盘失败/);
+  assert.equal(saveCalls, 2);
+  assert.equal(chat[0].tt_memory_hidden, true, 'RAM must stay aligned with persisted disk flags');
+  assert.equal(chat[0].tt_memory_adopted, true, 'RAM must stay aligned with persisted disk flags');
+  assert.equal(sync.mock.callCount(), 0);
+});
 
 test('parseExtractionResponse strips <think> reasoning tags, trailing commas, and clamps floor bounds', () => {
   const raw = `<think>先分析一下这段对话，沈清秋把折扇递给了洛冰河...</think>
@@ -1616,7 +2110,6 @@ test('v1.2.1 cost & resilience hardening: default L1 zero-embed, interrupted-syn
 });
 
 test('v1.2.2 update/reload & cross-audit hardening: parity, 0-reembed alias chains, profile reuse, real cancel Error, legacy L1 honesty & unloaded floors', async () => {
-  const { normalizeLedger } = await import('../src/core/state.js');
   const fixture = createMockGraphDbApi();
   const graph = new TriviumMemoryGraph(fixture.api);
   const ledger = createEmptyLedger('story');

@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MemoryWorkbenchUI } from '../src/ui/workbench.js';
-import { mergeGlobalSettings } from '../src/core/state.js';
+import { applyExtractionBatch, createEmptyLedger, mergeGlobalSettings } from '../src/core/state.js';
 
-function toolsFixture(overrides = {}) {
+function toolsFixture(overrides = {}, savedForm = false) {
   const elements = new Map();
   const container = {
     innerHTML: '',
@@ -15,18 +15,280 @@ function toolsFixture(overrides = {}) {
       return elements.get(selector);
     },
   };
-  const settings = mergeGlobalSettings({ logisticsApi: { model: 'saved-model' } });
-  const ctrl = { settings, recallCoordinator: {}, ...overrides };
+  const settings = overrides.settings || mergeGlobalSettings({ logisticsApi: { model: 'saved-model' } });
+  const ctrl = overrides.settings ? overrides : { settings, recallCoordinator: {}, ...overrides };
   const ui = new MemoryWorkbenchUI(ctrl);
   ui.render = () => ui.renderToolsTab(container);
   ui.render();
-  const values = {
+  const values = savedForm ? {
+    '#ttm-logi-model': settings.logisticsApi.model, '#ttm-logi-url': settings.logisticsApi.baseUrl,
+    '#ttm-logi-key': settings.logisticsApi.apiKey, '#ttm-logi-format': settings.logisticsApi.format,
+    '#ttm-logi-source': settings.logisticsApi.source, '#ttm-emb-format': settings.embeddingApi.format,
+    '#ttm-emb-model': settings.embeddingApi.model,
+  } : {
     '#ttm-logi-model': 'draft-model', '#ttm-logi-url': 'https://example.test/v1',
     '#ttm-logi-format': 'openai', '#ttm-logi-source': 'custom',
     '#ttm-emb-model': 'new-embedding', '#ttm-emb-format': 'openai',
   };
   for (const [key, value] of Object.entries(values)) container.querySelector(key).value = value;
+  if (savedForm) {
+    container.querySelector('#ttm-global-enabled').checked = settings.enabled;
+    container.querySelector('#ttm-logi-proxy').checked = settings.logisticsApi.useTtProxy;
+    container.querySelector('#ttm-raw-chunk-enabled').checked = settings.enableRawChunkFallback;
+    container.querySelector('#ttm-emb-enabled').checked = settings.embeddingApi.enabled;
+    container.querySelector('#ttm-emb-raw-chunks').checked = settings.embeddingApi.embedRawChunks;
+  }
   return { ui, ctrl, settings, container, click: (id) => container.querySelector(id).listeners.click() };
+}
+
+test('workbench discloses excluded sources and rescue requires explicit confirmation', async (t) => {
+  const counts = { indexed: 0, expected: 0 };
+  const integrity = { episodes: counts, facts: counts, chunks: counts, excludedHiddenEpisodes: 2, excludedHiddenFacts: 1, excludedHiddenTotal: 3, adoptableFloorCount: 2 };
+  let calls = 0;
+  const { ui, container, click } = toolsFixture({
+    getVectorIndexIntegrity: () => integrity,
+    adoptArchivedHiddenFloorsNow: async () => {
+      calls++;
+      integrity.adoptableFloorCount = 0;
+      return { adoptedFloors: 2, synced: true };
+    },
+  }, true);
+  const btn = '#ttm-vec-adopt';
+  assert.match(container.innerHTML, /2 条纪事、1 条事实/);
+  assert.match(container.innerHTML, /id="ttm-vec-adopt"/);
+  let confirm = false;
+  const previous = globalThis.window;
+  globalThis.window = { confirm: msg => { assert.match(msg, /手动 \/hide/); return confirm; } };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  await click(btn);
+  assert.equal(calls, 0);
+  confirm = true;
+  await click(btn);
+  assert.equal(calls, 1);
+  assert.match(ui.statusMessage, /已接管 2 个灰楼/);
+  assert.doesNotMatch(container.innerHTML, /id="ttm-vec-adopt"/);
+});
+
+test('rescue reads the live vector, L1, proxy and inherited endpoint drafts before confirmation', async t => {
+  const previous = globalThis.window;
+  let confirms = 0;
+  globalThis.window = { confirm() { confirms++; return true; } };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const counts = { indexed: 0, expected: 0 };
+  let calls = 0;
+  for (const [selector, value] of [
+    ['#ttm-emb-raw-chunks', false], ['#ttm-raw-chunk-enabled', false], ['#ttm-logi-proxy', false],
+    ['#ttm-logi-url', 'https://new.test'], ['#ttm-logi-key', 'new-key'], ['#ttm-emb-model', 'new-model'],
+    ['#ttm-emb-enabled', false], ['#ttm-logi-source', 'st_current'],
+  ]) {
+    const settings = mergeGlobalSettings({
+      logisticsApi: { baseUrl: 'https://old.test', apiKey: 'old-key' },
+      embeddingApi: { enabled: true, embedRawChunks: true, model: 'old-model' },
+    });
+    const { ui, click, container } = toolsFixture({
+      settings, getVectorIndexIntegrity: () => ({ episodes: counts, facts: counts, chunks: counts, adoptableFloorCount: 1 }),
+      async adoptArchivedHiddenFloorsNow() { calls++; },
+    }, true);
+    container.querySelector(selector)[typeof value === 'boolean' ? 'checked' : 'value'] = value;
+    await click('#ttm-vec-adopt');
+    assert.match(ui.statusMessage, /保存/, selector);
+    if (selector === '#ttm-emb-raw-chunks') {
+      assert.equal(ui.settingsDraft.embeddingApi.embedRawChunks, false);
+      assert.equal(settings.embeddingApi.embedRawChunks, true);
+    }
+  }
+  assert.deepEqual([confirms, calls], [0, 0]);
+});
+
+test('scene save and fact deletion queued during archive I/O both survive publication and reload', async t => {
+  const { controller } = await import('../index.js');
+  const c = new controller.constructor();
+  const chat = [{ mes: '旧楼' }, { mes: '新楼' }];
+  const previous = globalThis.SillyTavern;
+  globalThis.SillyTavern = { getContext: () => ({ chat }) };
+  t.after(() => { if (previous === undefined) delete globalThis.SillyTavern; else globalThis.SillyTavern = previous; });
+  c.stableId = 'archive';
+  c.ledger = createEmptyLedger();
+  applyExtractionBatch(c.ledger, { facts: [{ subject: '张三', predicate: '身份', object: '船夫' }] }, { startTurn: 0, endTurn: 0 });
+  let release;
+  let saved;
+  c.chatHandle = { store: { async setJson({ value }) {
+    if (!saved) await new Promise(resolve => { release = resolve; });
+    saved = structuredClone(value);
+  } } };
+  const { container, ui, click } = toolsFixture(c, true);
+  ui.renderSceneTab(container);
+  const del = container.querySelector('[data-del-fact]');
+  del.dataset = { delFact: c.ledger.facts[0].id };
+  container.querySelectorAll = selector => selector === '[data-del-fact]' ? [del] : [];
+  ui.renderGraphInspector(container, 1, ['张三']);
+  const candidate = structuredClone(c.ledger);
+  applyExtractionBatch(candidate, { episodes: [{ summary: '新纪事', startTurn: 1, endTurn: 1 }] }, { startTurn: 1, endTurn: 1 });
+  const archive = c.commitExtraction(candidate, () => true, c.ledgerMutationSeq, { startTurn: 1, endTurn: 1 });
+  await Promise.resolve();
+  container.querySelector('#ttm-sc-timeplace').value = '江边';
+  const scene = click('#ttm-save-scene');
+  const remove = click('[data-del-fact]');
+  assert.equal(c.ledger.facts.length, 1);
+  assert.notEqual(c.ledger.scene.timeAndPlace, '江边');
+  release();
+  await Promise.all([archive, scene, remove]);
+  assert.deepEqual(saved, c.ledger);
+  assert.equal(saved.scene.timeAndPlace, '江边');
+  assert.equal(saved.episodes[0].summary, '新纪事');
+  assert.deepEqual(saved.facts, []);
+  c.chatHandle.store.setJson = async () => { throw new Error('quota'); };
+  container.querySelector('#ttm-sc-timeplace').value = '码头';
+  await click('#ttm-save-scene');
+  assert.match(ui.statusMessage, /quota/);
+  assert.deepEqual(saved, c.ledger);
+});
+
+test('rescue stays locked across real controller progress renders and allows cancellation', async t => {
+  const { controller } = await import('../index.js');
+  const c = new controller.constructor();
+  const previous = globalThis.window;
+  const st = globalThis.SillyTavern;
+  const chat = [{ mes: '私密', is_system: true }];
+  let saves = 0;
+  let release;
+  const ctx = { chat, saveChat: () => new Promise(resolve => { saves++; release = resolve; }) };
+  globalThis.SillyTavern = { getContext: () => ctx };
+  globalThis.window = { confirm: () => true };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.window; else globalThis.window = previous;
+    if (st === undefined) delete globalThis.SillyTavern; else globalThis.SillyTavern = st;
+  });
+  c.stableId = 'test';
+  c.chatHandle = { store: { async setJson({ value }) { this.saved = structuredClone(value); } } };
+  c.ledger = createEmptyLedger();
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '初遇', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 0 });
+  c.ledger.turnHashes[0] = c.computeTurnContentHash(chat[0]);
+  c.settings.embeddingApi.enabled = true;
+  c.settings.embeddingApi.dims = 2;
+  const counts = { indexed: 0, expected: 1 };
+  let started;
+  const progress = new Promise(resolve => { started = resolve; });
+  c.graph = {
+    getIntegritySummary: () => ({ episodes: counts, facts: counts, chunks: counts, adoptableFloorCount: 1, validDims: true }),
+    async syncLedgerToDb(_sid, _ledger, _config, _embed, { onProgress, signal }) {
+      onProgress({ done: 0, total: 2 });
+      started();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signal.throwIfAborted();
+    },
+  };
+  const { ui, click, container } = toolsFixture(c, true);
+  c.ui = ui;
+  ui.overlay = { style: {}, querySelector: () => null };
+  const pending = click('#ttm-vec-adopt');
+  await click('#ttm-vec-adopt');
+  assert.equal(saves, 1);
+  assert.match(container.innerHTML, /id="ttm-reset-ledger" disabled/);
+  await click('#ttm-reset-ledger');
+  assert.equal(ui.confirmResetTarget, null);
+  await assert.rejects(c.resetCurrentChatMemory(), /接管/);
+  const changeMode = c.mutateAndPersistLedger(cand => { cand.mode = 'rpg'; });
+  await new Promise(setImmediate);
+  assert.equal(c.chatHandle.store.saved, undefined);
+  release();
+  await changeMode;
+  assert.equal(c.chatHandle.store.saved.mode, 'rpg');
+  assert.equal(chat[0].tt_memory_adopted, true);
+  await progress;
+  assert.match(container.innerHTML, /id="ttm-vec-progress"/);
+  assert.match(container.innerHTML, /id="ttm-vec-cancel"/);
+  assert.match(container.innerHTML, /id="ttm-vec-adopt" disabled/);
+  await assert.rejects(c.resetCurrentChatMemory(), /接管/);
+  await click('#ttm-vec-cancel');
+  await pending;
+  assert.equal(c.vectorSyncState.running, false);
+  assert.equal(ui.adoptionBusy, false);
+  assert.match(ui.statusMessage, /已停止/);
+  assert.doesNotMatch(container.innerHTML, /id="ttm-vec-progress"/);
+  assert.doesNotMatch(container.innerHTML, /id="ttm-reset-ledger" disabled/);
+});
+
+test('a detached adoption task cannot unlock the next chat or overwrite its status', async t => {
+  const previous = globalThis.window;
+  globalThis.window = { confirm: () => true };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  const pending = [];
+  const counts = { indexed: 0, expected: 1 };
+  const { ctrl, ui, click, container } = toolsFixture({
+    chatEpoch: 1, ledger: createEmptyLedger(), getCurrentTurnIndex: () => 0,
+    getVectorIndexIntegrity: () => ({ episodes: counts, facts: counts, chunks: counts, adoptableFloorCount: 1 }),
+    adoptArchivedHiddenFloorsNow: () => new Promise(resolve => pending.push(resolve)),
+  }, true);
+  const first = click('#ttm-vec-adopt');
+  ctrl.chatEpoch++;
+  ctrl.ledger = createEmptyLedger();
+  ui.resetChatStatus();
+  ui.render();
+  const second = click('#ttm-vec-adopt');
+  pending[0]({ adoptedFloors: 1, synced: false });
+  await first;
+  assert.equal(ui.statusMessage, '');
+  assert.match(container.innerHTML, /id="ttm-reset-ledger" disabled/);
+  pending[1]({ adoptedFloors: 2, synced: true });
+  await second;
+  assert.match(ui.statusMessage, /已接管 2/);
+  assert.doesNotMatch(container.innerHTML, /id="ttm-reset-ledger" disabled/);
+});
+
+test('the retry action disappears when the original source is no longer valid', () => {
+  const ui = new MemoryWorkbenchUI({ settings: mergeGlobalSettings(), getCurrentTurnIndex: () => 0,
+    syncHealth: { state: 'error', scope: 'extract', failedRange: { startTurn: 0, endTurn: 1 } } });
+  ui.overlay = { style: {}, querySelector: s => s === '#ttm-tab-body' ? {} : null };
+  ui.render();
+  assert.match(ui.overlay.innerHTML, /id="ttm-health-retry"/);
+  ui.ctrl.syncHealth.failedRange = null;
+  ui.render();
+  assert.doesNotMatch(ui.overlay.innerHTML, /id="ttm-health-retry"/);
+});
+
+test('local diagnostics keep unloaded records separate from gaps and never report unverified completion', async () => {
+  const counts = { indexed: 0, expected: 1 };
+  const s = { episodes: counts, facts: counts, chunks: counts, unloadedCount: 2, missingTotal: 1, complete: false };
+  const { ui, click, container } = toolsFixture({ getVectorIndexIntegrity: () => s, repairVectorIndexNow: async () => s }, true);
+  assert.match(container.innerHTML, /1 条待同步/);
+  assert.match(container.innerHTML, /2 条记录的来源楼层尚未加载/);
+  s.missingTotal = 0;
+  await click('#ttm-vec-repair');
+  assert.doesNotMatch(container.innerHTML, /均已建立/);
+  assert.doesNotMatch(ui.statusMessage, /完整入库/);
+  Object.assign(s, { complete: true, unloadedCount: 0, needsVerify: true });
+  await click('#ttm-vec-repair');
+  assert.doesNotMatch(ui.statusMessage, /完整入库/);
+});
+
+for (const action of ['#ttm-bf-start', '#ttm-bf-rescan-range']) {
+  test(`${action} cannot publish late progress or results into a new chat`, async () => {
+    let finish;
+    let progress;
+    const run = opts => new Promise((resolve, reject) => {
+      progress = opts.onProgress;
+      finish = () => action === '#ttm-bf-start' ? resolve({ totalBatches: 1 }) : reject(new Error('A failed'));
+    });
+    const { ctrl, ui, click } = toolsFixture({
+      chatEpoch: 1, ledger: createEmptyLedger(), getCurrentTurnIndex: () => 2, runLegacyBackfill: run, rescanTurnRange: run,
+    }, true);
+    const pending = click(action);
+    await Promise.resolve();
+    progress('A');
+    assert.equal(ui.statusMessage, 'A');
+    ctrl.chatEpoch++;
+    ctrl.ledger = createEmptyLedger();
+    ui.resetChatStatus();
+    assert.equal(ui.statusMessage, '');
+    ui.setStatus('B');
+    progress('late A');
+    finish();
+    await pending;
+    assert.equal(ui.statusMessage, 'B');
+    assert.equal(ui.backfillState.text, '');
+    assert.equal(ui.backfillState.running, false);
+  });
 }
 
 test('fetching workbench models preserves drafts without changing the active connection', async () => {

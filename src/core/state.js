@@ -460,6 +460,7 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
       quests: rpgQuests,
     },
     turnHashes: normalizeDictionary(raw.turnHashes),
+    invalidatedTurns: normalizeDictionary(raw.invalidatedTurns),
     deepRollbackPaused: Boolean(raw.deepRollbackPaused),
     undoLog: safeUndoLog,
     sparseCheckpoints: safeSparse,
@@ -555,7 +556,7 @@ export function normalizePredicate(predicate, target = null, aliases = null) {
         (cleanTarget && mentionedCanon === cleanTarget)
         || /^(?:其|对方|Ta|TA|他|她)$/.test(mentioned)
       ) {
-        inner = targetPrefixMatch[2];
+        inner = targetPrefixMatch[2].trim();
       }
     }
     if (['态度', '看法', '印象', '评价', '态度变化', '关系态度'].includes(inner)) return '态度';

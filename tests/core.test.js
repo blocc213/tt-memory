@@ -214,20 +214,25 @@ test('legacy backfill includeHidden extracts and adopts floors hidden by old plu
     { mes: '第一楼旧对话', is_user: true, is_system: true, xb_summary_hidden: true },
     { mes: '工具返回结果', role: 'tool', tool_call_id: 'call_1', is_system: true },
     { mes: '第三楼旧回复', is_user: false, is_system: true, xb_summary_hidden: true },
+    { mes: '系统内部文本', role: 'system', is_system: true },
+    { mes: '  ', is_system: true },
+    { is_system: true },
+    { mes: 42, is_system: true },
   ];
 
   // Without includeHidden, legacy hidden dialogue is skipped
-  assert.equal(collectEligibleTurnsInRange(chat, 0, 2, { includeHidden: false }).length, 0);
+  assert.equal(collectEligibleTurnsInRange(chat, 0, chat.length - 1, { includeHidden: false }).length, 0);
 
   // With includeHidden, legacy hidden dialogue is extracted while role="tool" stays excluded
-  const eligible = collectEligibleTurnsInRange(chat, 0, 2, { includeHidden: true });
+  const eligible = collectEligibleTurnsInRange(chat, 0, chat.length - 1, { includeHidden: true });
   assert.equal(eligible.length, 2);
   assert.deepEqual(eligible.map((x) => x.turn), [0, 2]);
 
-  const adopted = adoptHiddenFloorsInRange(chat, 0, 2);
+  const adopted = adoptHiddenFloorsInRange(chat, 0, chat.length - 1);
   assert.equal(adopted, 2);
   assert.equal(chat[0][OWNED_HIDE_FLAG], true);
   assert.equal(chat[1][OWNED_HIDE_FLAG], undefined);
+  assert.ok(chat.slice(3).every(msg => !Object.hasOwn(msg, OWNED_HIDE_FLAG)));
 
   // Episode spanning turns 0..2 (including intermediate tool floor 1) is NOT marked manually hidden
   assert.equal(isEpisodeManuallyHidden({ startTurn: 0, endTurn: 2 }, chat), false);

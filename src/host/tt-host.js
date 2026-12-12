@@ -2,7 +2,7 @@
 // Wraps window.__TAURITAVERN__.api.{extension.store, chat, db} + SillyTavern.getContext().
 
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { isEpisodeManuallyHidden, isFactManuallyHidden } from '../core/hide-manager.js';
+import { hasUnloadedFloorInRange, isAdoptableHidden, isEpisodeManuallyHidden, isFactManuallyHidden } from '../core/hide-manager.js';
 import {
   mergeGlobalSettings,
   normalizeLedger,
@@ -29,6 +29,34 @@ export function fnv1aHex(input) {
   const hex1 = (h1 >>> 0).toString(16).padStart(8, '0');
   const hex2 = (h2 >>> 0).toString(16).padStart(8, '0');
   return `${hex1}${hex2}`;
+}
+
+export function turnContentHash(msg) {
+  if (!msg || typeof msg !== 'object') return '';
+  return fnv1aHex(`${msg.swipe_id ?? 0}|${msg.is_user ? 1 : 0}|${String(msg.mes ?? '')}`);
+}
+
+export function archivedHiddenFloors(ledger, chat) {
+  if (!chat?.length || ledger.lastExtractedTurn >= chat.length) return null;
+  const floors = new Set();
+  const collect = (start, end) => {
+    if (end > ledger.lastExtractedTurn) return;
+    for (let t = Math.max(0, start); t <= end; t++) {
+      if (!ledger.invalidatedTurns?.[t] && isAdoptableHidden(chat[t])) floors.add(chat[t]);
+    }
+  };
+  for (const ep of ledger.episodes) collect(ep.startTurn, ep.endTurn);
+  for (const f of ledger.facts) {
+    if (f.validUntilTurn == null) collect(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
+  }
+  if (floors.size) {
+    for (let t = 0; t <= ledger.lastExtractedTurn; t++) {
+      const msg = chat[t];
+      const hash = ledger.turnHashes?.[t];
+      if (!msg || (hash ? hash !== turnContentHash(msg) : floors.has(msg))) return null;
+    }
+  }
+  return [...floors];
 }
 
 export function buildTriviumNamespace(stableChatId, dim = 1, profileKey = 'lexical') {
@@ -86,19 +114,13 @@ export async function getCurrentChatHandle() {
   return tt.api.chat.open(ref);
 }
 
-export async function loadCurrentChatLedger(fallbackMode = 'story') {
-  const handle = await getCurrentChatHandle();
-  if (!handle) return { handle: null, stableId: '', ledger: null };
-  const stableId = await handle.stableId();
+export async function loadChatLedger(handle, fallbackMode = 'story') {
+  if (!handle) return null;
   const keys = await handle.store.listKeys({ namespace: EXT_NAMESPACE });
   const raw = keys.includes('ledger')
     ? await handle.store.getJson({ namespace: EXT_NAMESPACE, key: 'ledger' })
     : null;
-  return {
-    handle,
-    stableId,
-    ledger: normalizeLedger(raw, fallbackMode),
-  };
+  return normalizeLedger(raw, fallbackMode);
 }
 
 export async function saveChatLedger(handle, ledger) {
@@ -154,6 +176,7 @@ export class TriviumMemoryGraph {
     const rawChunksEnabled = options.enableRawChunks !== false;
     const embedRawChunks = Boolean(useVec && embeddingConfig?.embedRawChunks);
     const hasChat = Array.isArray(options.chat);
+    const truncated = hasChat && options.chat.length <= ledger.lastExtractedTurn;
     const activeEpisodes = hasChat
       ? (ledger.episodes || []).filter((ep) => !isEpisodeManuallyHidden(ep, options.chat))
       : (ledger.episodes || []);
@@ -169,18 +192,10 @@ export class TriviumMemoryGraph {
 
     const expectedEpisodes = activeEpisodes.length;
     const expectedFacts = activeFacts.length;
+    const excludedHiddenEpisodes = (ledger.episodes?.length || 0) - expectedEpisodes;
+    const excludedHiddenFacts = (ledger.facts?.length || 0) - expectedFacts;
     const expectedChunks = archivedChunks.length;
     const totalExpected = expectedEpisodes + expectedFacts + expectedChunks;
-
-    const spansUnloadedFloor = (lo, hi) => {
-      if (!hasChat) return false;
-      const s = Math.max(0, lo ?? 0);
-      const e = Math.min(options.chat.length - 1, hi ?? s);
-      for (let t = s; t <= e; t++) {
-        if (options.chat[t] == null) return true;
-      }
-      return false;
-    };
 
     const meta = ledger.indexMeta || {};
     const profileMatches = !useVec || validDims
@@ -215,6 +230,10 @@ export class TriviumMemoryGraph {
     let unloadedEpisodes = 0;
     if (profileMatches) {
       for (const ep of activeEpisodes) {
+        if (hasUnloadedFloorInRange(options.chat, ep.startTurn, ep.endTurn)) {
+          unloadedEpisodes++;
+          continue;
+        }
         const key = `ep:${ep.id}`;
         const hasNode = Number.isSafeInteger(nodeMap[key]);
         if (hasNode && fps[key] === this.episodeCompositeFp(ep)) {
@@ -222,13 +241,11 @@ export class TriviumMemoryGraph {
           else indexedEpisodes++;
         } else if (hasNode && this.extractEmbedFp(fps[key], 'episode') === this.episodeEmbedFp(ep)) {
           migratingEpisodes++;
-        } else if (spansUnloadedFloor(ep.startTurn, ep.endTurn)) {
-          unloadedEpisodes++;
         }
       }
     } else {
       for (const ep of activeEpisodes) {
-        if (spansUnloadedFloor(ep.startTurn, ep.endTurn)) unloadedEpisodes++;
+        if (hasUnloadedFloorInRange(options.chat, ep.startTurn, ep.endTurn)) unloadedEpisodes++;
       }
     }
 
@@ -237,6 +254,10 @@ export class TriviumMemoryGraph {
     let unloadedFacts = 0;
     if (profileMatches) {
       for (const f of activeFacts) {
+        if (hasUnloadedFloorInRange(options.chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) {
+          unloadedFacts++;
+          continue;
+        }
         const key = `fact:${f.id}`;
         const hasNode = Number.isSafeInteger(nodeMap[key]);
         if (hasNode && fps[key] === this.factCompositeFp(f)) {
@@ -244,13 +265,11 @@ export class TriviumMemoryGraph {
           else indexedFacts++;
         } else if (hasNode && this.extractEmbedFp(fps[key], 'fact') === this.factEmbedFp(f)) {
           migratingFacts++;
-        } else if (spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) {
-          unloadedFacts++;
         }
       }
     } else {
       for (const f of activeFacts) {
-        if (spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) unloadedFacts++;
+        if (hasUnloadedFloorInRange(options.chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn)) unloadedFacts++;
       }
     }
 
@@ -277,7 +296,7 @@ export class TriviumMemoryGraph {
     const vectorMissing = useVec
       ? (missingEpisodes + missingFacts + (embedRawChunks ? missingChunks : 0))
       : 0;
-    const needsVerify = Boolean(profileMatches && (meta.dirty || !meta.commitId));
+    const needsVerify = truncated || Boolean(profileMatches && (meta.dirty || !meta.commitId));
 
     return {
       useVec,
@@ -293,12 +312,16 @@ export class TriviumMemoryGraph {
       chunks: { indexed: indexedChunks, expected: expectedChunks },
       totalIndexed,
       totalExpected,
+      excludedHiddenEpisodes,
+      excludedHiddenFacts,
+      excludedHiddenTotal: excludedHiddenEpisodes + excludedHiddenFacts,
+      adoptableFloorCount: excludedHiddenEpisodes || excludedHiddenFacts ? archivedHiddenFloors(ledger, options.chat)?.length ?? 0 : 0,
       missingTotal,
       migratingCount,
       unloadedCount,
       vectorMissing,
       needsVerify,
-      complete: profileMatches && (!useVec || validDims) && missingTotal === 0 && unloadedCount === 0,
+      complete: !truncated && profileMatches && (!useVec || validDims) && missingTotal === 0 && unloadedCount === 0,
     };
   }
 
@@ -526,7 +549,7 @@ export class TriviumMemoryGraph {
     if (!p || p.kind !== 'fact' || p.factId !== f.id) return false;
     if (Array.isArray(node.vector) && node.vector.length !== dim) return false;
     return p.subject === f.subject
-      && p.predicate === f.predicate
+      && typeof p.predicate === 'string' && p.predicate.trim() === f.predicate.trim()
       && p.object === f.object
       && (p.target || null) === (f.target || null)
       && (p.trend || null) === (f.trend || null);
@@ -577,6 +600,7 @@ export class TriviumMemoryGraph {
   }
 
   async syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options = {}) {
+    if (Array.isArray(options.chat) && options.chat.length <= ledger.lastExtractedTurn) return null;
     const { db, dim, useVec, needsFullRebuild } = await this.openForLedger(
       stableId,
       ledger,
@@ -687,17 +711,7 @@ export class TriviumMemoryGraph {
     const isUnloadedChunkKey = (key) => {
       if (!key.startsWith('chk:') || !hasChat) return false;
       const turnIdx = Number(key.split(':')[1]);
-      return Number.isInteger(turnIdx) && turnIdx >= 0 && turnIdx < options.chat.length && options.chat[turnIdx] == null;
-    };
-
-    const spansUnloadedFloor = (lo, hi) => {
-      if (!hasChat) return false;
-      const s = Math.max(0, lo ?? 0);
-      const e = Math.min(options.chat.length - 1, hi ?? s);
-      for (let t = s; t <= e; t++) {
-        if (options.chat[t] == null) return true;
-      }
-      return false;
+      return Number.isInteger(turnIdx) && turnIdx >= 0 && turnIdx <= ledger.lastExtractedTurn && options.chat[turnIdx] == null;
     };
 
     const reindexEpisodeAux = async (id, ep) => {
@@ -834,7 +848,7 @@ export class TriviumMemoryGraph {
       for (const ep of activeEpisodes) {
         const key = `ep:${ep.id}`;
         const existing = dbByBizKey.get(key);
-        const visibilityUnknown = spansUnloadedFloor(ep.startTurn, ep.endTurn);
+        const visibilityUnknown = hasUnloadedFloorInRange(options.chat, ep.startTurn, ep.endTurn);
         if (existing && this.isNodePayloadCurrentForEpisode(existing, ep, dim)) {
           rebuiltNodeMap[key] = existing.id;
           keptIds.add(existing.id);
@@ -867,7 +881,7 @@ export class TriviumMemoryGraph {
       for (const f of activeFacts) {
         const key = `fact:${f.id}`;
         const existing = dbByBizKey.get(key);
-        const visibilityUnknown = spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
+        const visibilityUnknown = hasUnloadedFloorInRange(options.chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
         if (existing && this.isNodePayloadCurrentForFact(existing, f, dim)) {
           rebuiltNodeMap[key] = existing.id;
           keptIds.add(existing.id);
@@ -968,7 +982,7 @@ export class TriviumMemoryGraph {
         const key = `ep:${ep.id}`;
         const nextCompFp = this.episodeCompositeFp(ep);
         const existingId = ledger.indexMeta.nodeMap[key];
-        const visibilityUnknown = spansUnloadedFloor(ep.startTurn, ep.endTurn);
+        const visibilityUnknown = hasUnloadedFloorInRange(options.chat, ep.startTurn, ep.endTurn);
         if (trustMarker && Number.isSafeInteger(existingId) && fingerprints[key] === nextCompFp) continue;
         if (trustMarker && Number.isSafeInteger(existingId)) {
           const oldEmbedFp = this.extractEmbedFp(fingerprints[key], 'episode');
@@ -999,21 +1013,18 @@ export class TriviumMemoryGraph {
         const key = `fact:${f.id}`;
         const nextCompFp = this.factCompositeFp(f);
         const existingId = ledger.indexMeta.nodeMap[key];
-        const visibilityUnknown = spansUnloadedFloor(f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
+        const visibilityUnknown = hasUnloadedFloorInRange(options.chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
         if (trustMarker && Number.isSafeInteger(existingId) && fingerprints[key] === nextCompFp) continue;
         if (trustMarker && Number.isSafeInteger(existingId)) {
-          const oldEmbedFp = this.extractEmbedFp(fingerprints[key], 'fact');
-          const nextEmbedFp = this.factEmbedFp(f);
-          if (oldEmbedFp && oldEmbedFp === nextEmbedFp) {
-            const oldNode = await db.get(existingId);
-            if (oldNode && oldNode.payload?.kind === 'fact' && oldNode.payload?.factId === f.id) {
-              if (ledger.indexMeta.commitId) await invalidateCommitMarker();
-              const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
-              const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildFactPayload(f), 'fact', f, { forceRelink });
-              if (updatedId !== null) {
-                fingerprints[key] = nextCompFp;
-                continue;
-              }
+          // Legacy relation predicates could start with whitespace stripped on reload.
+          const oldNode = await db.get(existingId);
+          if (this.isNodePayloadCurrentForFact(oldNode, f, dim)) {
+            if (ledger.indexMeta.commitId) await invalidateCommitMarker();
+            const forceRelink = String(fingerprints[key] || '').endsWith(':__alias__');
+            const updatedId = await updateNodePayloadPreservingVector(key, oldNode, this.buildFactPayload(f), 'fact', f, { forceRelink });
+            if (updatedId !== null) {
+              fingerprints[key] = nextCompFp;
+              continue;
             }
           }
           if (ledger.indexMeta.commitId) await invalidateCommitMarker();
