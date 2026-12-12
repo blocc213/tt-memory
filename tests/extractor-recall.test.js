@@ -125,6 +125,97 @@ function mockExtraction(t) {
 
 const archiveVectors = { enabled: true, embedRawChunks: true, dims: 2, model: 'm', baseUrl: 'https://mock.test/v1', apiKey: 'k', useTtProxy: false };
 
+test('L1 paid receipts survive text-only search, reload and marker recovery without a second charge', async () => {
+  const fixture = createMockGraphDbApi();
+  const chat = [{ mes: '渡口' }, { mes: '南城' }];
+  let ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, {}, { startTurn: 0, endTurn: 1 });
+  let charges = 0;
+  const sync = async embedRawChunks => {
+    const graph = new TriviumMemoryGraph(fixture.api);
+    const cfg = { ...archiveVectors, embedRawChunks };
+    await graph.syncLedgerToDb('raw', ledger, cfg, async texts => {
+      charges += texts.length;
+      return texts.map(() => [0, 1]);
+    }, { chat });
+    assert.equal(graph.getIntegritySummary('raw', ledger, cfg, { chat }).complete, true);
+  };
+  await sync(false);
+  ledger = normalizeLedger(structuredClone(ledger));
+  await sync(false);
+  assert.equal(charges, 0);
+  await sync(true);
+  const { nodeMap, fingerprints } = structuredClone(ledger.indexMeta);
+  for (const enabled of [false, true, false, true]) {
+    ledger = normalizeLedger(structuredClone(ledger));
+    if (!enabled) ledger.indexMeta.commitId = '';
+    await sync(enabled);
+    assert.equal(charges, chat.length);
+    assert.deepEqual(ledger.indexMeta.fingerprints, fingerprints);
+    for (const key of ['chk:0:0', 'chk:1:0']) {
+      assert.equal(ledger.indexMeta.nodeMap[key], nodeMap[key]);
+      const node = fixture.databases.get(ledger.indexMeta.namespace).get(nodeMap[key]);
+      assert.equal(node.payload.embedded, true);
+      assert.deepEqual(node.vector, [0, 1]);
+    }
+  }
+});
+
+test('a hide or unload between embedding batches aborts before sending any affected text, preserving paid receipts', async () => {
+  for (const kind of ['episode', 'fact', 'chunk']) for (const hidden of [true, false]) {
+    const fixture = createMockGraphDbApi();
+    const graph = new TriviumMemoryGraph(fixture.api);
+    const ledger = createEmptyLedger();
+    const chat = [{ mes: '公开' }, { mes: '保密' }];
+    for (const [turn, msg] of chat.entries()) {
+      applyExtractionBatch(ledger, {
+        episodes: kind === 'episode' ? [{ summary: msg.mes }] : [],
+        facts: kind === 'fact' ? [{ subject: '甲', predicate: '身份', object: msg.mes }] : [],
+      }, { startTurn: turn, endTurn: turn });
+    }
+    const calls = [];
+    const options = { chat, batchSize: 1, enableRawChunks: kind === 'chunk' };
+    const sync = () => graph.syncLedgerToDb('hide', ledger, archiveVectors, async texts => {
+      calls.push(...texts);
+      if (calls.length === 1) chat[1] = hidden ? { mes: '保密', is_system: true } : null;
+      return texts.map(() => [0, 1]);
+    }, options);
+    await assert.rejects(sync(), /隐藏|加载/);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /公开/);
+    assert.equal(ledger.indexMeta.commitId, '');
+    assert.equal(Object.keys(ledger.indexMeta.fingerprints).length, 1);
+    assert.ok(![...fixture.databases.get(ledger.indexMeta.namespace).values()].some(n => n.payload.kind === 'meta'));
+    chat[1] = { mes: '保密' };
+    await sync();
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /保密/);
+  }
+});
+
+test('hidden, unloaded or deleted milestone evidence cannot be embedded via a later heart-knot', async () => {
+  const ledger = createEmptyLedger();
+  const chat = [{ name: '阿青', mes: '我从来没见过阿蓝' }, { mes: '后来' }];
+  applyExtractionBatch(ledger, { episodes: [{ summary: '往事', importance: 'milestone', entities: ['阿青', '阿蓝'],
+    quotes: ['阿青：我从来没见过阿蓝'] }] }, { startTurn: 0, endTurn: 0, sourceTurns: [{ turn: 0, body: chat[0].mes, speaker: '阿青' }] });
+  applyExtractionBatch(ledger, {}, { startTurn: 1, endTurn: 1 });
+  const sourceEpisodeId = ledger.episodes[0].id;
+  const proposals = ['阿蓝', '阿青'].map(holder => ({ op: 'reappraise', sourceEpisodeId, holder, object: '怕被误会' }));
+  applyConsolidationProposals(ledger, proposals, { chat, allowedEvidenceIds: [sourceEpisodeId] });
+  assert.deepEqual(ledger.facts.map(f => f.subject), ['阿青']);
+  for (const evidence of [null, { mes: '隐藏', is_system: true }, { mes: '已删除' }]) {
+    chat[0] = evidence;
+    if (evidence && !evidence.is_system) ledger.episodes = [];
+    const graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+    const sent = [];
+    await graph.syncLedgerToDb('knot', ledger, archiveVectors, async texts => {
+      sent.push(...texts);
+      return texts.map(() => [0, 1]);
+    }, { chat, enableRawChunks: false });
+    assert.deepEqual(sent, []);
+  }
+});
+
 test('900-floor v2.0.2 vector archive: unchanged bytes, namespace, all fingerprints and zero embedding requests', async () => {
   const fixture = createMockGraphDbApi();
   const graph = new TriviumMemoryGraph(fixture.api);
@@ -198,6 +289,56 @@ test('900-floor v2.0.2 vector archive: unchanged bytes, namespace, all fingerpri
   assert.match(graph.factIndexText(hidden), /秘辛·仅掌门知晓/);
   assert.equal(graph.buildFactPayload(hidden).epistemic, 'secret');
   assert.equal(graph.isNodePayloadCurrentForFact({ payload }, hidden, 2), false);
+});
+
+test('900-floor v2.1.0 default fields retain schema 2, byte-identical archive identity and all paid vectors', async () => {
+  const fixture = createMockGraphDbApi();
+  const graph = new TriviumMemoryGraph(fixture.api);
+  const chat = Array.from({ length: 900 }, (_, i) => ({ name: '青衣', mes: `归途第${i}站。` }));
+  const legacy = createEmptyLedger('rpg');
+  for (let i = 0; i < 900; i += 10) {
+    applyExtractionBatch(legacy, { episodes: [{ title: `驿站${i}`, summary: `在第${i}站休息`, hook: '待取信件' }],
+      facts: [{ subject: '青衣', predicate: '行踪', object: `驿站${i}` }], rpgPatch: { stats: { 里程: i } } }, { startTurn: i, endTurn: i + 9 });
+  }
+  delete legacy.storyClock;
+  for (const frame of [...legacy.undoLog, ...legacy.sparseCheckpoints]) delete frame.snapshot.storyClock;
+  const cfg = { ...archiveVectors, format: 'openai' };
+  let embeds = 0;
+  const embed = async texts => { embeds += texts.length; return texts.map(() => [1, 0]); };
+  await graph.syncLedgerToDb('v210', legacy, cfg, embed, { chat });
+  assert.equal(embeds, 1080);
+  const identity = l => JSON.stringify([l.indexMeta.schemaVer, l.indexMeta.namespace, l.indexMeta.fingerprints, l.indexMeta.nodeMap, l.episodes, l.facts]);
+  const before = identity(legacy);
+  const upgraded = normalizeLedger(JSON.parse(JSON.stringify(legacy)));
+  assert.equal(upgraded.storyClock, null);
+  assert.equal(upgraded.indexMeta.schemaVer, 2);
+  assert.equal(identity(upgraded), before);
+  embeds = 0;
+  await new TriviumMemoryGraph(fixture.api).syncLedgerToDb('v210', upgraded, cfg, embed, { chat });
+  assert.equal(embeds, 0);
+  assert.equal(identity(upgraded), before);
+});
+
+test('real generation consumes trigger cooldown only on reply; swipe removes the persisted firing', async t => {
+  const chat = [{ mes: '收到信件。' }, { mes: '坐下。', is_user: true }];
+  const c = archivedChatFixture(t, chat);
+  c.ledger.autoExtract = false;
+  c.db = { async searchAdvanced() { return { hits: [] }; } };
+  const prompts = [];
+  globalThis.SillyTavern.getContext().setExtensionPrompt = (_, text) => prompts.push(text);
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '信件', hook: '揭开封条', trigger: { type: 'location_enter', target: '渡口' } }],
+    scene: { timeAndPlace: '傍晚·渡口' } }, { startTurn: 0, endTurn: 0 });
+  await c.previewRecallNow();
+  await c.onGenerateIntercept(null, 4096, null, 'normal');
+  assert.match(prompts.join(''), /伏笔触发提醒/);
+  assert.equal(c.ledger.episodes[0].trigger.firedAtTurn, undefined);
+  chat.push({ mes: '茶凉了。' });
+  await c.onMessageReceived();
+  assert.equal(c.chatHandle.store.saved.episodes[0].trigger.firedAtTurn, 2);
+  assert.doesNotMatch((await c.previewRecallNow()).text, /揭开封条/);
+  await c.onMessageSwiped(2);
+  assert.equal(c.chatHandle.store.saved.episodes[0].trigger.firedAtTurn, undefined);
+  assert.match((await c.previewRecallNow()).text, /揭开封条/);
 });
 
 test('RPG-only status reference rejects reasoning, styles, scripts and decoration, preserves floor attribution', () => {
@@ -556,8 +697,8 @@ for (const path of ['backfill', 'tail', 'middle']) {
       assert.ok(!isUserManuallyHidden(chat[0]));
       order.push('sync');
     });
-    const scan = () => path === 'backfill' ? c.runLegacyBackfill({ batchSize: 1 })
-      : c.rescanTurnRange({ startFloor: 1, endFloor: path === 'tail' ? 2 : 1 });
+    const scan = () => path === 'backfill' ? c.runLegacyBackfill({ batchSize: 1, includeHidden: true })
+      : c.rescanTurnRange({ startFloor: 1, endFloor: path === 'tail' ? 2 : 1, includeHidden: true });
     await assert.rejects(scan(), /chat failed/);
     assert.deepEqual(c.ledger, original);
     assert.deepEqual(c.chatHandle.store.saved, original);
@@ -596,7 +737,7 @@ for (const change of ['shift', 'replace', 'hide', 'edit']) {
       if (change === 'hide') chat[0].is_system = true;
       if (change === 'edit') chat[1].mes = '改写';
     };
-    await assert.rejects(c.runLegacyBackfill({ batchSize: 2 }), /变动/);
+    await assert.rejects(c.runLegacyBackfill({ batchSize: 2, includeHidden: true }), /变动/);
     assert.equal(saves, 0);
     assert.ok(chat.every(m => !m.tt_memory_adopted));
     assert.equal(store.saved.lastExtractedTurn, -1);
@@ -612,8 +753,8 @@ for (const replay of [false, true]) {
     const chat = [{ mes: '甲' }, { mes: '乙', is_system: true }, { mes: '私密', is_system: true }];
     const c = archivedChatFixture(t, chat, async () => { throw new Error('disk full'); });
     mockExtraction(t);
-    await assert.rejects(replay ? c.rescanTurnRange({ startFloor: 1, endFloor: 2 })
-      : c.runLegacyBackfill({ batchSize: 2 }), /disk full/);
+    await assert.rejects(replay ? c.rescanTurnRange({ startFloor: 1, endFloor: 2, includeHidden: true })
+      : c.runLegacyBackfill({ batchSize: 2, includeHidden: true }), /disk full/);
     assert.ok(c.syncHealth.failedRange.includeHidden);
     const retry = c.retryFailedExtraction();
     chat.shift(); // after clicking, before the queued model call
@@ -643,7 +784,7 @@ test('A → B → A waits for A compensation before reading its watermark, not b
   const previous = globalThis.__TAURITAVERN__;
   globalThis.__TAURITAVERN__ = { api: { chat: { current: { ref: () => ctx.chatId }, open: id => id === 'B' ? b : a } } };
   t.after(() => { if (previous === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = previous; });
-  const scan = c.runLegacyBackfill();
+  const scan = c.runLegacyBackfill({ includeHidden: true });
   await new Promise(setImmediate);
   assert.equal(a.store.saved.lastExtractedTurn, 0);
   Object.assign(ctx, { chatId: 'B', chat: [{ mes: '别档' }] });
@@ -660,7 +801,7 @@ test('A → B → A waits for A compensation before reading its watermark, not b
   assert.deepEqual(reads, [-1]);
   assert.equal(c.ledger.lastExtractedTurn, -1);
   ctx.saveChat = async () => {};
-  await c.runLegacyBackfill();
+  await c.runLegacyBackfill({ includeHidden: true });
   assert.equal(ctx.chat[0].tt_memory_adopted, true);
 });
 
@@ -1128,7 +1269,8 @@ test('graph sync failures rebuild cleanly on retry', async () => {
     }, { startTurn: 0, endTurn: 0 });
     fixture.failOn(method);
     await assert.rejects(graph.syncLedgerToDb('graph-retry-test', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi), new RegExp(`mock ${method} failure`));
-    assert.equal(ledger.indexMeta.rebuild, true);
+    assert.equal(ledger.indexMeta.dirty, true);
+    assert.equal(ledger.indexMeta.commitId, '');
     await graph.syncLedgerToDb('graph-retry-test', ledger, DEFAULT_GLOBAL_SETTINGS.embeddingApi);
     assert.equal(ledger.indexMeta.rebuild, false);
     const nodes = fixture.databases.get(ledger.indexMeta.namespace);
@@ -3035,3 +3177,207 @@ for (const failure of ['429', '400', 'length']) {
     assert.match(requests[1], /继续/);
   });
 }
+
+test('batch auxiliary requests use real IDs, two independent limits, unique postings and one ordered commit', async () => {
+  const fixture = createMockGraphDbApi();
+  const db = await fixture.api.open('batch', { dim: 1 });
+  const nodes = fixture.databases.get('batch');
+  const graph = new TriviumMemoryGraph({ open: async () => db });
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, {
+    episodes: [{ summary: '甲'.repeat(360000), title: '甲', entities: ['Alice'] },
+      { summary: '乙'.repeat(360000), title: '乙', entities: ['Bob'] }],
+    facts: [{ subject: 'Alice', predicate: '关系', target: 'Bob', object: '同门' }],
+  }, { startTurn: 0, endTurn: 0 });
+  ledger.episodes[0].concepts = [' Alice ', 'alice', '  ', ' Coin ', 'COIN'];
+  ledger.episodes[1].causedBy = [ledger.episodes[0].id, ledger.episodes[0].id];
+  ledger.episodes.push({ ...ledger.episodes[1], id: 'bulk', summary: '丙', concepts: Array.from({ length: 1030 }, (_, i) => `k${i}`) });
+  const events = [], requests = [], seen = new Set(), edges = new Set();
+  const { insert } = db;
+  db.batchInsert = async (vs, ps) => Promise.all(ps.map((p, i) => insert(vs[i], p)));
+  db.insert = async (v, p) => { events.push(p.kind); return insert(v, p); };
+  db.indexKeyword = db.indexText = db.link = async () => assert.fail('unexpected fallback');
+  db.flush = async () => events.push('flush');
+  db.buildTextIndex = async () => events.push('build');
+  let pending = false;
+  db.batchIndexAndLink = async req => {
+    assert.equal(pending, false);
+    pending = true;
+    await Promise.resolve();
+    const { texts, keywords, links } = req;
+    assert.ok(texts.length + keywords.length + links.length <= 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(req)) <= 2 * 1024 * 1024);
+    for (const { id, text } of texts) assert.ok(nodes.has(id) && text);
+    for (const { id, keyword } of keywords) {
+      assert.ok(nodes.has(id) && keyword && keyword === keyword.trim());
+      const key = `${id}:${keyword.toLowerCase()}`;
+      assert.ok(!seen.has(key));
+      seen.add(key);
+    }
+    for (const { src, dst, label, weight } of links) {
+      assert.ok(nodes.has(src) && nodes.has(dst) && Number.isFinite(Math.fround(weight)));
+      const key = `${src}:${dst}:${label}`;
+      assert.ok(!edges.has(key));
+      edges.add(key);
+    }
+    requests.push(req);
+    events.push('batch');
+    pending = false;
+  };
+  await graph.syncLedgerToDb('batch', ledger, { enabled: false }, null, { chat: [{ name: 'Bob', mes: '现场' }] });
+  const map = ledger.indexMeta.nodeMap;
+  const first = map[`ep:${ledger.episodes[0].id}`];
+  assert.ok(seen.has(`${first}:coin`) && seen.has(`${first}:alice`));
+  assert.ok(seen.has(`${map['entity:Bob']}:bob`) && seen.has(`${map['chk:0:0']}:bob`));
+  assert.ok(seen.has(`${map['ep:bulk']}:k1029`));
+  assert.ok(edges.has(`${map['entity:Bob']}:${map['entity:Alice']}:relation`));
+  assert.ok(edges.has(`${first}:${map['chk:0:0']}:evidenced_by`));
+  assert.ok(edges.has(`${map['ep:bulk']}:${first}:caused_by`));
+  assert.equal(requests.filter(req => req.texts.some(op => op.text.length > 350000)).length, 2);
+  assert.deepEqual(events.filter(e => e !== 'entity' && e !== 'batch'), ['build', 'meta', 'flush']);
+  assert.deepEqual(events.slice(-4), ['batch', 'build', 'meta', 'flush']);
+});
+
+for (const failure of ['batch', 'legacy', 'abort']) {
+  test(`partial ${failure} postings replace both record and entity, reusing paid vectors`, async () => {
+    const fixture = createMockGraphDbApi();
+    const db = await fixture.api.open('test', { dim: 2 });
+    const nodes = fixture.databases.get('test');
+    const graph = new TriviumMemoryGraph({ open: async () => db });
+    let ledger = createEmptyLedger();
+    applyExtractionBatch(ledger, { episodes: [{ summary: '相遇', entities: ['Alice'], concepts: [' ALICE ', 'alice'] }] }, { startTurn: 0, endTurn: 0 });
+    if (failure === 'abort') ledger.episodes[0].concepts = Array.from({ length: 1040 }, (_, i) => `k${i}`);
+    const key = `ep:${ledger.episodes[0].id}`;
+    const ac = new AbortController();
+    const seen = new Set();
+    let fail = true, paid = 0, requests = 0, singles = 0;
+    const post = (id, kw) => {
+      const k = `${id}:${kw.trim().toLowerCase()}`;
+      assert.ok(!seen.has(k), `duplicate ${k}`);
+      seen.add(k);
+    };
+    db.indexKeyword = async (id, kw) => { singles++; post(id, kw); };
+    if (failure === 'legacy') fixture.failOn('link');
+    else db.batchIndexAndLink = async ({ keywords, links }) => {
+      requests++;
+      for (const { id, keyword } of keywords) post(id, keyword);
+      if (fail && failure === 'batch') throw new Error('partial batch');
+      if (fail) ac.abort(new Error('abort'));
+      for (const { src, dst, label, weight } of links) await db.link(src, dst, label, weight);
+    };
+    const sync = signal => graph.syncLedgerToDb('recover', ledger, archiveVectors, async texts => {
+      paid += texts.length;
+      return texts.map(() => [0, 1]);
+    }, { signal });
+    await assert.rejects(sync(ac.signal), /partial batch|mock link failure|abort/);
+    if (failure !== 'legacy') assert.deepEqual([requests, singles], [1, 0]);
+    assert.equal(ledger.indexMeta.fingerprints[key], undefined);
+    assert.equal(ledger.indexMeta.commitId, '');
+    const before = [...nodes.keys()];
+    assert.equal(before.length, 2);
+    fail = false;
+    ledger = normalizeLedger(structuredClone(ledger));
+    await sync();
+    const id = ledger.indexMeta.nodeMap[key], entity = ledger.indexMeta.nodeMap['entity:Alice'];
+    assert.ok(before.every(old => !nodes.has(old)));
+    assert.deepEqual(nodes.get(id).vector, [0, 1]);
+    assert.ok(nodes.get(id).edges.some(e => e.targetId === entity && e.label === 'mentions'));
+    assert.ok(seen.has(`${id}:alice`) && seen.has(`${entity}:alice`));
+    assert.equal(paid, 1);
+    assert.equal(ledger.indexMeta.fingerprints[key], graph.episodeCompositeFp(ledger.episodes[0]));
+  });
+}
+
+test('returning profile does not append keywords; explicit sidecar repair and rebuild reuse vectors', async t => {
+  const chat = [{ mes: '归来', name: 'Alice' }];
+  const c = archivedChatFixture(t, chat);
+  const fixture = createMockGraphDbApi();
+  c.settings.embeddingApi = { ...archiveVectors, format: 'openai' };
+  const cfg = c.getEffectiveEmbeddingConfig();
+  const posted = new Set();
+  c.graph = new TriviumMemoryGraph({ async open(ns, opts) {
+    const db = await fixture.api.open(ns, opts);
+    const { indexKeyword } = db;
+    db.indexKeyword = async (id, kw) => {
+      assert.ok(!posted.has(`${id}:${kw}`));
+      posted.add(`${id}:${kw}`);
+      await indexKeyword(id, kw);
+    };
+    return db;
+  } });
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '归来', entities: ['Alice'] }],
+    facts: [{ subject: 'Alice', predicate: '身份', object: '船夫' }] }, { startTurn: 0, endTurn: 0 });
+  const embed = async texts => texts.map(() => [0, 1]);
+  await c.graph.syncLedgerToDb('archive', c.ledger, cfg, embed, { chat });
+  const ns = c.ledger.indexMeta.namespace;
+  const nodes = fixture.databases.get(ns);
+  await c.graph.syncLedgerToDb('archive', c.ledger, { enabled: false }, null, { chat });
+  c.ledger = normalizeLedger(structuredClone(c.ledger));
+  const before = posted.size;
+  t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected re-embedding'));
+  assert.ok(await c.syncGraphQuietly());
+  assert.equal(posted.size, before);
+  for (const action of ['repairVectorIndexNow', 'rebuildVectorIndexNow']) {
+    const ids = [...nodes.keys()];
+    for (const node of nodes.values()) node.text = '';
+    assert.ok((await c[action]()).complete);
+    assert.ok(ids.every(id => !nodes.has(id)));
+    const active = [...nodes.values()].filter(n => n.payload.kind !== 'meta');
+    assert.equal(active.length, 4);
+    assert.ok(active.every(n => n.text.includes('Alice')));
+    assert.ok(active.filter(n => n.payload.kind !== 'entity').every(n => n.vector[1] === 1));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('unlocked replacements cannot retire a userLocked episode during archive, mid-range repair or tail replay', async t => {
+  const chat = [{ mes: '原文' }, { mes: '下文' }];
+  const c = archivedChatFixture(t, chat);
+  const manual = { id: 'manual', pinned: false, userLocked: true, summary: '手写', startTurn: 0, endTurn: 0 };
+  c.ledger.episodes.push(manual);
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '原纪事', startTurn: 0, endTurn: 0 }] }, { startTurn: 0, endTurn: 1 });
+  assert.ok(c.ledger.episodes.includes(manual));
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: '{"episodes":[{"summary":"新纪事"}]}' } }] }));
+  for (const endFloor of [1, 2]) {
+    await c.rescanTurnRange({ startFloor: 1, endFloor });
+    const saved = c.chatHandle.store.saved.episodes;
+    assert.deepEqual(saved.find(ep => ep.id === manual.id), manual);
+    assert.equal(saved.filter(ep => ep.summary === '新纪事').length, 1);
+    assert.ok(!saved.some(ep => ep.summary === '原纪事'));
+  }
+});
+
+test('only all-closed searches detach the DB; next generation reopens even on the same turn', async t => {
+  const chat = [{ mes: '雨夜借伞', is_user: true }];
+  const c = archivedChatFixture(t, chat);
+  globalThis.SillyTavern.getContext().setExtensionPrompt = () => {};
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '雨夜借伞', pinned: true }],
+    facts: [{ subject: '乙', predicate: '持有物', object: '伞' }] }, { startTurn: 0, endTurn: 0 });
+  const fixture = createMockGraphDbApi();
+  let opens = 0, fresh = 0;
+  c.graph = new TriviumMemoryGraph({ async open(ns, opts) {
+    opens++;
+    const db = await fixture.api.open(ns, opts);
+    db.searchAdvanced = async () => { fresh++; return { hits: [] }; };
+    return db;
+  } });
+  const stale = await c.syncGraphQuietly();
+  let other = 'ok';
+  stale.searchAdvanced = async (_, opts) => {
+    if (opts.payloadFilter.kind === 'episode') throw Object.assign(new Error('missing'), { status: 404 });
+    if (other === 'ok') return { hits: [] };
+    throw new Error(other);
+  };
+  for (other of ['ok', 'timeout']) {
+    await c.previewRecallNow();
+    assert.equal(c.db, stale);
+  }
+  other = 'Database is not open';
+  await c.onGenerateIntercept(null, 4096, null, 'normal');
+  assert.equal(c.db, null);
+  assert.match(c.recallCoordinator.lastCommit.stableText, /雨夜借伞/);
+  await c.onGenerateIntercept(null, 4096, null, 'normal');
+  assert.notEqual(c.db, stale);
+  assert.equal(opens, 2);
+  assert.equal(fresh, 2);
+});

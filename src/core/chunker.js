@@ -41,8 +41,11 @@ export function splitTextIntoChunks(text, maxChars = 220) {
         chunks.push(buf);
         buf = '';
       }
-      for (let i = 0; i < piece.length; i += maxChars) {
-        chunks.push(piece.slice(i, i + maxChars));
+      for (let i = 0; i < piece.length;) {
+        let end = i + maxChars;
+        if (piece.codePointAt(end - 1) > 0xffff) end += maxChars === 1 ? 1 : -1;
+        chunks.push(piece.slice(i, end));
+        i = end;
       }
       continue;
     }

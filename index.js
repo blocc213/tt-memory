@@ -41,10 +41,13 @@ import {
   getEffectiveAutoHide,
   getEffectiveInterval,
   getEffectiveKeepVisible,
+  isMemoryProtected,
+  recordHookTriggers,
   mergeGlobalSettings,
   needsLedgerRollback,
   normalizeLedger,
   perspectiveLabel,
+  planRescan,
   resolveCanonicalName,
   rollbackLedgerToTurn,
   undoConsolidationRun,
@@ -94,7 +97,10 @@ class TtMemoryController {
     this.stableId = '';
     this.ledger = null;
     this.db = null;
-    this.recallCoordinator = new RecallCoordinator();
+    this.recallCoordinator = new RecallCoordinator(stale => {
+      if (this.db === stale) this.db = null;
+    });
+    this.pendingHookDelivery = null;
     this.ui = new MemoryWorkbenchUI(this);
     this.extractQueue = Promise.resolve();
     this.backfillAbort = null;
@@ -422,9 +428,7 @@ class TtMemoryController {
         // Note: Recall runs once inside `onGenerateIntercept` AFTER ST appends the user's message
         // (prefetching on GENERATION_AFTER_COMMANDS ran before append, causing duplicate API calls & RPM waste).
 
-        eventSource.on(eventTypes.MESSAGE_RECEIVED, () => {
-          this.scheduleAutoExtractIfNeeded();
-        });
+        eventSource.on(eventTypes.MESSAGE_RECEIVED, () => this.onMessageReceived());
 
         eventSource.on(eventTypes.MESSAGE_DELETED, (mesId) => {
           this.recallCoordinator.invalidate();
@@ -478,6 +482,7 @@ class TtMemoryController {
     this.recallActivity = null;
     this.activeRecallToken = 0;
     this.generateInterceptSeq++;
+    this.pendingHookDelivery = null;
     this.ui.updateHealthIndicator?.();
     this.recallCoordinator.invalidate();
     this.ui.refreshIfOpen({ force: true });
@@ -583,6 +588,21 @@ class TtMemoryController {
     if (this.ledger !== live) return;
     await this.applyAutoHideNow();
     if (this.ledger === live) this.ui.refreshIfOpen();
+  }
+
+  async onMessageReceived() {
+    const pending = this.pendingHookDelivery;
+    this.pendingHookDelivery = null;
+    const turn = this.getCurrentTurnIndex();
+    if (pending && pending.ledger === this.ledger && pending.turn === turn && !this.getChatArray()[turn]?.is_user) {
+      try {
+        await this.mutateAndPersistLedger(candidate => recordHookTriggers(candidate, pending.ids, turn));
+      } catch (err) {
+        console.warn('[TT-Memory] 保存伏笔提醒冷却失败:', err);
+      }
+      if (this.ledger !== pending.ledger) return;
+    }
+    this.scheduleAutoExtractIfNeeded();
   }
 
   async onMessageSwiped(mesId) {
@@ -735,7 +755,7 @@ class TtMemoryController {
     return resolveEffectiveSubApi(settings?.rerankApi, emb, settings?.logisticsApi);
   }
 
-  syncGraphQuietly({ forceWhenDisabled = false } = {}) {
+  syncGraphQuietly({ forceWhenDisabled = false, repairTextIndex = false } = {}) {
     const { graph, stableId, ledger, chatHandle, settings, chatEpoch } = this;
     if (!graph || !stableId || !ledger || (!settings?.enabled && !forceWhenDisabled)) return Promise.resolve(null);
     if (this.savingChat === ledger) return Promise.resolve(null);
@@ -759,7 +779,7 @@ class TtMemoryController {
         if (!this.isChatLoadedForLedger(chatState, ledger)) {
           return null;
         }
-        const safeChatForSync = chatState.chat;
+        const controller = this;
         const db = await graph.syncLedgerToDb(
           stableId,
           snapshot,
@@ -768,10 +788,11 @@ class TtMemoryController {
             ? (texts, opts = {}) => embedTexts(texts, effectiveEmb, { signal: opts.signal || abortCtrl.signal })
             : null,
           {
-            chat: safeChatForSync,
+            get chat() { return controller.getChatArray(); },
             userName: this.getUserName(),
             charName: this.getCharName(),
             enableRawChunks: settings.enableRawChunkFallback !== false,
+            repairTextIndex,
             signal: abortCtrl.signal,
             onProgress: ({ done, total, stage = '正在生成向量' }) => {
               if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.vectorSyncCancelGen !== queuedCancelGen) return;
@@ -1215,7 +1236,7 @@ class TtMemoryController {
 
     if (retireEpisodeIdsOnSuccess && retireEpisodeIdsOnSuccess.size > 0 && !res.skipped && res.episodesCount > 0) {
       // Preserve hook resolution timestamps from retired originals onto overlapping replacement episodes
-      const retiredOverlaps = ledger.episodes.filter((ep) => retireEpisodeIdsOnSuccess.has(ep.id) && ep.endTurn <= endTurn);
+      const retiredOverlaps = ledger.episodes.filter(ep => !isMemoryProtected(ep) && retireEpisodeIdsOnSuccess.has(ep.id) && ep.endTurn <= endTurn);
       for (const createdEp of (res.applied?.createdEpisodes || [])) {
         if (!createdEp.hook) continue;
         const resolvedAt = retiredOverlaps
@@ -1228,7 +1249,7 @@ class TtMemoryController {
         }
       }
       ledger.episodes = ledger.episodes.filter((ep) => {
-        if (!retireEpisodeIdsOnSuccess.has(ep.id)) return true;
+        if (isMemoryProtected(ep) || !retireEpisodeIdsOnSuccess.has(ep.id)) return true;
         if (ep.endTurn <= endTurn) {
           retireEpisodeIdsOnSuccess.delete(ep.id);
           return false;
@@ -1371,6 +1392,7 @@ class TtMemoryController {
       const chatSignal = this.chatAbortController?.signal || null;
       const proposed = await proposeSleepConsolidation(expectedLedger, this.settings, {
         chat: this.getChatArray(),
+        userName: this.getUserName(), charName: this.getCharName(),
         signal: chatSignal,
       });
       if (!proposed.ok || proposed.proposals.length === 0) {
@@ -1381,6 +1403,7 @@ class TtMemoryController {
         const appliedRes = applyConsolidationProposals(cand, proposed.proposals, {
           atTurn: cand.lastExtractedTurn,
           chat: this.getChatArray(),
+          userName: this.getUserName(), charName: this.getCharName(),
           allowedFactIds: proposed.allowedFactIds,
           allowedHookIds: proposed.allowedHookIds,
           allowedEvidenceIds: proposed.allowedEvidenceIds,
@@ -1393,6 +1416,7 @@ class TtMemoryController {
           }
           // Publish ONLY the fields owned by consolidation so concurrent dossier/scene edits are never clobbered
           live.facts = cand.facts;
+          live.nextSeq = cand.nextSeq;
           live.episodes = cand.episodes;
           live.chapters = cand.chapters;
           live.chapterBuild = cand.chapterBuild;
@@ -1493,7 +1517,8 @@ class TtMemoryController {
 
   async runLegacyBackfill({
     batchSize = 8,
-    includeHidden = true,
+    includeHidden = false,
+    checkHidden = null,
     onProgress = () => {},
     expectedEpoch = this.chatEpoch,
     expectedLedger = this.ledger,
@@ -1536,14 +1561,16 @@ class TtMemoryController {
       await this.extractQueue.catch(() => {});
       while (!controller.signal.aborted) {
         if (this.chatEpoch !== expectedEpoch || this.stableId !== expectedId || this.ledger !== expectedLedger) throw new Error('聊天已切换');
-        const maxTurn = this.getCurrentTurnIndex();
+        const maxTurn = Math.min(initialMax, this.getCurrentTurnIndex());
         const startTurn = Math.max(0, this.ledger.lastExtractedTurn + 1);
         if (startTurn > maxTurn) break;
         const endTurn = Math.min(maxTurn, startTurn + batchSize - 1);
         onProgress(`正在提炼 #${startTurn + 1} ~ #${endTurn + 1} / 共 ${maxTurn + 1} 楼（已入库 ${totalEpisodes} 条事件）...`);
+        checkHidden?.(startTurn, endTurn);
         const res = await this.runExtractionStep(expectedId, startTurn, endTurn, {
           signal: controller.signal,
           includeHidden,
+          sourceMatches: checkHidden && captureChatRange(this.getChatArray(), startTurn, endTurn),
           skipAutoHide: true,
         });
         if (res.abortedStale) throw new Error('聊天已切换或发生变动');
@@ -1577,7 +1604,8 @@ class TtMemoryController {
     startFloor,
     endFloor,
     batchSize = 8,
-    includeHidden = true,
+    includeHidden = false,
+    checkHidden = null,
     retryRange = null,
     onProgress = () => {},
     expectedEpoch = this.chatEpoch,
@@ -1611,34 +1639,16 @@ class TtMemoryController {
       }
       if (retryRange) this.checkRetryRange(retryRange, sFloor - 1, eFloor - 1);
 
-      let rangeStart = sFloor - 1;
-      const liveMaxTurn = this.getCurrentTurnIndex();
-      let rangeEnd = Math.min(liveMaxTurn, eFloor - 1);
-      if (rangeEnd < rangeStart) throw new Error('所选楼层区间已超出当前聊天长度');
-
-      // Expand range boundaries to cover any non-pinned episode partially overlapping [rangeStart..rangeEnd]
-      // so multi-floor episodes are never half-truncated or leaked across batch seams.
-      let expanded = true;
-      while (expanded) {
-        expanded = false;
-        for (const ep of targetLedger.episodes) {
-          if (ep.pinned) continue;
-          if (ep.startTurn <= rangeEnd && ep.endTurn >= rangeStart) {
-            const nextStart = Math.max(0, ep.startTurn);
-            if (nextStart < rangeStart) {
-              rangeStart = nextStart;
-              expanded = true;
-            }
-            const nextEnd = Math.min(liveMaxTurn, ep.endTurn);
-            if (nextEnd > rangeEnd) {
-              rangeEnd = nextEnd;
-              expanded = true;
-            }
-          }
-        }
+      if (targetLedger.deepRollbackPaused) {
+        targetLedger.deepRollbackPaused = false;
+        try { await this.persistLedger(); } catch { /* continue */ }
+        if (this.chatEpoch !== epoch || this.ledger !== targetLedger) throw new Error('聊天已切换');
       }
-
       const chat = this.getChatArray();
+      const liveMaxTurn = this.getCurrentTurnIndex();
+      const { start: rangeStart, end: rangeEnd, workingLedger } = planRescan(targetLedger, sFloor - 1, eFloor - 1, liveMaxTurn);
+      checkHidden?.(rangeStart, rangeEnd);
+      const initialLedgerSeq = this.ledgerMutationSeq;
       if (chat.length <= targetLedger.lastExtractedTurn || hasUnloadedFloorInRange(chat, rangeStart, rangeEnd)) {
         throw new Error('所选补扫范围包含未加载的历史楼层，请先向上滚动加载后再试');
       }
@@ -1648,16 +1658,6 @@ class TtMemoryController {
       const sourceMatches = captureChatRange(chat, 0, liveMaxTurn);
       if (this.syncHealth.scope === 'extract') this.setSyncHealth(this.createIdleHealth());
 
-      // If rescan reaches or passes the current archive watermark, roll back cleanly to rangeStart - 1
-      // so facts, scene, RPG and episodes all replay atomically from rangeStart;
-      // for mid-range repairs, defer old-episode removal until each replacement batch actually succeeds!
-      // Only run atomic tail replay when the requested range is contiguous with the current watermark;
-      // if there is an unarchived gap before rangeStart (e.g. wm=0 and user asks #6-#6), scan ONLY the selected range (#25)!
-      const isFullTailReplay = rangeEnd >= targetLedger.lastExtractedTurn && rangeStart <= targetLedger.lastExtractedTurn + 1;
-      if (targetLedger.deepRollbackPaused) {
-        targetLedger.deepRollbackPaused = false;
-        try { await this.persistLedger(); } catch { /* continue */ }
-      }
       const retireEpisodeIdsOnSuccess = new Set();
       let totalBatches = 0;
       let totalEligible = 0;
@@ -1666,14 +1666,9 @@ class TtMemoryController {
 
       try {
         if (retryRange) this.checkRetryRange(retryRange, rangeStart, rangeEnd);
-        if (isFullTailReplay) {
+        if (workingLedger) {
           // Replay tail onto a PRIVATE candidate ledger so live `this.ledger`, disk, and DB stay untouched if any batch fails or concurrent edits/imports occur!
-          const initialLedgerSeq = this.ledgerMutationSeq;
-          const workingLedger = cloneJson(targetLedger);
-          rollbackLedgerToTurn(workingLedger, rangeStart - 1, { preservePinned: true });
-          const replayStart = Math.max(0, workingLedger.lastExtractedTurn + 1);
-          if (retryRange && replayStart < rangeStart) this.checkRetryRange(retryRange, replayStart, rangeEnd);
-          if (hasUnloadedFloorInRange(chat, replayStart, rangeEnd)) throw new Error('重放范围包含未加载的历史楼层');
+          const replayStart = rangeStart;
           const chatSignal = this.chatAbortController?.signal || null;
           const runReplay = this.extractQueue.then(async () => {
             const replayAbort = new AbortController();
@@ -1779,7 +1774,7 @@ class TtMemoryController {
         }
 
         for (const ep of targetLedger.episodes) {
-          if (!ep.pinned && ep.startTurn >= rangeStart && ep.endTurn <= rangeEnd) {
+          if (!isMemoryProtected(ep) && ep.startTurn >= rangeStart && ep.endTurn <= rangeEnd) {
             retireEpisodeIdsOnSuccess.add(ep.id);
           }
         }
@@ -1874,6 +1869,7 @@ class TtMemoryController {
       rebuild: true,
       nodeMap: {},
       fingerprints: {},
+      profileMeta: {},
     };
 
     // Swap live state synchronously BEFORE any await so concurrent MESSAGE_RECEIVED/generation can never resurrect `prev`
@@ -2022,7 +2018,7 @@ class TtMemoryController {
   async repairVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     const startCancelGen = this.vectorSyncCancelGen;
-    const db = await this.syncGraphQuietly();
+    const db = await this.syncGraphQuietly({ repairTextIndex: true });
     const integrity = this.getVectorIndexIntegrity();
     if (!db) {
       if (this.vectorSyncCancelGen !== startCancelGen) throw new Error('用户已取消向量同步');
@@ -2179,6 +2175,7 @@ class TtMemoryController {
         rebuild: true,
         nodeMap: {},
         fingerprints: {},
+        profileMeta: {},
       };
 
       // Commit canonical store FIRST through single write funnel; RE-CHECK chat identity AFTER await before publishing!
@@ -2390,6 +2387,7 @@ class TtMemoryController {
 
     try {
       const recallDeadlineMs = Date.now() + 4800;
+      this.pendingHookDelivery = null;
       const work = (async () => {
         // Never block main generation waiting behind a background full-archive vector sync
         await this.reconcileTimelineBounds(null, { awaitGraphSync: false });
@@ -2412,7 +2410,7 @@ class TtMemoryController {
         const recallLedger = isSwipeGen ? cloneJson(ledger) : ledger;
         if (isSwipeGen) rollbackLedgerToTurn(recallLedger, recallTurn);
 
-        return await this.recallCoordinator.prepareForGeneration({
+        const result = await this.recallCoordinator.prepareForGeneration({
           db: this.db,
           stableId: this.stableId,
           ledger: recallLedger,
@@ -2434,6 +2432,11 @@ class TtMemoryController {
             }
           },
         }, type);
+        if (isOwner() && result?.triggeredHookIds.length) {
+          // Anchor cooldown to the actual reply, not a preview, canceled generation or pre-swipe user turn.
+          this.pendingHookDelivery = { ledger, ids: result.triggeredHookIds, turn: recallTurn + 1 };
+        }
+        return result;
       })().catch((err) => {
         console.warn('[TT-Memory] Recall interceptor failed, continuing generation:', err?.message || err);
         return '__error__';

@@ -2,15 +2,18 @@
 
 import { resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters, syncLocalChapters } from '../core/chapters.js';
+import { isAdoptableHidden } from '../core/hide-manager.js';
 import {
   applyFactUpdate,
   cleanName,
+  dossierSources,
   getEffectiveHookStatus,
   getEffectiveAutoHide,
   getEffectiveInterval,
   getEffectiveKeepVisible,
   inventoryKey,
   perspectiveLabel,
+  planRescan,
   registerAlias,
   resolveCanonicalName,
 } from '../core/state.js';
@@ -38,6 +41,12 @@ const STATE_GROUPS = {
   inventory: ['随身背包', { name: '物品名', qty: '数量', quality: '品质', owner: '归属者', note: '备注' }],
   quests: ['任务进度', { name: '任务名', status: '状态', stage: '阶段', progress: '进度', deadline: '期限', note: '备注' }],
 };
+
+function triggerLabel({ type, subject, key, value, target }) {
+  if (type === 'state_enter') return `${subject || ''}${key} = ${value}`;
+  if (type === 'item_gain') return `${subject || ''}获得${target}`;
+  return type === 'entity_return' ? `${target}回归` : `抵达${target}`;
+}
 
 function isMetric(kind) {
   return kind === 'stats' || kind === 'resources';
@@ -326,7 +335,7 @@ export class MemoryWorkbenchUI {
   }
 
   resetChatStatus() {
-    this.backfillState = { running: false, text: '', batchSize: 8, includeHidden: true, rangeStart: 1, rangeEnd: '' };
+    this.backfillState = { running: false, text: '', batchSize: 8, includeHidden: false, rangeStart: 1, rangeEnd: '' };
     this.statusMessage = '';
     this.adoptionTask = null;
   }
@@ -901,6 +910,7 @@ export class MemoryWorkbenchUI {
     const groups = kinds.map(kind => [kind, stateRows(ledger, kind)]);
 
     container.innerHTML = `
+      ${ledger.storyClock ? `<span class="ttm-tag ttm-tag-accent">剧情时钟 · ${esc(ledger.storyClock.label)}</span>` : ''}
       <section class="ttm-section ttm-authority">${stateGroup(...groups[0])}
         <p class="ttm-section-desc">最多 20 条 · 新增默认锁定，解锁后允许 AI 随剧情更新。</p>
       </section>
@@ -1099,7 +1109,12 @@ export class MemoryWorkbenchUI {
           });
         });
         await this.ctrl.mutateAndPersistLedger(cand => {
-          Object.assign(cand.scene, { timeAndPlace, atmosphere, immediateHooks, presentRoster: roster });
+          const patch = { timeAndPlace, atmosphere, immediateHooks, presentRoster: roster };
+          for (const [key, value] of Object.entries(patch)) {
+            if (JSON.stringify(value) === JSON.stringify(sc[key])) continue;
+            cand.scene[key] = value;
+            (cand.scene.sources ||= {})[key] = 'manual';
+          }
         });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         this.setStatus('即时现场与在场名册已保存');
@@ -1483,7 +1498,7 @@ export class MemoryWorkbenchUI {
     const badge = perspective ? `<span class="ttm-tag ttm-perspective" data-epistemic="${esc(f.epistemic || 'fact')}">${esc(perspective)}</span>` : '';
     return `
       <div class="ttm-bond">
-        <span class="ttm-bond-who">${esc(labelName)}：</span>
+        <span class="ttm-bond-who">${f.predicate === '心结' ? '<span class="ttm-tag ttm-rose">心结</span>' : esc(labelName)}：</span>
         <span class="ttm-bond-desc">${turnBadge}${badge}${esc(desc)}</span>
         <span class="ttm-bond-end">
           ${f.trend ? `<span class="ttm-trend" data-trend="${esc(f.trend)}">${esc(f.trend)}</span>` : ''}
@@ -1673,7 +1688,12 @@ export class MemoryWorkbenchUI {
           summary: nextSum,
           tags: nextTags,
           updatedAtTurn: Math.max(0, currentTurn),
+          sources: { ...dossierSources(dossier) },
         };
+        for (const key of ['core', 'summary']) {
+          if (nextEntry[key] !== (dossier[key] || '')) delete nextEntry.sources[key];
+        }
+        for (const tag of dossier.tags || []) if (!nextTags.includes(tag)) delete nextEntry.sources[`tag:${tag}`];
         await this.ctrl.mutateAndPersistLedger(cand => { cand.dossiers[name] = nextEntry; });
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
         if (!release()) return;
@@ -1918,6 +1938,7 @@ export class MemoryWorkbenchUI {
                         <div class="ttm-tl-tags">
                           ${(ep.entities || []).map((e) => `<span class="ttm-tl-entity">${esc(e)}</span>`).join('')}
                           ${hookStatus ? `<button type="button" class="ttm-tag ${hookStatus === 'open' ? 'ttm-tag-warn' : 'ttm-tag-muted'}" data-toggle-hook="${esc(ep.id)}" aria-pressed="${hookStatus === 'resolved'}" title="点击切换伏笔回收状态">${hookStatus === 'resolved' ? '已回收' : hookStatus === 'abandoned' ? '已搁置' : '未完伏笔'} · ${esc(ep.hook)}</button>` : ''}
+                          ${ep.trigger ? `<span class="ttm-tag ttm-tag-accent">触发 · ${esc(triggerLabel(ep.trigger))}</span>` : ''}
                         </div>
                         <div class="ttm-tl-actions">
                           <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-ghost ${ep.pinned ? 'ttm-btn-primary' : ''}" data-pin-ep="${esc(ep.id)}" title="钉住后每轮常驻注入">${ep.pinned ? '取消钉住' : '钉住'}</button>
@@ -2054,6 +2075,11 @@ export class MemoryWorkbenchUI {
               ep.summary = summary;
               ep.entities = entities;
               ep.quotes = quotes;
+              if (hook !== ep.hook) {
+                delete ep.trigger;
+                delete ep.previousTriggerTurns;
+                delete ep.storyDay;
+              }
               ep.hook = hook;
               ep.userLocked = true;
             }
@@ -2338,7 +2364,7 @@ export class MemoryWorkbenchUI {
           </label>
           <label class="ttm-field-inline" title="每约 100 楼空闲时在后台清理重复旧事实、标记休眠伏笔；永不物理删除，永不修改已钉住/手改条目，随时可一键撤销">
             <input type="checkbox" class="ttm-switch" id="ttm-auto-sleep-cons" ${settings.autoSleepConsolidation !== false ? 'checked' : ''}>
-            <span>每 100 楼空闲自动后台整理重复事实与休眠伏笔</span>
+            <span>每 100 楼空闲自动整理重复事实、沉寂伏笔与人物心结</span>
           </label>
           <label class="ttm-field-inline" title="仅当消息出现“那件事/老地方/上次”等模糊指代且本地置信偏低时，用小秘书从章节与实体白名单辅助定位（禁用主模型、硬超时 1.5s）">
             <input type="checkbox" class="ttm-switch" id="ttm-exp-query-rewrite" ${settings.experimentalQueryRewrite ? 'checked' : ''}>
@@ -2463,8 +2489,8 @@ export class MemoryWorkbenchUI {
                     </div>
                   ` : ''}
                   <div class="ttm-vec-actions">
-                    <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${this.adoptionBusy || vecSync.running || embDraftDirty || (integrity.missingTotal === 0 && !integrity.needsVerify) || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
-                      ${integrity.missingTotal > 0 ? `补齐缺漏 (${integrity.missingTotal})` : (integrity.needsVerify ? '核验并同步' : '补齐缺漏')}
+                    <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${this.adoptionBusy || vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
+                      ${integrity.missingTotal > 0 ? `补齐缺漏 (${integrity.missingTotal})` : '修复全文索引'}
                     </button>
                     ${integrity.adoptableFloorCount > 0 ? `<button type="button" class="ttm-btn" id="ttm-vec-adopt" ${this.adoptionBusy || vecSync.running || embDraftDirty ? 'disabled' : ''}>接管隐藏楼并补建索引 (${integrity.adoptableFloorCount})</button>` : ''}
                     <button type="button" class="ttm-btn" id="ttm-emb-rebuild" ${this.adoptionBusy || vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>完整重建</button>
@@ -2539,9 +2565,9 @@ export class MemoryWorkbenchUI {
               <span>每批扫描楼层</span>
               <input type="number" id="ttm-bf-batch" min="2" max="25" value="${esc(this.backfillState.batchSize ?? 8)}" style="width:68px;">
             </label>
-            <label class="ttm-field-inline" title="若旧存档曾使用其他插件隐藏过旧楼层，勾选此项可一并纳入扫描">
-              <input type="checkbox" class="ttm-switch" id="ttm-bf-include-hidden" ${this.backfillState.includeHidden !== false ? 'checked' : ''}>
-              <span>包含已被旧插件隐藏的楼层</span>
+            <label class="ttm-field-inline" title="无法区分旧插件隐藏与手动 /hide 的私密楼层">
+              <input type="checkbox" class="ttm-switch" id="ttm-bf-include-hidden" ${this.backfillState.includeHidden ? 'checked' : ''}>
+              <span>包含隐藏楼层（含手动 /hide）</span>
             </label>
           </div>
 
@@ -3066,6 +3092,23 @@ export class MemoryWorkbenchUI {
       this.settingsDraft = draft;
       const rangeStart = Number(container.querySelector('#ttm-bf-range-start').value) || 1;
       const rangeEnd = Number(container.querySelector('#ttm-bf-range-end').value) || (this.ctrl.getCurrentTurnIndex() + 1);
+      let checkHidden;
+      if (includeHidden) {
+        const chat = this.ctrl.getChatArray();
+        const max = chat.length - 1;
+        const { start, end } = rescan && rangeStart >= 1 && rangeStart <= rangeEnd && rangeStart <= chat.length
+          ? planRescan(ledger, Math.floor(rangeStart) - 1, Math.floor(rangeEnd) - 1, max)
+          : { start: ledger.lastExtractedTurn + 1, end: max };
+        const hidden = new Map();
+        for (let i = start; i <= end; i++) if (isAdoptableHidden(chat[i])) hidden.set(i, chat[i].mes);
+        if (hidden.size && !window.confirm(`实际扫描范围 #${start + 1}–#${end + 1}，含 ${hidden.size} 个隐藏楼层。无法区分旧插件隐藏与手动 /hide。内容将发送给后勤模型，接管后可被索引、向量化和召回。\n\n若含私密楼层，请点取消。确认继续吗？`)) return;
+        checkHidden = (lo, hi) => {
+          const live = this.ctrl.getChatArray();
+          for (let i = lo; i <= hi; i++) {
+            if (isAdoptableHidden(live[i]) && hidden.get(i) !== live[i].mes) throw new Error('隐藏楼层已变动，请重新确认扫描范围');
+          }
+        };
+      }
       const task = { batchSize, includeHidden, rangeStart, rangeEnd, running: true,
         text: rescan ? `准备重扫 #${rangeStart}–#${rangeEnd} 楼...` : '准备开始扫描...' };
       this.backfillState = task;
@@ -3074,7 +3117,7 @@ export class MemoryWorkbenchUI {
       try {
         await ensureLogisticsReadyBeforeScan(draft);
         if (!current()) return;
-        const options = { batchSize, includeHidden, expectedEpoch: chatEpoch, expectedLedger: ledger,
+        const options = { batchSize, includeHidden, checkHidden, expectedEpoch: chatEpoch, expectedLedger: ledger,
           onProgress: text => { if (current() && task.running) updateLiveBackfillDom(text); } };
         const stats = rescan
           ? await this.ctrl.rescanTurnRange({ ...options, startFloor: rangeStart, endFloor: rangeEnd })

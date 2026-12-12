@@ -137,6 +137,7 @@ test('scene save and fact deletion queued during archive I/O both survive public
   await Promise.all([archive, scene, remove]);
   assert.deepEqual(saved, c.ledger);
   assert.equal(saved.scene.timeAndPlace, '江边');
+  assert.equal(visibleModelState(normalizeLedger(saved), [null, { mes: '继续' }]).scene.timeAndPlace, '江边');
   assert.equal(saved.episodes[0].summary, '新纪事');
   assert.deepEqual(saved.facts, []);
   c.chatHandle.store.setJson = async () => { throw new Error('quota'); };
@@ -966,6 +967,25 @@ test('chronicle quotes use only grounded extraction text and escape hook content
   assert.doesNotMatch(list, /无中生有|<img>/);
 });
 
+test('clock, trigger and heart-knot badges escape imported values', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  const attack = '<img src=x onerror=alert(1)>';
+  applyExtractionBatch(c.ledger, { storyTimeDelta: 'days', episodes: [{ summary: '石门', hook: '开门',
+    trigger: { type: 'item_gain', target: attack } }] }, { startTurn: 0, endTurn: 0 });
+  c.ledger.storyClock.label = attack;
+  ui.renderSceneTab(container);
+  assert.match(container.innerHTML, /剧情时钟 · &lt;img/);
+  assert.doesNotMatch(container.innerHTML, /<img/);
+  const list = container.querySelector('#ttm-ep-list-wrap');
+  list.querySelector = selector => list.innerHTML.includes(selector.slice(1, -1)) ? container.querySelector(selector) : null;
+  ui.renderEpisodesTab(container);
+  assert.match(list.innerHTML, /触发 · 获得&lt;img/);
+  assert.doesNotMatch(list.innerHTML, /<img/);
+  const row = ui.renderBondRowHtml({ predicate: '心结', epistemic: 'belief', knownBy: ['乙'], object: attack }, '心结');
+  assert.match(row, /心结<\/span>[\s\S]*乙以为[\s\S]*&lt;img/);
+  assert.doesNotMatch(row, /<img/);
+});
+
 test('quick RPG edits round-trip multiline values and separators without rewriting locks or hidden fields', async t => {
   const { c, ui, container } = await sceneFixture(t);
   applyExtractionBatch(c.ledger, { rpgPatch: {
@@ -1133,4 +1153,58 @@ test('drawer archive failure only updates status when a workbench draft has open
   await pending;
   assert.match(ui.statusMessage, /offline/);
   assert.equal(draft.value, '未保存');
+});
+
+test('legacy and expanded rescan confirmations cover only affected private dialogue, before sending', async t => {
+  const chat = Array.from({ length: 6 }, (_, i) => ({ mes: `楼${i}`, is_system: i !== 3 }));
+  chat[1].tt_memory_hidden = true;
+  chat[4].role = 'tool';
+  const ledger = createEmptyLedger();
+  applyExtractionBatch(ledger, { episodes: [{ summary: '过去', startTurn: 1, endTurn: 2 }] }, { startTurn: 0, endTurn: 2 });
+  let sent = 0, accepted = false;
+  const run = async opts => { opts.checkHidden?.(3, 5); sent++; return { totalEpisodes: 1 }; };
+  const { container, click } = toolsFixture({ ledger, chatEpoch: 1, getCurrentTurnIndex: () => 5,
+    getChatArray: () => chat, runLegacyBackfill: run, rescanTurnRange: run }, true);
+  const previous = globalThis.window;
+  const prompts = [];
+  globalThis.window = { confirm: msg => { prompts.push(msg); return accepted; } };
+  t.after(() => { if (previous === undefined) delete globalThis.window; else globalThis.window = previous; });
+  assert.doesNotMatch(container.innerHTML, /id="ttm-bf-include-hidden"[^>]*checked/);
+  container.querySelector('#ttm-bf-include-hidden').checked = true;
+  await click('#ttm-bf-start');
+  assert.match(prompts[0], /#4–#6.*1 个隐藏.*手动 \/hide.*后勤模型/);
+  container.querySelector('#ttm-bf-range-start').value = '3';
+  container.querySelector('#ttm-bf-range-end').value = '3';
+  await click('#ttm-bf-rescan-range');
+  assert.match(prompts[1], /#1–#3.*2 个隐藏/);
+  assert.equal(sent, 0);
+  accepted = true;
+  await click('#ttm-bf-start');
+  assert.equal(sent, 1);
+  chat[5].is_system = false;
+  await click('#ttm-bf-start');
+  assert.equal(prompts.length, 3);
+  assert.equal(sent, 2);
+});
+
+test('manual scene and portrait edits do not expose unchanged hidden fields or tags', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  applyExtractionBatch(c.ledger, { scene: { timeAndPlace: '旧址', atmosphere: '旧气氛' },
+    dossiers: [{ name: '张三', core: '旧身份', summary: '旧近况', tags: ['旧标签'] }],
+  }, { startTurn: 0, endTurn: 1 });
+  ui.renderSceneTab(container);
+  container.querySelector('#ttm-sc-timeplace').value = '手填地点';
+  container.querySelector('#ttm-sc-atmo').value = '旧气氛';
+  await container.querySelector('#ttm-save-scene').listeners.click();
+  container.querySelectorAll = () => [];
+  ui.renderGraphInspector(container, 1, ['张三']);
+  container.querySelector('.ttm-dos-edit-box').remove = () => {};
+  container.querySelector('#ttm-dos-core').value = '旧身份';
+  container.querySelector('#ttm-dos-sum').value = '手填近况';
+  container.querySelector('#ttm-dos-tags').value = '旧标签, 手填标签';
+  await container.querySelector('#ttm-dos-save').listeners.click();
+  const state = visibleModelState(normalizeLedger(c.chatHandle.store.saved), [{ is_system: true }, { is_system: true }]);
+  assert.equal(state.scene.timeAndPlace, '手填地点');
+  assert.equal(state.scene.atmosphere, undefined);
+  assert.deepEqual(state.dossiers.张三, { name: '张三', core: '', summary: '手填近况', tags: ['手填标签'] });
 });

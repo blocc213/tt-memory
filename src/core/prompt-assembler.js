@@ -4,15 +4,19 @@
 
 import {
   OWNED_HIDE_FLAG,
+  factAudience,
   hasUnloadedFloorInRange,
   isEpisodeManuallyHidden,
   isFactVisible,
   isSystemArtifactMessage,
   isUserManuallyHidden,
+  memoryPrivacy,
+  publicFact,
   visibleModelState,
 } from './hide-manager.js';
 import {
   getActiveFactsAtTurn,
+  getEffectiveHookStatus,
   normalizePredicate,
   perspectiveKey,
   perspectiveLabel,
@@ -101,12 +105,13 @@ function formatAuthorityBlock(entries) {
   return lines.length ? `${header}\n${lines.join('\n')}` : '';
 }
 
-export function formatSceneBlock(scene, maxTokens = 360) {
+export function formatSceneBlock(scene, maxTokens = 360, clock = null) {
   if (!scene || maxTokens <= 0) return '';
   const header = '【当前现场备忘】';
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
   if (bodyBudget <= 1) return '';
   const lines = [];
+  if (clock && clock.lastDelta !== 'unknown') lines.push(`- 剧情时间：${clock.label}`);
   if (scene.timeAndPlace) {
     lines.push(`- 时空现场：${scene.timeAndPlace}${scene.atmosphere ? `（${scene.atmosphere}）` : ''}`);
   }
@@ -224,6 +229,8 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   userName = '',
   recalledFactIds = [],
   excludeFactIds = null,
+  modelState = visibleModelState(ledger, chat, currentTurn),
+  allowed = factAudience(ledger, chat, currentTurn, userName, modelState.scene),
 } = {}) {
   if (maxTokens <= 0) return '';
   const header = '【人物印象与既定事实】';
@@ -233,14 +240,15 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
     ? excludeFactIds
     : new Set(Array.isArray(excludeFactIds) ? excludeFactIds : []);
   const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter((f) => (
-    !excludedFacts.has(f.id) && isFactVisible(f, chat)
+    !excludedFacts.has(f.id) && isFactVisible(f, chat, ledger, currentTurn) && allowed(f)
   ));
-  if (activeFacts.length === 0 && Object.keys(ledger.dossiers || {}).length === 0) return '';
+  const { scene, dossiers } = modelState;
+  if (activeFacts.length === 0 && Object.keys(dossiers).length === 0) return '';
 
   const focusSet = new Set(
     (focusEntities || []).map((e) => resolveCanonicalName(ledger.aliases, e)).filter(Boolean),
   );
-  for (const p of ledger.scene?.presentRoster || []) {
+  for (const p of scene.presentRoster || []) {
     if (p?.name) focusSet.add(resolveCanonicalName(ledger.aliases, p.name));
   }
   const recalledRank = new Map();
@@ -269,13 +277,11 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   const addedDossiers = new Set();
   for (const name of focusSet) {
     if (userCanon && name === userCanon) continue;
-    const d = Object.hasOwn(ledger.dossiers || {}, name) ? ledger.dossiers[name] : null;
+    const d = Object.hasOwn(dossiers, name) ? dossiers[name] : null;
     const dosText = d
       ? (d.core && d.summary && d.core !== d.summary ? `${d.core}；近况：${d.summary}` : (d.core || d.summary))
       : '';
     if (d && dosText && !addedDossiers.has(name)) {
-      if (Number.isInteger(d.updatedAtTurn) && d.updatedAtTurn > currentTurn) continue;
-      if (chat && Number.isInteger(d.updatedAtTurn) && isUserManuallyHidden(chat[d.updatedAtTurn])) continue;
       addedDossiers.add(name);
       const tagText = d.tags?.length ? ` [${d.tags.join('/')}]` : '';
       dossierLines.push(`- ${name}${tagText}：${dosText}`);
@@ -286,7 +292,7 @@ export function formatRelationsAndFactsBlock(ledger, focusEntities, currentTurn,
   const prevByRelKey = new Map();
   for (const h of ledger.facts || []) {
     if (!h?.isRelation || !h.target || h.validFromTurn > currentTurn) continue;
-    if (!isFactVisible(h, chat)) continue;
+    if (!isFactVisible(h, chat, ledger, currentTurn) || !allowed(h)) continue;
     const hs = resolveCanonicalName(ledger.aliases, h.subject);
     const ht = resolveCanonicalName(ledger.aliases, h.target);
     const hp = normalizePredicate(h.predicate, ht, ledger.aliases);
@@ -347,7 +353,7 @@ function formatSingleEpisodeLine(ep) {
   const quotePart = Array.isArray(ep.quotes) && ep.quotes.length > 0
     ? ` 原话：「${ep.quotes.join('」 / 「')}」`
     : '';
-  const hookPart = ep.hook && !ep.hookResolved ? ` [未完伏笔：${ep.hook}]` : '';
+  const hookPart = !ep.trigger && getEffectiveHookStatus(ep) === 'open' ? ` [未完伏笔：${ep.hook}]` : '';
   return `- (${turnLabel}) ${pinMark}${ep.title ? `《${ep.title}》：` : ''}${ep.summary}${quotePart}${hookPart}`;
 }
 
@@ -367,7 +373,7 @@ function formatEpisodesWithReservation({
   maxTokens = 1300,
 }) {
   if (maxTokens <= 0) return { block: '', emittedEpisodes: [] };
-  const header = '【相关往事与原话记忆】';
+  const header = '【相关往事与原话记忆】' + (maxTokens >= 100 ? '\n往事与原话用于影响语气、潜台词与微动作，勿机械背诵或反复复述。' : '');
   const bodyBudget = maxTokens - estimateTokens(header) - 1;
   if (bodyBudget <= 1) return { block: '', emittedEpisodes: [] };
 
@@ -631,11 +637,14 @@ export function assembleStablePrefix({
   const upperBound = Number.isFinite(maxTurn)
     ? (watermark >= 0 ? Math.min(watermark, maxTurn) : maxTurn)
     : watermark;
-  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: upperBound, excludeUnloaded: true });
+  const { safeText, safeEpisode } = memoryPrivacy(ledger);
+  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: upperBound, excludeUnloaded: true })
+    .filter(ch => safeText(`${ch.title}\n${ch.synopsis}\n${[...(ch.turningPoints || []), ...ch.openThreads].map(t => t.text).join('\n')}`));
 
   const pinnedEpisodes = (ledger.episodes || [])
     .filter((ep) => (
       ep?.pinned
+      && safeEpisode(ep)
       && (upperBound < 0 || (ep.endTurn ?? ep.startTurn) <= upperBound)
       && !(chat && isEpisodeManuallyHidden(ep, chat))
       && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
@@ -645,9 +654,10 @@ export function assembleStablePrefix({
   const pinnedFacts = (ledger.facts || [])
     .filter((f) => (
       f?.pinned
+      && publicFact(f)
       && f.validUntilTurn === null
       && (upperBound < 0 || f.validFromTurn <= upperBound)
-      && isFactVisible(f, chat)
+      && isFactVisible(f, chat, ledger, upperBound)
     ))
     .sort((a, b) => (a.validFromTurn - b.validFromTurn) || String(a.id).localeCompare(String(b.id)));
 
@@ -704,11 +714,11 @@ export function assembleStablePrefix({
   const emittedPinnedFactIds = [];
   const remForPins = Math.max(0, bodyBudget - usedTokens);
   if ((pinnedEpisodes.length > 0 || pinnedFacts.length > 0) && remForPins >= 24) {
-    const pinHeader = `【置顶核心记忆】${pinnedFacts.some(f => perspectiveLabel(f)) ? PERSPECTIVE_RULE : ''}`;
+    const pinHeader = '【置顶核心记忆】';
     const pinCap = remForPins - estimateTokens(pinHeader) - 1;
     const pinEntries = [];
     for (const f of pinnedFacts) {
-      const subj = perspectiveLabel(f) + resolveCanonicalName(ledger.aliases, f.subject);
+      const subj = resolveCanonicalName(ledger.aliases, f.subject);
       const tgt = f.target ? resolveCanonicalName(ledger.aliases, f.target) : '';
       const line = (f.isRelation && tgt)
         ? `- 📌 ${subj} → ${tgt}（${normalizePredicate(f.predicate, tgt, ledger.aliases)}）：${f.object}`
@@ -770,6 +780,7 @@ export function assembleMemoryInjection({
   ledger,
   recalledEpisodes = [],
   participantHooks = [],
+  triggeredHooks = [],
   recalledRawChunks = [],
   recalledFactIds = [],
   stablePinnedEpisodeIds = [],
@@ -793,9 +804,15 @@ export function assembleMemoryInjection({
   const epBaseBudget = scaled(rawBudget.episodes, 1300);
   const rawBaseBudget = scaled(rawBudget.rawChunks, 420);
 
-  const { authority, rpg } = visibleModelState(ledger, chat, currentTurn);
+  const modelState = visibleModelState(ledger, chat, currentTurn);
+  const { authority, rpg, scene } = modelState;
+  const allowed = factAudience(ledger, chat, currentTurn, userName, scene);
+  const { safeText, safeChunk, safeEpisode, safeHook } = memoryPrivacy(ledger, allowed, chat);
+  if (scene.immediateHooks) scene.immediateHooks = scene.immediateHooks.filter(safeHook);
   const authorityBlock = formatAuthorityBlock(authority);
-  const sceneBlock = formatSceneBlock(ledger.scene, sceneBudget);
+  const clock = ledger.storyClock;
+  const sceneBlock = formatSceneBlock(scene, sceneBudget, clock?.updatedAtTurn <= currentTurn
+    && (!chat || (chat[clock.updatedAtTurn] && !isUserManuallyHidden(chat[clock.updatedAtTurn]))) ? clock : null);
   // Key mode separation: switching back to 'story' hides RPG tracker without deleting ledger.rpg!
   const rpgBlock = ledger.mode === 'rpg'
     ? formatRpgBlock(rpg, rpgBudget, { recentQueryText })
@@ -806,19 +823,28 @@ export function assembleMemoryInjection({
     currentTurn,
     relBudget,
     chat,
-    { userName, recalledFactIds, excludeFactIds: stablePinnedFactIds },
+    { userName, recalledFactIds, excludeFactIds: stablePinnedFactIds, modelState, allowed },
   );
 
   // Unidirectional surplus flow: unused stable prefix surplus -> episodes -> rawChunks (capped so total stays bounded)
   const stableSurplus = Math.min(Math.max(0, Number(stableSurplusTokens) || 0), Math.round(epBaseBudget * 0.35));
   const epBudget = epBaseBudget > 0 ? epBaseBudget + stableSurplus : 0;
 
+  const triggerHeader = '【伏笔触发提醒（条件已满足，可自然呼应，勿生硬播报）】';
+  const hits = triggeredHooks.filter(ep => ep.trigger && getEffectiveHookStatus(ep) === 'open' && ep.endTurn <= currentTurn
+    && !isEpisodeManuallyHidden(ep, chat) && !hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn) && safeEpisode(ep));
+  const triggerLines = fitLinesWithinBudget(hits.map(ep => `- #${ep.startTurn + 1}：${ep.hook}`),
+    Math.min(320, epBudget) - estimateTokens(triggerHeader) - 2).lines;
+  const triggerBlock = triggerLines.length ? [triggerHeader, ...triggerLines].join('\n') : '';
+  const emittedHooks = hits.slice(0, triggerLines.length);
   const excludedEpIds = new Set(Array.isArray(stablePinnedEpisodeIds) ? stablePinnedEpisodeIds : []);
+  for (const ep of emittedHooks) excludedEpIds.add(ep.id);
   const available = (ep) => ep
     && !excludedEpIds.has(ep.id)
     && (ep.endTurn ?? ep.startTurn) <= currentTurn
     && !(chat && isEpisodeManuallyHidden(ep, chat))
-    && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn));
+    && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
+    && safeEpisode(ep);
 
   // Priority pool: participant-keyed open promises + recalled episodes (protected by budget reservation!)
   const priorityMap = new Map();
@@ -832,7 +858,7 @@ export function assembleMemoryInjection({
   // Background continuity pool: user-pinned episodes (not already in stable block) + D4 current-chapter seam
   const pinSeamMap = new Map();
   for (const ep of ledger.episodes || []) {
-    if (available(ep) && ep.pinned && !priorityMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
+    if (ep.pinned && available(ep) && !priorityMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
   }
   for (const ep of (stableText ? selectCurrentChapterSeamEpisodes(ledger, chat, currentTurn, 6) : selectRecentHiddenSeamEpisodes(ledger, chat, currentTurn, 2))) {
     if (available(ep) && !priorityMap.has(ep.id) && !pinSeamMap.has(ep.id)) pinSeamMap.set(ep.id, ep);
@@ -842,15 +868,15 @@ export function assembleMemoryInjection({
     priorityEpisodes: Array.from(priorityMap.values()),
     pinnedAndSeamEpisodes: Array.from(pinSeamMap.values()),
     currentTurn,
-    maxTokens: epBudget,
+    maxTokens: epBudget - (triggerBlock ? estimateTokens(triggerBlock) + 2 : 0),
   });
-  const episodesBlock = episodesFormatted.block;
+  const episodesBlock = [triggerBlock, episodesFormatted.block].filter(Boolean).join('\n\n');
   const epUsed = episodesBlock ? estimateTokens(episodesBlock) : 0;
   const epSurplus = epBudget > 0 ? Math.min(Math.max(0, epBudget - epUsed), Math.round(rawBaseBudget * 0.5)) : 0;
   const rawBudgetEffective = rawBaseBudget > 0 ? rawBaseBudget + epSurplus : 0;
 
   const rawChunkFormatted = settings.enableRawChunkFallback !== false
-    ? formatRawChunksBlock(recalledRawChunks, currentTurn, rawBudgetEffective, {
+    ? formatRawChunksBlock(recalledRawChunks.filter(c => c?.text && safeChunk(c)), currentTurn, rawBudgetEffective, {
       chat,
       emittedEpisodesText: stableText ? `${stableText}\n${episodesBlock}` : episodesBlock,
       maxChunks: 3,
@@ -859,7 +885,12 @@ export function assembleMemoryInjection({
   const rawChunksBlock = rawChunkFormatted.block;
 
   // Escape `{{` so ST macro substitution (e.g. {{setvar::...}} / {{random}}) never executes inside recalled RP text
-  const blocks = [authorityBlock, sceneBlock, rpgBlock, relationsBlock, episodesBlock, rawChunksBlock]
+  const clean = block => block.split('\n').filter(safeText).join('\n');
+  const sections = {
+    authority: clean(authorityBlock), scene: clean(sceneBlock), rpg: clean(rpgBlock),
+    relations: clean(relationsBlock), episodes: episodesBlock, rawChunks: rawChunksBlock,
+  };
+  const blocks = Object.values(sections)
     .filter(Boolean)
     .map((b) => b.replace(/<\/?memory_context>/gi, '').replace(/\{\{/g, '{\u200b{'));
   if (blocks.length === 0) return { text: '', tokens: 0, sections: {}, emittedEpisodes: [], emittedRawChunks: [] };
@@ -868,15 +899,9 @@ export function assembleMemoryInjection({
   return {
     text,
     tokens: estimateTokens(text),
-    emittedEpisodes: episodesFormatted.emittedEpisodes,
+    emittedEpisodes: [...emittedHooks, ...episodesFormatted.emittedEpisodes],
+    triggeredHookIds: emittedHooks.map(ep => ep.id),
     emittedRawChunks: rawChunkFormatted.emittedChunks,
-    sections: {
-      authority: authorityBlock,
-      scene: sceneBlock,
-      rpg: rpgBlock,
-      relations: relationsBlock,
-      episodes: episodesBlock,
-      rawChunks: rawChunksBlock,
-    },
+    sections,
   };
 }

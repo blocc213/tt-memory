@@ -5,11 +5,14 @@ import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLite
 import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { buildManualHideFingerprint, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, isUserManuallyHidden } from '../core/hide-manager.js';
+import { buildManualHideFingerprint, factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
+import { turnContentHash } from '../host/tt-host.js';
 import {
   getActiveFactsAtTurn,
+  getEffectiveHookStatus,
   getEffectiveKeepVisible,
+  normalizeTrigger,
   resolveCanonicalName,
 } from '../core/state.js';
 
@@ -150,7 +153,11 @@ function getCachedEpisodeIndex(ledger) {
   const episodeEntityDf = new Map();
   const episodeTokenDf = new Map();
   const episodeTokensByTurn = new Map();
+  const references = new Map();
   for (const ep of episodes) {
+    const quotes = (ep.quotes || []).map(q => referenceText(q.replace(/^[^:：]{1,32}[:：]/, ''))).filter(Boolean);
+    const fragments = [ep.title, ...(ep.summary || '').split(/[，。！？；,.!?;\n]/)].map(referenceText).filter(s => s.length >= 6);
+    references.set(ep.id, [...quotes, ...fragments]);
     const epToks = tokenizeForRecall(
       `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.concepts || []).join(' ')} ${ep.hook || ''}`,
     );
@@ -180,7 +187,7 @@ function getCachedEpisodeIndex(ledger) {
     }
   }
 
-  const value = { episodeTokensMap, episodeEntityDf, episodeTokenDf, episodeTokensByTurn };
+  const value = { episodeTokensMap, episodeEntityDf, episodeTokenDf, episodeTokensByTurn, references };
   EPISODE_INDEX_CACHE.set(ledger, { epSnaps, aliasEntries, value });
   return value;
 }
@@ -273,7 +280,9 @@ export function findMatchedEntitiesInText(text, candidatesMap) {
 /**
  * Builds recall query signals from recent 3 eligible turns + current scene roster & aliases.
  */
-export function buildRecallQuery(chat, ledger, currentTurn) {
+export function buildRecallQuery(chat, ledger, currentTurn, userName = '', model = visibleModelState(ledger, chat, currentTurn),
+  allowed = factAudience(ledger, chat, currentTurn, userName, model.scene), privacy = memoryPrivacy(ledger, allowed)) {
+  const { safeEpisode, safeText, safeTurn } = privacy;
   const recentMessages = [];
   const hi = Math.min((chat?.length ?? 0) - 1, currentTurn);
   // Scan 3 recent eligible turns normally; expand to 5 turns automatically when latest message contains anaphora ("那件事/上次/老地方")
@@ -282,7 +291,7 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     const msg = chat[i];
     if (!msg || !isEligibleForMemory(msg, { includeHidden: false })) continue;
     const cleaned = cleanSourceMessageText(msg.mes);
-    if (!cleaned) continue;
+    if (!cleaned || !safeTurn(i) || !safeText(cleaned)) continue;
     if (recentMessages.length === 0 && ANAPHORA_RE.test(cleaned)) {
       desiredCount = 5;
     }
@@ -294,9 +303,12 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   const hasAnaphora = ANAPHORA_RE.test(latestTurnText);
   const earlierRecentText = recentMessages.slice(0, -1).map((m) => m.text).join('\n');
   const focusEntities = new Set();
+  const { scene, dossiers } = model;
+  const rosterNameTokens = new Set();
 
   // 1. Present scene characters provide continuity even when dialogue uses pronouns ("她/那把伞")
-  for (const p of ledger.scene?.presentRoster || []) {
+  for (const p of scene.presentRoster || []) {
+    for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
     if (p?.name) focusEntities.add(resolveCanonicalName(ledger.aliases, p.name));
   }
 
@@ -305,17 +317,17 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
   for (const [alias, canon] of Object.entries(ledger.aliases || {})) {
     if (alias) surfaceToCanon.set(alias, resolveCanonicalName(ledger.aliases, canon));
   }
-  for (const name of Object.keys(ledger.dossiers || {})) {
+  for (const name of Object.keys(dossiers)) {
     if (name && !surfaceToCanon.has(name)) surfaceToCanon.set(name, resolveCanonicalName(ledger.aliases, name));
   }
   for (const ep of ledger.episodes || []) {
-    if (chat && isEpisodeManuallyHidden(ep, chat)) continue;
+    if (isEpisodeManuallyHidden(ep, chat) || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn) || !safeEpisode(ep)) continue;
     for (const ent of ep.entities || []) {
       if (ent && !surfaceToCanon.has(ent)) surfaceToCanon.set(ent, resolveCanonicalName(ledger.aliases, ent));
     }
   }
   for (const f of ledger.facts || []) {
-    if (!isFactVisible(f, chat)) continue;
+    if (!isFactVisible(f, chat, ledger, currentTurn) || !allowed(f)) continue;
     if (f?.subject && !surfaceToCanon.has(f.subject)) surfaceToCanon.set(f.subject, resolveCanonicalName(ledger.aliases, f.subject));
     if (f?.target && !surfaceToCanon.has(f.target)) surfaceToCanon.set(f.target, resolveCanonicalName(ledger.aliases, f.target));
   }
@@ -324,7 +336,8 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     focusEntities.add(canon);
   }
 
-  const entityList = Array.from(focusEntities).filter(Boolean);
+  const entityList = Array.from(focusEntities).filter(name => name && safeText(name));
+  const hooks = (scene.immediateHooks || []).filter(privacy.safeHook);
   // Keep latest turn + active roster + hooks at the front so 600-char DB/embed/rerank queries never drown in T-2/T-1 boilerplate.
   // Pull earlier turn text into focusedQueryText ONLY when the latest message is very short (<25 chars)
   // OR contains anaphora ("那件事/上次/老地方") WITHOUT naming an explicit entity in the latest message!
@@ -333,13 +346,13 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     latestTurnText.slice(-500),
     needEarlierContext ? earlierRecentText.slice(-260) : '',
     entityList.join(' '),
-    ...(ledger.scene?.immediateHooks || []),
+    ...hooks,
   ].filter(Boolean).join(' ');
 
   const augmentedQueryText = [
     latestTurnText.slice(-450),
     entityList.join(' '),
-    ...(ledger.scene?.immediateHooks || []),
+    ...hooks,
     earlierRecentText.slice(-260),
   ].filter(Boolean).join(' ');
 
@@ -351,15 +364,103 @@ export function buildRecallQuery(chat, ledger, currentTurn) {
     hasAnaphora,
     hasDirectEntityInLatest: latestMatchedEntities.size > 0,
     focusEntities: entityList,
+    rosterNameTokens,
     latestTurnTokens: new Set(tokenizeForRecall(latestTurnText)),
     dialogueTokens: new Set(tokenizeForRecall(rawQueryText)),
     queryTokens: new Set(tokenizeForRecall(augmentedQueryText)),
   };
 }
 
+function referenceText(text) {
+  return String(text || '').replace(/[\s\p{P}]/gu, '');
+}
+
+function citationWeights(chat, currentTurn, index) {
+  const replies = [];
+  for (let turn = Math.min(currentTurn, (chat?.length ?? 0) - 1); turn >= Math.max(0, currentTurn - 25); turn--) {
+    const m = chat[turn];
+    if (!isEligibleForMemory(m) || m.is_system || m.is_user || m.role === 'user') continue;
+    replies.push({ turn, text: referenceText(cleanSourceMessageText(m.mes)) });
+  }
+  const weights = new Map();
+  return ep => {
+    if (weights.has(ep)) return weights.get(ep);
+    const end = ep.endTurn ?? ep.startTurn;
+    let weight = ep.importance === 'milestone' && currentTurn - end > 25 ? 1.12 : 1;
+    const refs = index.references.get(ep.id);
+    for (const reply of replies) {
+      if (reply.turn <= end) break;
+      if (refs?.some(s => reply.text.includes(s))) {
+        weight = currentTurn - reply.turn <= 12 ? 0.45 : 0.72;
+        break;
+      }
+    }
+    weights.set(ep, weight);
+    return weight;
+  };
+}
+
+function atLocation(timeAndPlace, target) {
+  if (typeof timeAndPlace !== 'string' || /前往|途中|在途|路上|赶往|尚未|还没|未到|未抵达|即将|准备|计划|离开|不在/.test(timeAndPlace)) return false;
+  const place = timeAndPlace.split(/[·｜|，,；;：:]/).at(-1).trim();
+  return place === target || place.replace(/^(?:已(?:经)?)?(?:抵达|到达|进入|身处|位于|在)\s*/, '') === target;
+}
+
+// Read only sourced roster changes. An empty initial scene is not evidence of a departure.
+function hasReturned(ledger, ep, target, chat, currentTurn, canon) {
+  let absent = false;
+  let before = ledger.scene.sources?.presentRoster?.[1];
+  if (!Number.isInteger(before) || before <= (ep.trigger.firedAtTurn ?? ep.endTurn) || before > currentTurn) return false;
+  for (let i = ledger.undoLog.length - 1; i >= 0; i--) {
+    const scene = ledger.undoLog[i].snapshot.scene;
+    const range = scene.sources?.presentRoster;
+    if (!Array.isArray(range) || range[1] >= before) continue;
+    before = range[1];
+    if (hasUnloadedFloorInRange(chat, ...range) || isEpisodeManuallyHidden({ startTurn: range[0], endTurn: before }, chat)) return false;
+    if (scene.presentRoster.some(p => canon(p.name) === target)) {
+      if (absent) return true;
+      if (before <= ep.trigger.firedAtTurn) return false;
+    } else {
+      if (before < ep.endTurn) return false;
+      absent = true;
+    }
+  }
+  return false;
+}
+
+// Dialogue (including recentText), facts and rumors are never evidence of a state transition.
+export function evaluateHookTriggers(ledger, {
+  chat, currentTurn, userName = '玩家', visibleState = visibleModelState(ledger, chat, currentTurn),
+  safeEpisode = memoryPrivacy(ledger, factAudience(ledger, chat, currentTurn, userName, visibleState.scene)).safeEpisode,
+}) {
+  const canon = name => resolveCanonicalName(ledger.aliases, name);
+  const { authority = [], scene, rpg } = visibleState;
+  const activeRpg = ledger.mode === 'rpg' ? rpg : null;
+  return ledger.episodes.filter(ep => {
+    if (!ep.trigger || getEffectiveHookStatus(ep) !== 'open' || ep.endTurn > currentTurn || !safeEpisode(ep)
+      || (chat && (!chat.length || isEpisodeManuallyHidden(ep, chat) || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)))) return false;
+    const t = normalizeTrigger(ep.trigger, true);
+    if (!t || (t.firedAtTurn <= currentTurn && currentTurn - t.firedAtTurn < 30)) return false;
+    if (t.type === 'location_enter') return atLocation(scene?.timeAndPlace, t.target);
+    if (t.type === 'entity_return') return currentTurn - ep.endTurn >= 10
+      && scene.presentRoster?.some(p => canon(p.name) === canon(t.target))
+      && hasReturned(ledger, ep, canon(t.target), chat, currentTurn, canon);
+    const subject = canon(t.subject);
+    const player = !subject || subject === canon('玩家') || subject === canon(userName);
+    if (t.type === 'item_gain') return activeRpg?.inventory?.some(item => item.name === t.target && Number(item.qty) > 0
+      && (!subject || (player && (!item.owner || canon(item.owner) === canon(userName) || item.owner === '玩家')) || canon(item.owner) === subject));
+    const matches = v => v != null && String(v).trim() === String(t.value);
+    if (player) return authority.some(e => e.key === t.key && matches(e.value))
+      || [activeRpg?.stats, activeRpg?.resources].some(fields => fields && Object.hasOwn(fields, t.key) && matches(fields[t.key]));
+    const field = ({ 境界: 'realm', 状态: 'status', 好感: 'affinity', 称号: 'title' })[t.key] || t.key;
+    return ['realm', 'status', 'affinity', 'title'].includes(field)
+      && activeRpg?.companions?.some(c => canon(c.name) === subject && matches(c[field]));
+  });
+}
+
 function canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) {
   if (!ep || (ep.endTurn ?? ep.startTurn) > currentTurn) return false;
-  if (chat && isEpisodeManuallyHidden(ep, chat)) return false;
+  if (chat && (isEpisodeManuallyHidden(ep, chat) || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))) return false;
   const isHiddenFloor = Boolean(chat?.[ep.startTurn]?.is_system);
   return isHiddenFloor || ep.pinned || Boolean(ep.hook && !ep.hookResolved) || ep.startTurn < visibleStartTurn;
 }
@@ -373,6 +474,8 @@ function selectParticipantOpenHooks(ledger, queryInfo, {
   visibleStartTurn,
   chat = null,
   epIndex = null,
+  weight,
+  safeEpisode,
   limit = 2,
 } = {}) {
   const focusEntities = queryInfo?.focusEntities || [];
@@ -385,8 +488,8 @@ function selectParticipantOpenHooks(ledger, queryInfo, {
 
   const scored = [];
   for (const ep of episodes) {
-    if (!ep.hook || ep.hookResolved) continue;
-    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) continue;
+    if (ep.trigger || getEffectiveHookStatus(ep) !== 'open') continue;
+    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) || !safeEpisode(ep)) continue;
     let bestEntityIdf = 0;
     let matchedSpecific = false;
     let matchedAny = false;
@@ -415,7 +518,7 @@ function selectParticipantOpenHooks(ledger, queryInfo, {
     if (!matchedSpecific && lexicalOverlap === 0) continue;
     const dormantFactor = ep.dormant ? 0.45 : 1.0;
     const score = (bestEntityIdf * 2.0 + lexicalOverlap * 1.4 + (ep.importance === 'milestone' ? 0.5 : 0)) * dormantFactor;
-    scored.push({ ep, score });
+    scored.push({ ep, score: score * weight(ep) });
   }
   return scored
     .sort((a, b) => (b.score - a.score) || (a.ep.startTurn - b.ep.startTurn))
@@ -433,8 +536,10 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
   chat = null,
   topK = 8,
   epIndex = null,
+  safeEpisode = memoryPrivacy(ledger, factAudience(ledger, chat, currentTurn, '', visibleModelState(ledger, chat, currentTurn).scene)).safeEpisode,
+  weight = citationWeights(chat, currentTurn, epIndex || getCachedEpisodeIndex(ledger)),
 }) {
-  const candidates = (ledger.episodes || []).filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
+  const candidates = (ledger.episodes || []).filter(ep => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) && safeEpisode(ep));
 
   if (candidates.length === 0) return [];
 
@@ -510,7 +615,7 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
       score += (weightedHits / Math.sqrt(epTokens.length + 6)) * 4.2;
     }
     // Only boost open hooks on specific entity or low-DF dialogue overlap (never generic high-DF banter)
-    if (ep.hook && !ep.hookResolved && !ep.dormant && (hasSpecificFocusEntity || specificDialogueHits > 0)) {
+    if (!ep.trigger && getEffectiveHookStatus(ep) === 'open' && !ep.dormant && (hasSpecificFocusEntity || specificDialogueHits > 0)) {
       score += 0.9;
     }
     if (ep.importance === 'milestone') score += 0.75;
@@ -553,7 +658,7 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
       score += seedConceptWeights.get(`ent:${canon}`) || 0;
     }
     if (seedCausalTargets.has(ep.id)) score += 1.8;
-    return { ep, score };
+    return { ep, score: score * weight(ep), base: score };
   });
 
   return finalScored
@@ -561,7 +666,7 @@ export function scoreEpisodesLocally(ledger, queryInfo, {
     .sort((a, b) => b.score - a.score)
     .slice(0, topK)
     .map((x) => {
-      LAST_LOCAL_SCORE_MAP.set(x.ep, x.score);
+      LAST_LOCAL_SCORE_MAP.set(x.ep, x.base);
       return x.ep;
     });
 }
@@ -582,11 +687,12 @@ async function runExperimentalAnaphoraRewrite({
   settings,
   deadline,
   initialManualHideFp = null,
+  privacy,
   llmFn = callLogisticsLlm,
 }) {
   if (!settings?.experimentalQueryRewrite) return [];
   if (!queryInfo?.hasAnaphora || queryInfo.hasDirectEntityInLatest) return [];
-  const topLocalScore = localHits.length > 0 ? (Number(LAST_LOCAL_SCORE_MAP.get(localHits[0])) || 0) : 0;
+  const topLocalScore = Math.max(0, ...localHits.map(ep => LAST_LOCAL_SCORE_MAP.get(ep) || 0));
   if (localHits.length > 0 && topLocalScore >= 2.2) return [];
   const remMs = deadline - Date.now();
   if (remMs < 2500) return [];
@@ -600,21 +706,9 @@ async function runExperimentalAnaphoraRewrite({
   }
 
   // Request-side privacy guard: only include entities with visible, loaded dossier sources & safe chapters!
-  const entityWhitelist = Object.entries(ledger.dossiers || {})
-    .filter(([, d]) => {
-      if (!d) return false;
-      if (Number.isInteger(d.updatedAtTurn)) {
-        if (d.updatedAtTurn > currentTurn) return false;
-        if (Array.isArray(chat) && chat.length > 0 && d.updatedAtTurn < chat.length) {
-          const m = chat[d.updatedAtTurn];
-          if (!m || isUserManuallyHidden(m)) return false;
-        }
-      }
-      return true;
-    })
-    .map(([name]) => name)
-    .slice(-40);
-  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: currentTurn, excludeUnloaded: true }).slice(-30);
+  const entityWhitelist = Object.keys(visibleModelState(ledger, chat, currentTurn).dossiers).filter(privacy.safeText).slice(-40);
+  const safeChapters = getEffectiveChapters(ledger, chat, { maxTurn: currentTurn, excludeUnloaded: true })
+    .filter(ch => privacy.safeText(ch.title)).slice(-30);
   if (entityWhitelist.length === 0 && safeChapters.length === 0) return [];
 
   REWRITE_COOLDOWN_MAP.set(ledger, currentTurn);
@@ -653,7 +747,7 @@ async function runExperimentalAnaphoraRewrite({
 
     const scored = [];
     for (const ep of ledger.episodes || []) {
-      if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) continue;
+      if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) || !privacy.safeEpisode(ep)) continue;
       let w = pickedChapterEpIds.has(ep.id) ? 1.5 : 0;
       for (const e of ep.entities || []) {
         if (pickedEntities.has(resolveCanonicalName(ledger.aliases, e))) w += 1.2;
@@ -695,10 +789,7 @@ export function scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, {
   if (rawTokens.size === 0) return [];
   const latestTokens = queryInfo.latestTurnTokens || rawTokens;
 
-  const rosterNameTokens = new Set();
-  for (const p of ledger.scene?.presentRoster || []) {
-    for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
-  }
+  const rosterNameTokens = queryInfo.rosterNameTokens || new Set();
   const specificQueryTokens = new Set([...rawTokens].filter((t) => !rosterNameTokens.has(t)));
   if (specificQueryTokens.size === 0) return [];
 
@@ -850,8 +941,10 @@ export function scoreFactsLocally(ledger, queryInfo, {
   currentTurn,
   chat = null,
   topK = 8,
+  userName = '',
+  allowed = factAudience(ledger, chat, currentTurn, userName, visibleModelState(ledger, chat, currentTurn).scene),
 } = {}) {
-  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter(f => isFactVisible(f, chat));
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter(f => isFactVisible(f, chat, ledger, currentTurn) && allowed(f));
   if (activeFacts.length === 0) return [];
   const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
   const latestToks = queryInfo.latestTurnTokens || dialogueToks;
@@ -931,13 +1024,19 @@ export async function recallRelevantEpisodes({
   const enableRawChunks = settings.enableRawChunkFallback !== false && maxRawChunks > 0;
   const rawCandidateLimit = rerankEnabled ? Math.max(8, maxRawChunks * 3) : Math.max(6, maxRawChunks * 2);
 
-  const queryInfo = buildRecallQuery(chat, ledger, currentTurn);
+  const model = visibleModelState(ledger, chat, currentTurn);
+  const allowed = factAudience(ledger, chat, currentTurn, userName, model.scene);
+  const privacy = memoryPrivacy(ledger, allowed, chat);
+  const queryInfo = buildRecallQuery(chat, ledger, currentTurn, userName, model, allowed, privacy);
   const epIndex = getCachedEpisodeIndex(ledger);
+  const weight = citationWeights(chat, currentTurn, epIndex);
   const participantHooks = selectParticipantOpenHooks(ledger, queryInfo, {
     currentTurn,
     visibleStartTurn,
     chat,
     epIndex,
+    weight,
+    safeEpisode: privacy.safeEpisode,
     limit: 2,
   });
 
@@ -947,6 +1046,8 @@ export async function recallRelevantEpisodes({
     chat,
     topK: candidateLimit,
     epIndex,
+    weight,
+    safeEpisode: privacy.safeEpisode,
   });
 
   const manualHideFp = buildManualHideFingerprint(chat, currentTurn);
@@ -957,7 +1058,8 @@ export async function recallRelevantEpisodes({
       manualHideFp,
     })
     : { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
-  const eligibleChunks = archiveIndex.chunks.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
+  const eligibleChunks = archiveIndex.chunks.filter(c => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat)
+    && privacy.safeChunk(c));
   const chunkByKey = new Map(eligibleChunks.map((c) => [c.key, c]));
   const localChunkHits = enableRawChunks
     ? scoreRawChunksLocally(eligibleChunks, ledger, queryInfo, {
@@ -973,10 +1075,12 @@ export async function recallRelevantEpisodes({
 
   const localFactHits = scoreFactsLocally(ledger, queryInfo, {
     currentTurn,
+    allowed,
     chat,
     topK: 8,
   });
 
+  let dbInvalid = false;
   let dbEpisodeIds = [];
   let dbChunkKeys = [];
   let dbFactIds = [];
@@ -1058,6 +1162,8 @@ export async function recallRelevantEpisodes({
           );
         }
         const settled = await raceWithTimeout(Promise.allSettled(queries), dbTimeout, 'TriviumDB 检索超时');
+        dbInvalid = settled.length > 0 && settled.every(({ status, reason }) => status === 'rejected'
+          && (reason?.status === 404 || /\b404\b|\bnot open(?:ed)?\b/i.test(String(reason?.message ?? reason))));
         for (const item of settled) {
           if (item.status !== 'fulfilled') continue;
           const r = item.value;
@@ -1079,7 +1185,7 @@ export async function recallRelevantEpisodes({
   // Fuse DB fact hits + local fact relevance hits via RRF, strictly re-validating against live active facts & manual hide
   const activeFactById = new Map(
     getActiveFactsAtTurn(ledger, currentTurn)
-      .filter(f => isFactVisible(f, chat))
+      .filter(f => isFactVisible(f, chat, ledger, currentTurn) && allowed(f))
       .map((f) => [f.id, f]),
   );
   const factRrfScores = new Map();
@@ -1103,7 +1209,7 @@ export async function recallRelevantEpisodes({
 
   dbEpisodeIds.forEach((id, rank) => {
     const ep = epById.get(id);
-    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)) return;
+    if (!canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) || !privacy.safeEpisode(ep)) return;
     rrfScores.set(id, (rrfScores.get(id) || 0) + 1.15 / (K + rank + 1));
   });
 
@@ -1122,11 +1228,16 @@ export async function recallRelevantEpisodes({
     settings,
     deadline,
     initialManualHideFp: manualHideFp,
+    privacy,
   });
   rewriteHits.forEach((ep, rank) => {
     rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 0.8 / (K + rank + 1));
   });
 
+  // Local-only order already includes citation weight. Fusion otherwise discards the magnitude.
+  if (dbEpisodeIds.length || rewriteHits.length) {
+    for (const [id, score] of rrfScores) rrfScores.set(id, score * weight(epById.get(id)));
+  }
   const rrfCandidates = Array.from(rrfScores.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, candidateLimit)
@@ -1136,10 +1247,7 @@ export async function recallRelevantEpisodes({
   // Two-gate filter for pure DB-only raw chunks:
   // Gate 1 (Pre-Rerank): DB-only chunks without local hit require THIS chunk to have specific low-DF token overlap or real L1 vector!
   const localChunkKeySet = new Set(localChunkHits.map((c) => c.key));
-  const rosterNameTokens = new Set();
-  for (const p of ledger.scene?.presentRoster || []) {
-    for (const tok of tokenizeForRecall(p?.name || '')) rosterNameTokens.add(tok);
-  }
+  const { rosterNameTokens } = queryInfo;
   const latestSpecificTokens = new Set(
     [...(queryInfo.dialogueTokens || [])].filter((t) => !rosterNameTokens.has(t)),
   );
@@ -1203,7 +1311,7 @@ export async function recallRelevantEpisodes({
         ep.title ? `《${ep.title}》` : '',
         ep.summary,
         ...(ep.quotes || []).map((q) => `「${q}」`),
-        ep.hook && !ep.hookResolved ? `伏笔：${ep.hook}` : '',
+        !ep.trigger && getEffectiveHookStatus(ep) === 'open' ? `伏笔：${ep.hook}` : '',
       ].filter(Boolean).join(' '),
     })),
     ...rrfChunkCandidates.map((c) => ({
@@ -1237,10 +1345,8 @@ export async function recallRelevantEpisodes({
         // Unified focused reranker query leads with latest turn + active roster/hooks so T-2/T-1 boilerplate cannot dilute current-turn props
         const rerankQuery = (queryInfo.focusedQueryText || queryInfo.latestTurnText || queryInfo.rawQueryText).slice(0, 600);
         const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
-        const hasLiveChunks = liveCombined.some((x) => x.type === 'chunk');
-        const requestTopN = hasLiveChunks
-          ? liveCombined.length
-          : Math.min(liveCombined.length, desiredTop);
+        const needPool = liveCombined.some(x => x.type === 'chunk' || weight(x.item) !== 1);
+        const requestTopN = needPool ? liveCombined.length : Math.min(liveCombined.length, desiredTop);
 
         const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
           ...effectiveRerankApi,
@@ -1260,6 +1366,7 @@ export async function recallRelevantEpisodes({
 
         finalEpisodes = valid
           .filter((r) => liveCombined[r.index].type === 'episode' && r.score >= minScore)
+          .sort((a, b) => b.score * weight(liveCombined[b.index].item) - a.score * weight(liveCombined[a.index].item))
           .slice(0, desiredTop)
           .map((r) => liveCombined[r.index].item);
 
@@ -1300,23 +1407,35 @@ export async function recallRelevantEpisodes({
   }
 
   // Re-validate against live chat in case manual-hide flags changed while awaiting async DB/Reranker
-  const liveParticipantHooks = participantHooks.filter((ep) => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat));
-  const seenEpIds = new Set(liveParticipantHooks.map((ep) => ep.id));
+  const liveState = buildManualHideFingerprint(chat, currentTurn) === manualHideFp ? model : visibleModelState(ledger, chat, currentTurn);
+  const liveAllowed = liveState === model ? allowed : factAudience(ledger, chat, currentTurn, userName, liveState.scene);
+  const live = liveState === model ? privacy : memoryPrivacy(ledger, liveAllowed, chat);
+  const triggeredHooks = evaluateHookTriggers(ledger, { chat, currentTurn, userName, visibleState: liveState, safeEpisode: live.safeEpisode });
+  const liveEpisode = ep => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) && live.safeEpisode(ep);
+  const liveParticipantHooks = participantHooks.filter(liveEpisode);
+  const priority = [...triggeredHooks, ...liveParticipantHooks];
+  const seenEpIds = new Set(priority.map(ep => ep.id));
   finalEpisodes = [
-    ...liveParticipantHooks,
-    ...finalEpisodes.filter((ep) => !seenEpIds.has(ep.id) && canRecallEpisode(ep, currentTurn, visibleStartTurn, chat)),
+    ...priority,
+    ...finalEpisodes.filter(ep => !seenEpIds.has(ep.id) && liveEpisode(ep)),
   ].slice(0, topK);
-  rankedChunkPool = rankedChunkPool.filter((c) => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat));
+  rankedChunkPool = rankedChunkPool.filter(c => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat)
+    && live.safeChunk(c));
   const finalRawChunks = rankedChunkPool.slice(0, maxRawChunks);
   rerankReport.keptEpisodes = finalEpisodes.length;
   rerankReport.keptChunks = finalRawChunks.length;
 
   return {
+    dbInvalid,
     episodes: finalEpisodes,
     participantHooks: liveParticipantHooks,
+    triggeredHooks,
     rawChunks: finalRawChunks,
     rawChunkPool: rankedChunkPool,
-    recalledFactIds,
+    recalledFactIds: recalledFactIds.filter(id => {
+      const f = activeFactById.get(id);
+      return isFactVisible(f, chat, ledger, currentTurn) && liveAllowed(f);
+    }),
     rerankReport,
     focusEntities: queryInfo.focusEntities,
     recentQueryText: queryInfo.rawQueryText,
@@ -1358,7 +1477,8 @@ export function computeInjectionDepth(chat, ledger, settings) {
  * and last-injection diagnostics for the Workbench UI preview tab.
  */
 export class RecallCoordinator {
-  constructor() {
+  constructor(onInvalidDb = null) {
+    this.onInvalidDb = onInvalidDb;
     this.inflightPrefetch = null;
     this.lastCommit = null; // { signature, text, tokens, depth, episodes, focusEntities, timestamp }
     this.lastPreview = null;
@@ -1366,7 +1486,7 @@ export class RecallCoordinator {
     this.requestId = 0;
   }
 
-  buildTurnSignature(stableId, currentTurn, ledger, settings = null, chat = null) {
+  buildTurnSignature(stableId, currentTurn, ledger, settings = null, chat = null, userName = '') {
     const rawFlag = settings?.enableRawChunkFallback !== false ? 'raw1' : 'raw0';
     const rrFlag = settings?.rerankApi?.enabled && settings?.rerankApi?.model
       ? `rr:${settings.rerankApi.model}`
@@ -1376,9 +1496,15 @@ export class RecallCoordinator {
     const chList = Array.isArray(ledger?.chapters) ? ledger.chapters : [];
     const chFlag = `ch:${chList.length}:${chList.at(-1)?.sourceFp || ''}:${chList.at(-1)?.status || ''}`;
     const mhFlag = `mh:${buildManualHideFingerprint(chat, currentTurn)}`;
+    const window = [];
+    for (let i = Math.max(0, currentTurn - 25); i <= currentTurn && i < chat?.length; i++) {
+      const msg = chat[i];
+      window.push(msg && !msg.is_system && isEligibleForMemory(msg) ? turnContentHash(msg) : '');
+    }
+    const audience = JSON.stringify([userName, chat?.[currentTurn]?.name, ledger.scene?.presentRoster, window]);
     // A checkpoint-free swipe can keep the same watermark but has no trusted scene, aliases or RPG state.
     const checkpoint = ledger.undoLog?.at(-1)?.endTurn ?? ledger.sparseCheckpoints?.at(-1)?.endTurn ?? -1;
-    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${checkpoint}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}`;
+    return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${checkpoint}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}::${audience}`;
   }
 
   invalidate() {
@@ -1390,8 +1516,8 @@ export class RecallCoordinator {
   }
 
   startPrefetch(params) {
-    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings, params.chat);
-    if (this.lastCommit?.signature === sig || this.inflightPrefetch?.signature === sig) return;
+    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings, params.chat, params.userName);
+    if ((this.lastCommit?.signature === sig && !this.lastCommit.dbInvalid) || this.inflightPrefetch?.signature === sig) return;
     const pending = { signature: sig, promise: null };
     pending.promise = this.executeRecall(params)
       .catch((err) => {
@@ -1421,20 +1547,7 @@ export class RecallCoordinator {
     const revision = this.revision;
     const requestId = isPreview ? this.requestId : ++this.requestId;
     const startedAt = Date.now();
-    const startSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat);
-
-    const recalled = await recallRelevantEpisodes({
-      db,
-      ledger,
-      chat,
-      currentTurn,
-      settings,
-      userName: userName || '玩家',
-      charName: charName || '角色',
-      onStage,
-      deadlineMs,
-    });
-
+    const startSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat, userName);
     let effectiveUserName = userName;
     if (!effectiveUserName && Array.isArray(chat)) {
       for (let i = Math.min(chat.length - 1, currentTurn); i >= 0; i--) {
@@ -1444,6 +1557,19 @@ export class RecallCoordinator {
         }
       }
     }
+
+    const recalled = await recallRelevantEpisodes({
+      db,
+      ledger,
+      chat,
+      currentTurn,
+      settings,
+      userName: effectiveUserName || '玩家',
+      charName: charName || '角色',
+      onStage,
+      deadlineMs,
+    });
+    if (recalled.dbInvalid) this.onInvalidDb?.(db);
 
     const stable = useStableChannel
       ? assembleStablePrefix({ ledger, settings, chat, maxTurn: currentTurn })
@@ -1456,6 +1582,7 @@ export class RecallCoordinator {
       ledger,
       recalledEpisodes: recalled.episodes,
       participantHooks: recalled.participantHooks || [],
+      triggeredHooks: recalled.triggeredHooks,
       recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,
       recalledFactIds: recalled.recalledFactIds || [],
       stablePinnedEpisodeIds: stable.pinnedEpisodeIds,
@@ -1475,6 +1602,7 @@ export class RecallCoordinator {
     const depth = computeInjectionDepth(chat, ledger, settings);
     const result = {
       signature: startSig,
+      dbInvalid: recalled.dbInvalid,
       text: assembled.text,
       tokens: assembled.tokens,
       stableText: stable.text,
@@ -1487,6 +1615,7 @@ export class RecallCoordinator {
       },
       depth,
       episodes: emittedEpisodes,
+      triggeredHookIds: assembled.triggeredHookIds || [],
       rawChunks: emittedRawChunks,
       rerankReport: recalled.rerankReport
         ? { ...recalled.rerankReport, keptEpisodes: emittedEpisodes.length, keptChunks: emittedRawChunks.length }
@@ -1520,11 +1649,11 @@ export class RecallCoordinator {
       ...params,
       useStableChannel: Boolean(setStablePromptFn || params.useStableChannel),
     };
-    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
+    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
     const revision = this.revision;
 
     let result = null;
-    if (this.lastCommit?.signature === sig) {
+    if (this.lastCommit?.signature === sig && !this.lastCommit.dbInvalid) {
       result = this.lastCommit;
     } else if (this.inflightPrefetch?.signature === sig) {
       result = await this.inflightPrefetch.promise;
@@ -1536,7 +1665,7 @@ export class RecallCoordinator {
       if (!this.lastCommit) clearBoth();
       return null;
     }
-    const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
+    const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
     if (result && result.signature !== postSig) {
       this.startPrefetch(effectiveParams);
       result = await this.inflightPrefetch?.promise;
@@ -1544,7 +1673,7 @@ export class RecallCoordinator {
         if (!this.lastCommit) clearBoth();
         return null;
       }
-      const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat);
+      const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
       if (result && result.signature !== finalSig) {
         clearBoth();
         return null;

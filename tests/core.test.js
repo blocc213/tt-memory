@@ -18,6 +18,8 @@ import {
   undoConsolidationRun,
 } from '../src/core/state.js';
 import { applyConsolidationProposals, buildConsolidationCandidates } from '../src/core/consolidation.js';
+import { splitTextIntoChunks } from '../src/core/chunker.js';
+import { buildRecallQuery } from '../src/recall/recall-engine.js';
 import { buildExtractionMessages } from '../src/ai/extractor.js';
 import {
   OWNED_HIDE_FLAG,
@@ -26,6 +28,7 @@ import {
   reconcileAutoHide,
   releaseAllManagedHideFlags,
   restoreAllAutoHidden,
+  visibleModelState,
 } from '../src/core/hide-manager.js';
 import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
 import { assembleMemoryInjection, assembleStablePrefix, estimateTokens, formatEpisodesBlock } from '../src/core/prompt-assembler.js';
@@ -938,8 +941,8 @@ test('perspectives isolate implicit and explicit supersession, consolidation, hi
   assert.doesNotMatch(prompt.text, /曾：/);
   secret.pinned = true;
   const stable = assembleStablePrefix({ ledger: loaded });
-  assert.match(stable.text, /\[秘辛·仅沈清秋知晓\]/);
-  assert.match(stable.text, /不知情的角色不得知道秘辛/);
+  assert.doesNotMatch(stable.text, /暗中相助/);
+  assert.deepEqual(stable.pinnedFactIds, []);
 });
 
 test('legacy text quantities survive reload, both checkpoint types and delta until explicitly replaced', () => {
@@ -1081,5 +1084,46 @@ test('tail replay keeps a pinned secret successor without reopening its public p
   rollbackLedgerToTurn(ledger, 0, { preservePinned: true });
   applyExtractionBatch(ledger, { facts: [] }, { startTurn: 1, endTurn: 1 });
   assert.deepEqual(getActiveFactsAtTurn(ledger, 1), [successor]);
-  assert.deepEqual(assembleStablePrefix({ ledger }).pinnedFactIds, [successor.id]);
+  assert.deepEqual(assembleStablePrefix({ ledger }).pinnedFactIds, []);
+  assert.match(assembleMemoryInjection({ ledger, currentTurn: 1, settings: DEFAULT_GLOBAL_SETTINGS }).text, /秘辛·仅乙知晓/);
+});
+
+test('L1 hard cuts move only at a surrogate pair and always make progress', () => {
+  const prefix = '甲'.repeat(219);
+  assert.deepEqual(splitTextIntoChunks(`${prefix}乙丙`), [`${prefix}乙`, '丙']);
+  assert.deepEqual(splitTextIntoChunks(`${prefix}𠮷丙`), [prefix, '𠮷丙']);
+  assert.deepEqual(splitTextIntoChunks('𠮷\u{1f600}甲', 1), ['𠮷', '\u{1f600}', '甲']);
+  assert.deepEqual(splitTextIntoChunks('甲乙。丙丁！尾', 6), ['甲乙。', '丙丁！ 尾']);
+});
+
+test('scene and mixed-age dossier fields follow their own source through reload, hide and rollback', () => {
+  const ledger = createEmptyLedger();
+  const chat = Array.from({ length: 5 }, () => ({ mes: '继续' }));
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '密室', atmosphere: '寒冷', presentRoster: [{ name: '神秘来客' }], immediateHooks: ['暗号'] },
+    dossiers: [{ name: '小青', core: '旧身份', summary: '旧近况', tags: ['旧标签'] }, { name: '神秘来客', summary: '隐士' }],
+  }, { startTurn: 0, endTurn: 2 });
+  applyExtractionBatch(ledger, {
+    scene: { timeAndPlace: '客栈', immediateHooks: ['暗号'] },
+    dossiers: [{ name: '小青', summary: '新近况', tags: ['旧标签', '新标签'] }],
+  }, { startTurn: 3, endTurn: 3 });
+  const saved = normalizeLedger(structuredClone(ledger));
+  for (const source of [null, { mes: '私密', is_system: true }]) {
+    chat[1] = source;
+    const state = visibleModelState(saved, chat, 4);
+    assert.equal(state.dossiers.神秘来客, undefined);
+    assert.deepEqual(state.dossiers.小青.tags, ['新标签']);
+    const injection = assembleMemoryInjection({ ledger: saved, chat, currentTurn: 4, focusEntities: ['小青'], settings: DEFAULT_GLOBAL_SETTINGS });
+    const messages = buildExtractionMessages(saved, [{ turn: 4, msg: chat[4] }], { chat, startTurn: 4, endTurn: 4 });
+    const query = buildRecallQuery(chat, saved, 4);
+    assert.match(injection.text, /新近况/);
+    assert.match(injection.text, /新标签/);
+    assert.match(messages[1].content, /客栈/);
+    assert.doesNotMatch([injection.text, messages[1].content, query.focusedQueryText, query.augmentedQueryText].join('\n'), /旧身份|旧标签|神秘来客|暗号|寒冷/);
+  }
+  rollbackLedgerToTurn(saved, 2);
+  assert.equal(visibleModelState(saved, chat).scene.timeAndPlace, undefined);
+  chat[1].tt_memory_hidden = true;
+  assert.equal(visibleModelState(saved, chat).scene.timeAndPlace, '密室');
+  assert.match(buildRecallQuery(chat, saved, 4).focusedQueryText, /神秘来客.*暗号/);
 });

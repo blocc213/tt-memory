@@ -1,10 +1,11 @@
 // Incremental O(1)-window memory extractor, resilient JSON parser & legacy chat backfill runner.
 
-import { hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, visibleModelState } from '../core/hide-manager.js';
+import { factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
 import {
   applyExtractionBatch,
   cleanName,
   getActiveFactsAtTurn,
+  isStoryDelta,
   perspectiveLabel,
   resolveCanonicalName,
 } from '../core/state.js';
@@ -96,7 +97,7 @@ function splitSource(raw, isRpg) {
   return { body: cleanSourceMessageText(prose), status: result };
 }
 
-function extractionTurn({ turn, msg }, isRpg, userName = '玩家', charName = '角色') {
+export function extractionTurn({ turn, msg }, isRpg, userName = '玩家', charName = '角色') {
   return {
     turn, speaker: msg.is_user ? userName : (msg.name || charName),
     ...splitSource(msg.mes, isRpg),
@@ -215,7 +216,7 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
   }
   const arrayKeys = ['aliases', 'authority', 'dossiers', 'facts', 'episodes', 'resolvedHooks'];
   const knownKeys = ['scene', 'rpgPatch', ...arrayKeys];
-  if (!knownKeys.some((k) => Object.hasOwn(parsed, k))) {
+  if (!knownKeys.some((k) => Object.hasOwn(parsed, k)) && !isStoryDelta(parsed.storyTimeDelta)) {
     throw new Error('后勤模型返回的 JSON 缺少约定记忆字段');
   }
   for (const arrKey of arrayKeys) {
@@ -250,6 +251,7 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
     : [];
 
   return {
+    ...(isStoryDelta(parsed.storyTimeDelta) ? { storyTimeDelta: parsed.storyTimeDelta } : {}),
     scene: parsed.scene && typeof parsed.scene === 'object' && !Array.isArray(parsed.scene) ? parsed.scene : null,
     aliases: Array.isArray(parsed.aliases) ? parsed.aliases : [],
     authority: Array.isArray(parsed.authority) ? parsed.authority : [],
@@ -318,7 +320,8 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
   const sliceText = floors.reverse().join('\n\n');
 
   // Collect known entities & split into slice-mentioned vs scene-present so returning NPCs are never drowned out
-  const knownNames = new Set(Object.keys(ledger.dossiers || {}));
+  const { authority, rpg, scene, dossiers } = visibleModelState(ledger, chat, startTurn);
+  const knownNames = new Set(Object.keys(dossiers));
   const mentionedNames = new Set();
   const presentNames = new Set();
   for (const [alias, canon] of Object.entries(ledger.aliases || {})) {
@@ -327,7 +330,7 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
       mentionedNames.add(resolveCanonicalName(ledger.aliases, canon));
     }
   }
-  for (const p of ledger.scene?.presentRoster || []) {
+  for (const p of scene.presentRoster || []) {
     if (p?.name) {
       const c = resolveCanonicalName(ledger.aliases, p.name);
       knownNames.add(c);
@@ -341,7 +344,8 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
 
   // Permission to extract a hidden slice does not extend to unrelated L2 references.
   const filterHiddenRefs = Array.isArray(chat);
-  const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter(f => isFactVisible(f, chat));
+  const allowed = factAudience(ledger, chat, startTurn, userName, scene);
+  const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter(f => isFactVisible(f, chat, ledger, startTurn) && allowed(f));
   // Entity-grouped reference facts: up to 6 entity groups × 4 most recent facts per entity (with [factId])
   // Mentioned entities come first (rarer/specific before protagonists) so returning NPCs never lose their facts.
   const factsByEntity = new Map();
@@ -392,8 +396,11 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
   // Prioritize unresolved hooks matching active slice participants while enforcing a strict 20-hook ceiling.
   // Within relevantHooks, prefer hooks matching rarer (non-omnipresent) participants so returning NPCs never drown in protagonist hooks.
   const MAX_OPEN_HOOKS = 20;
+  const { safeEpisode, safeHook } = memoryPrivacy(ledger, allowed);
+  if (scene.immediateHooks) scene.immediateHooks = scene.immediateHooks.filter(safeHook);
   const allOpenHooks = (ledger.episodes || []).filter((ep) => (
     ep.hook && !ep.hookResolved && ep.hookStatus !== 'abandoned' && ep.startTurn < startTurn
+    && safeEpisode(ep)
     && (!filterHiddenRefs || (!isEpisodeManuallyHidden(ep, chat) && !hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)))
   ));
   const entFreq = new Map();
@@ -485,7 +492,6 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
     }
     return serialized;
   };
-  const { authority, rpg } = visibleModelState(ledger, chat, startTurn);
   const rpgContext = (isRpg && !isMidRangeRepair)
     ? `\n<当前RPG状态面板>\n${formatCompactRpg(rpg)}\n${!rpg.initialized && cardBrief ? `角色卡初始设定参考：${cardBrief.slice(0, 800)}` : ''}\n</当前RPG状态面板>`
     : '';
@@ -521,7 +527,7 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
 
   const sceneLine = isMidRangeRepair
     ? '当前现场快照：（历史区间重扫模式，忽略最新现场）'
-    : `当前现场快照：${JSON.stringify(ledger.scene).slice(0, 1600)}`;
+    : `当前现场快照：${JSON.stringify(scene).slice(0, 1600)}`;
 
   const userPrompt = `<已知参考上下文>
 主角固定标准名：${userName} | 主要角色固定标准名：${charName}
@@ -569,6 +575,8 @@ ${sliceText}
   "resolvedHooks": []${rpgSchemaInstruction}
 }
 可选数组项格式（仅在原文有明确依据时填入）：
+- 顶层可选 storyTimeDelta：仅按本批实际流逝估算 "same_scene" | "hours" | "days" | "months" | "years" | "unknown"，不累计回忆、预计或对白中的时间。
+- 仅当 hook 有明确兑现条件时在同一事件附 trigger，否则省略：{"type":"state_enter","key":"境界","value":"金丹","subject":"玩家"}、{"type":"location_enter","target":"地点"}、{"type":"entity_return","target":"标准人名"}、{"type":"item_gain","target":"物品名"}。状态和物品可选 subject（玩家或队友名）。讨论、猜测与传闻不算状态变化；非公开内容仅记在带视角的 facts，不抄入其他字段。
 - aliases 项: { "alias": "原文逐字出现的专有身份代号(非昵称/调侃/固定主角名)", "canonical": "对应标准真名" }
 - authority 项: { "key": "已有未锁定键", "value": "明确变化后的值" }
 - dossiers 项: { "name": "非主角的标准人名", "summary": "基于原文的一句话处境更新", "tags": ["身份标签"] }
@@ -658,7 +666,6 @@ export async function extractRangeIntoLedger({
   const cleanedSliceText = slice.map(item => item.body).join('\n');
   const protectedNames = [userName, charName].map(cleanName).filter(Boolean);
   const protectedSet = new Set(protectedNames);
-  const existingCanonicals = new Set(Object.keys(ledger.dossiers || {}));
 
   const refreshMessages = () => {
     if (!verifyStillCurrent() || slice.some(({ turn }) => !isEligibleForMemory(chat[turn], { includeHidden }))) {
@@ -710,6 +717,7 @@ export async function extractRangeIntoLedger({
 
     // Ground aliases strictly against cleaned source text & block inverting userName/charName/known canonicals
     if (Array.isArray(parsed.aliases)) {
+      const existingCanonicals = new Set(Object.keys(visibleModelState(ledger, chat, startTurn).dossiers));
       parsed.aliases = parsed.aliases.filter((pair) => {
         const alias = cleanName(pair?.alias);
         const canonical = cleanName(pair?.canonical);

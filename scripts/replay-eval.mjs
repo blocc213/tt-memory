@@ -1,7 +1,5 @@
 #!/usr/bin/env node
-// Deterministic 0-cost offline replay evaluator for TT-Memory v2.0.
-// Benchmarks 600-floor long-chat probes: reunion, promise/dormant, state evolution, banter cleanliness,
-// anaphora + chapter routing, stable prefix byte-identical cache hit rate (>=97%), and 0-reembed v1.2.4 upgrade!
+// Deterministic offline replay probes for long-chat recall, isolation and upgrade safety.
 
 import assert from 'node:assert/strict';
 import {
@@ -13,7 +11,7 @@ import {
 import { syncLocalChapters } from '../src/core/chapters.js';
 import { applyConsolidationProposals } from '../src/core/consolidation.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../src/core/prompt-assembler.js';
-import { recallRelevantEpisodes } from '../src/recall/recall-engine.js';
+import { RecallCoordinator, recallRelevantEpisodes } from '../src/recall/recall-engine.js';
 
 function build600FloorFixture() {
   const ledger = createEmptyLedger('story');
@@ -230,6 +228,43 @@ async function runReplayEval() {
   const stabilityRate = (identicalCount / 20) * 100;
   const p6Ok = stabilityRate >= 97 && baseStable.tokens > 0;
   record('Stable Prefix / byte-identical across 20 dialogue turns', p6Ok, `identical=${stabilityRate.toFixed(1)}% (${identicalCount}/20); tokens=${baseStable.tokens}`);
+
+  const archive = createEmptyLedger('rpg');
+  const longChat = Array.from({ length: 1801 }, () => ({ mes: '烛光摇曳。', is_user: true }));
+  const coordinator = new RecallCoordinator();
+  const preview = () => coordinator.executeRecall({ ledger: archive, chat: longChat, currentTurn: 1800,
+    settings: DEFAULT_GLOBAL_SETTINGS, useStableChannel: true, isPreview: true });
+  applyExtractionBatch(archive, { episodes: [{ summary: '师父留下封缄。', hook: '启封山河图',
+    trigger: { type: 'state_enter', key: '境界', value: '金丹' } }],
+    facts: [{ subject: '师父', predicate: '秘密', object: '秘库藏在枯井底', knownBy: ['守阁人'], epistemic: 'secret', pinned: true }],
+    scene: { presentRoster: [{ name: '师父' }] }, rpgPatch: { stats: { 境界: '筑基' } } }, { startTurn: 0, endTurn: 0 });
+  longChat[1800].mes = '口头讨论突破金丹。';
+  const talk = await preview();
+  longChat[1800].mes = '我站起身。';
+  applyExtractionBatch(archive, { rpgPatch: { stats: { 境界: '金丹' } } }, { startTurn: 1799, endTurn: 1799 });
+  const actual = await preview();
+  record('Trigger / 1800-floor state change without keywords', !talk.text.includes('启封山河图')
+    && /伏笔触发提醒[^\n]*\n- #1：启封山河图/.test(actual.text), `talk=${talk.triggeredHookIds.length}; actual=${actual.triggeredHookIds.length}`);
+  archive.scene.presentRoster.push({ name: '守阁人' });
+  const present = await preview();
+  const secret = archive.facts[0].object;
+  const leaks = [actual.text, actual.stableText, present.stableText].filter(s => s.includes(secret)).length;
+  record('Isolation / absent NPC secret excluded even when pinned', !leaks && present.text.includes(secret), `leaks=${leaks}; present=${present.text.includes(secret)}`);
+
+  const past = createEmptyLedger();
+  const dialogue = Array.from({ length: 60 }, () => ({ mes: '微风拂面。', is_user: true }));
+  dialogue[0] = { name: '船夫', mes: '潮落再来看灯。' };
+  dialogue[59].mes = '白鹿渡口的旧事？';
+  applyExtractionBatch(past, { episodes: [
+    { title: '旧约', summary: '白鹿渡口相约', importance: 'milestone', quotes: ['船夫：潮落再来看灯。'] },
+    { title: '新约', summary: '白鹿渡口相约' },
+  ] }, { startTurn: 0, endTurn: 0, sourceTurns: [{ turn: 0, speaker: '船夫', body: dialogue[0].mes }] });
+  const firstTitle = async () => (await recallRelevantEpisodes({ ledger: past, chat: dialogue, currentTurn: 59,
+    topK: 1, settings: DEFAULT_GLOBAL_SETTINGS })).episodes[0]?.title;
+  const original = await firstTitle();
+  dialogue[54] = { mes: '她又说：“潮落再来看灯。”', is_user: false };
+  const cooled = await firstTitle();
+  record('Cooldown / recent assistant quote yields to fresh memory', original === '旧约' && cooled === '新约', `${original} -> ${cooled}`);
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\nReplay Eval Summary: ${results.length - failed.length}/${results.length} PASS`);

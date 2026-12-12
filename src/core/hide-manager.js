@@ -2,6 +2,8 @@
 // and strictly avoids touching user-manually-hidden (`is_system: true` without our flag) floors,
 // unless explicitly adopted during a user-initiated legacy backfill.
 
+import { dossierSources, resolveCanonicalName } from './state.js';
+
 export const OWNED_HIDE_FLAG = 'tt_memory_hidden';
 export const ADOPTED_HIDE_FLAG = 'tt_memory_adopted';
 export const USER_VISIBLE_FLAG = 'tt_memory_user_visible';
@@ -120,10 +122,6 @@ export function isEpisodeManuallyHidden(ep, chat) {
   return false;
 }
 
-/**
- * Returns true if any non-artifact dialogue floor in a fact's originating batch [sourceStartTurn..validFromTurn]
- * is manually hidden by the user (falls back to validFromTurn for legacy facts without sourceStartTurn).
- */
 export function isFactManuallyHidden(fact, chat) {
   if (!fact || !Array.isArray(chat)) return false;
   const end = Number.isInteger(fact.validFromTurn) ? fact.validFromTurn : -1;
@@ -135,9 +133,74 @@ export function isFactManuallyHidden(fact, chat) {
   return false;
 }
 
-export function isFactVisible(fact, chat) {
-  return !isFactManuallyHidden(fact, chat)
-    && !hasUnloadedFloorInRange(chat, fact.sourceStartTurn ?? fact.validFromTurn, fact.validFromTurn);
+// Keep unloaded sources distinct from hidden ones: paid nodes survive partial history loads.
+export function factVisibility(fact, chat, ledger, turn = Infinity) {
+  if (isFactManuallyHidden(fact, chat)) return 'hidden';
+  if (fact.predicate === '心结') {
+    const ep = fact.sourceEpisodeId && ledger?.episodes.find(e => e.id === fact.sourceEpisodeId);
+    if (!ep || ep.endTurn > turn || isEpisodeManuallyHidden(ep, chat)) return 'hidden';
+    if (chat?.length === 0 || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)) return 'unloaded';
+  }
+  return hasUnloadedFloorInRange(chat, fact.sourceStartTurn ?? fact.validFromTurn, fact.validFromTurn) ? 'unloaded' : 'visible';
+}
+
+export function isFactVisible(fact, chat, ledger, turn) {
+  return factVisibility(fact, chat, ledger, turn) === 'visible';
+}
+
+// Focus includes names mentioned in passing; only the visible roster and actual speaker grant access.
+export function factAudience(ledger, chat, turn, userName, scene) {
+  const canon = name => resolveCanonicalName(ledger.aliases, name);
+  const present = new Set((scene.presentRoster || []).map(p => canon(p.name)).filter(Boolean));
+  const missingRoster = !scene.presentRoster && Boolean(ledger.scene?.sources?.presentRoster || ledger.scene?.presentRoster?.length);
+  const sender = chat?.[turn];
+  const speakers = new Set([canon('玩家'), canon(userName)]);
+  if (isEligibleForMemory(sender) && !sender.is_system) speakers.add(canon(sender.name));
+  return f => {
+    if (f.predicate === '心结') return present.has(canon(f.knownBy?.[0] || f.subject)) && isFactVisible(f, chat, ledger, turn);
+    if (!['secret', 'belief'].includes(f.epistemic)) return true;
+    if (!missingRoster && (!present.size || !f.knownBy?.length)) return true;
+    return Boolean(f.knownBy?.some(name => present.has(canon(name)) || speakers.has(canon(name))));
+  };
+}
+
+export function publicFact(f) {
+  return (!f.epistemic || f.epistemic === 'fact') && !f.knownBy?.length && f.predicate !== '心结';
+}
+
+// Check unabridged sources, not snippets generated from them. A batch can also contain unrelated public events.
+export function memoryPrivacy(ledger, allowed = publicFact, chat = null) {
+  const restricted = (ledger.facts || []).filter(f => !allowed(f));
+  const overlaps = (f, start, end) => start <= f.validFromTurn && end >= (f.sourceStartTurn ?? f.validFromTurn);
+  const safeTurn = turn => !restricted.some(f => overlaps(f, turn, turn));
+  const related = (f, text, sameSource) => {
+    if (!f.object) return false;
+    if (text.includes(f.object)) return true;
+    // Abbreviated hooks may retain only a name from the source, or a longer phrase copied elsewhere.
+    const width = sameSource ? 2 : 4;
+    for (let i = width; i <= f.object.length; i++) {
+      if (text.includes(f.object.slice(i - width, i))) return true;
+    }
+    return false;
+  };
+  const safeText = text => !restricted.some(f => related(f, text, false));
+  const safeChunk = c => !restricted.length || (safeTurn(c.turn) && safeText(c.text)
+    && safeText(c.speaker || '') && safeText(chat?.[c.turn]?.mes || ''));
+  const safeEpisode = ep => {
+    if (!restricted.length) return true;
+    const text = [ep.title, ep.summary, ep.hook, ...(ep.quotes || []), ...(ep.concepts || []), ...(ep.entities || [])].join('\n');
+    const canon = name => resolveCanonicalName(ledger.aliases, name);
+    return !restricted.some(f => {
+      if (f.sourceEpisodeId && f.sourceEpisodeId === ep.id) return true;
+      // Same-batch facts have no event ID. Link by participant even when the summary paraphrases the fact.
+      if (ep.startTurn >= (f.sourceStartTurn ?? f.validFromTurn) && ep.endTurn <= f.validFromTurn
+        && ep.entities?.some(name => canon(name) === canon(f.subject) || (f.target && canon(name) === canon(f.target)))) return true;
+      return related(f, text, overlaps(f, ep.startTurn, ep.endTurn ?? ep.startTurn));
+    });
+  };
+  const range = ledger.scene?.sources?.immediateHooks;
+  const safeHook = hook => !restricted.some(f => related(f, hook, Array.isArray(range) && overlaps(f, ...range)));
+  return { safeText, safeTurn, safeChunk, safeEpisode, safeHook };
 }
 
 export function buildManualHideFingerprint(chat, currentTurn = Infinity) {
@@ -156,8 +219,21 @@ export function visibleModelState(ledger, chat, turn = Infinity) {
     && !hasUnloadedFloorInRange(chat, start, end) && !isEpisodeManuallyHidden({ startTurn: start, endTurn: end }, chat))));
   const authority = (ledger.authority || []).filter(e => visible(e.sourceStartTurn ?? e.sourceTurn, e.sourceTurn));
   const rpg = { ...ledger.rpg };
-  if (ledger.mode !== 'rpg') return { authority, rpg };
   const allowed = range => !Array.isArray(range) || visible(...range);
+  const { sources: sceneSources, ...scene } = ledger.scene || {};
+  for (const [key, range] of Object.entries(sceneSources || {})) {
+    if (range === 'unknown' || !allowed(range)) delete scene[key];
+  }
+  const dossiers = {};
+  for (const [name, d] of Object.entries(ledger.dossiers || {})) {
+    const sources = dossierSources(d);
+    const core = allowed(sources.core) ? d.core : '';
+    const summary = allowed(sources.summary) ? d.summary : '';
+    const tags = (d.tags || []).filter(tag => allowed(sources[`tag:${tag}`]));
+    if (!core && !summary && !tags.length && !allowed(sources.name)) continue;
+    dossiers[name] = { name, core, summary, tags };
+  }
+  if (ledger.mode !== 'rpg') return { authority, rpg, scene, dossiers };
   if (!allowed(rpg.sources?.worldLabel)) rpg.worldLabel = '';
   rpg.lockedFields = { ...rpg.lockedFields };
   for (const kind of ['stats', 'resources']) {
@@ -172,7 +248,7 @@ export function visibleModelState(ledger, chat, turn = Infinity) {
       return [row];
     });
   }
-  return { authority, rpg };
+  return { authority, rpg, scene, dossiers };
 }
 
 /**

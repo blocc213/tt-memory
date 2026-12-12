@@ -1,18 +1,31 @@
 // Non-destructive background Sleep Consolidation ("睡眠整理")
-// Whitelist-only ops: retire_duplicate, supersede, resolve_hook, mark_dormant.
+// Whitelist-only ops: retire_duplicate, supersede, resolve_hook, mark_dormant, reappraise.
 // ZERO physical deletion. Strict pinned/userLocked immunity, batch anomaly fuse, and 1-click undo via runId.
 
 import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactVisible } from './hide-manager.js';
-import { getActiveFactsAtTurn, getEffectiveHookStatus, normalizePredicate, perspectiveKey, perspectiveLabel, resolveCanonicalName } from './state.js';
-import { extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
+import { applyFactUpdate, getActiveFactsAtTurn, getEffectiveHookStatus, isMemoryProtected, normalizePredicate,
+  perspectiveKey, perspectiveLabel, quoteEvidence, resolveCanonicalName, verifiedQuotes } from './state.js';
+import { collectEligibleTurnsInRange, extractionTurn, extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
 import { callLogisticsLlm } from '../ai/llm-client.js';
 
 export const MAX_RETIRE_PER_RUN = 8;
 export const MAX_RESOLVE_PER_RUN = 3;
 export const DORMANT_AGE_FLOORS = 150;
+const DORMANT_DAYS = 30;
 
-function isLocked(item) {
-  return Boolean(item && (item.pinned || item.userLocked));
+function storyAge(ledger, ep, turn) {
+  const clock = ledger.storyClock;
+  if (!clock || clock.lastDelta === 'unknown' || clock.updatedAtTurn !== turn || !Number.isFinite(ep.storyDay)) return null;
+  return clock.dayIndex - ep.storyDay;
+}
+
+function milestoneQuotes(ep, chat, userName, charName) {
+  if (ep.importance !== 'milestone' || !ep.quotes?.length || isMemoryProtected(ep) || !chat?.length
+    || isEpisodeManuallyHidden(ep, chat) || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)) return [];
+  // Imported and edited cards can't be trusted on the strength of a nonempty quotes array.
+  const evidence = collectEligibleTurnsInRange(chat, ep.startTurn, ep.endTurn)
+    .map(item => quoteEvidence(extractionTurn(item, false, userName || item.msg.name, charName)));
+  return verifiedQuotes(ep.quotes, evidence, ep.startTurn, ep.endTurn);
 }
 
 function normalizeForSubstr(str) {
@@ -57,8 +70,8 @@ export function buildConsolidationCandidates(ledger, chat = null) {
   if (watermark < 0) return { candidateFacts: [], candidateHooks: [], recentEpisodes: [] };
 
   const activeFacts = getActiveFactsAtTurn(ledger, watermark).filter((f) => (
-    !isLocked(f)
-    && isFactVisible(f, chat)
+    !isMemoryProtected(f)
+    && isFactVisible(f, chat, ledger, watermark)
   ));
   // Group active facts by canonical subject so duplicate/contradictory pairs stay together
   const bySubject = new Map();
@@ -83,7 +96,7 @@ export function buildConsolidationCandidates(ledger, chat = null) {
       ep
       && ep.hook
       && getEffectiveHookStatus(ep) === 'open'
-      && !isLocked(ep)
+      && !isMemoryProtected(ep)
       && (ep.endTurn ?? ep.startTurn) <= watermark
       && !(chat && isEpisodeManuallyHidden(ep, chat))
       && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn))
@@ -105,7 +118,7 @@ export function buildConsolidationCandidates(ledger, chat = null) {
 /**
  * Validates and applies a proposed consolidation batch onto `ledger` atomically.
  * Enforces:
- * - Whitelist ops only (`retire_duplicate`, `supersede`, `resolve_hook`, `mark_dormant`)
+ * - Whitelist ops only (`retire_duplicate`, `supersede`, `resolve_hook`, `mark_dormant`, `reappraise`)
  * - Absolute immunity for `pinned || userLocked`
  * - Anomaly fuse (> MAX_RETIRE_PER_RUN or > MAX_RESOLVE_PER_RUN aborts entire batch with 0 changes)
  * - Grounded evidence check for `resolve_hook` (turn order + quote substring >= 4 chars + entity/bigram overlap)
@@ -117,6 +130,7 @@ export function applyConsolidationProposals(ledger, proposals, {
   allowedFactIds = null,
   allowedHookIds = null,
   allowedEvidenceIds = null,
+  userName, charName,
 } = {}) {
   if (!ledger || !Array.isArray(proposals) || proposals.length === 0) {
     return { applied: 0, runId: null, abortedReason: null, ops: [] };
@@ -133,6 +147,7 @@ export function applyConsolidationProposals(ledger, proposals, {
   const keeperFactIds = new Set();
   let retireCount = 0;
   let resolveCount = 0;
+  const holders = new Set();
 
   for (const raw of proposals) {
     if (!raw || typeof raw !== 'object') continue;
@@ -150,8 +165,8 @@ export function applyConsolidationProposals(ledger, proposals, {
       if (!target || !keeper) continue;
       if (perspectiveKey(target) !== perspectiveKey(keeper)) continue;
       if (target.validUntilTurn !== null || keeper.validUntilTurn !== null) continue;
-      if (isLocked(target)) continue;
-      if (!isFactVisible(target, chat) || !isFactVisible(keeper, chat)) continue;
+      if (isMemoryProtected(target)) continue;
+      if (!isFactVisible(target, chat, ledger, atTurn) || !isFactVisible(keeper, chat, ledger, atTurn)) continue;
       const tSubj = resolveCanonicalName(ledger.aliases, target.subject);
       const kSubj = resolveCanonicalName(ledger.aliases, keeper.subject);
       if (tSubj !== kSubj) continue;
@@ -176,6 +191,27 @@ export function applyConsolidationProposals(ledger, proposals, {
       retiredFactIds.add(targetId);
       keeperFactIds.add(keeperId);
       validated.push({ kind: op, target, keeper, targetId, keeperId });
+    } else if (op === 'reappraise') {
+      if (holders.size >= 2 || !evidenceWhitelist?.has(raw.sourceEpisodeId)
+        || typeof raw.holder !== 'string' || typeof raw.object !== 'string') continue;
+      const ep = epById.get(raw.sourceEpisodeId);
+      const canon = name => resolveCanonicalName(ledger.aliases, name);
+      const holder = canon(raw.holder);
+      const object = raw.object.trim();
+      if (!ep || ep.endTurn > atTurn || !holder || holders.has(holder) || !object || object.length > 160
+        || !milestoneQuotes(ep, chat, userName, charName).some(q => canon(q.match(/^([^:：]{1,32})[:：].+$/s)?.[1]) === holder)) continue;
+      const previous = ledger.facts.filter(f => f.validUntilTurn === null && f.epistemic === 'belief' && f.predicate === '心结'
+        && !f.target && canon(f.subject) === holder);
+      const old = previous[0];
+      if (previous.length > 1 || (old && (old.knownBy?.length !== 1 || canon(old.knownBy[0]) !== holder
+        || old.object === object || old.validFromTurn > atTurn || isMemoryProtected(old) || !isFactVisible(old, chat, ledger, atTurn)
+        || retiredFactIds.has(old.id) || keeperFactIds.has(old.id)))) continue;
+      if (old) {
+        retiredFactIds.add(old.id);
+        touchedTargets.add(`f:${old.id}`);
+      }
+      holders.add(holder);
+      validated.push({ kind: op, holder, object, old, ep });
     } else if (op === 'resolve_hook') {
       const targetEpId = String(raw.targetEpId || '').trim();
       const evidenceEpId = String(raw.evidenceEpId || '').trim();
@@ -187,7 +223,7 @@ export function applyConsolidationProposals(ledger, proposals, {
       const evidenceEp = epById.get(evidenceEpId);
       if (!targetEp || !evidenceEp) continue;
       if (!targetEp.hook || getEffectiveHookStatus(targetEp) !== 'open') continue;
-      if (isLocked(targetEp)) continue;
+      if (isMemoryProtected(targetEp)) continue;
       if (chat && (isEpisodeManuallyHidden(targetEp, chat) || isEpisodeManuallyHidden(evidenceEp, chat))) continue;
       // Evidence must start strictly AFTER hook episode finished!
       const hookEnd = targetEp.endTurn ?? targetEp.startTurn;
@@ -208,10 +244,10 @@ export function applyConsolidationProposals(ledger, proposals, {
       if (hookWhitelist && !hookWhitelist.has(targetEpId)) continue;
       const targetEp = epById.get(targetEpId);
       if (!targetEp || !targetEp.hook || getEffectiveHookStatus(targetEp) !== 'open') continue;
-      if (targetEp.dormant || isLocked(targetEp)) continue;
+      if (targetEp.dormant || isMemoryProtected(targetEp)) continue;
       if (chat && isEpisodeManuallyHidden(targetEp, chat)) continue;
-      const age = atTurn - (targetEp.endTurn ?? targetEp.startTurn);
-      if (age < DORMANT_AGE_FLOORS) continue;
+      const days = storyAge(ledger, targetEp, atTurn);
+      if (days == null ? atTurn - (targetEp.endTurn ?? targetEp.startTurn) < DORMANT_AGE_FLOORS : days < DORMANT_DAYS) continue;
       touchedTargets.add(`e:${targetEpId}`);
       validated.push({ kind: 'mark_dormant', targetEp, targetId: targetEpId });
     }
@@ -242,6 +278,14 @@ export function applyConsolidationProposals(ledger, proposals, {
       f.validUntilTurn = Math.max(f.validFromTurn, atTurn);
       f.supersededBy = item.keeperId;
       f.retiredBy = runId;
+    } else if (item.kind === 'reappraise') {
+      const { holder, object, old, ep } = item;
+      const fact = applyFactUpdate(ledger, { subject: holder, predicate: '心结', object, epistemic: 'belief',
+        knownBy: old?.knownBy ?? [holder], expectedFactId: old?.id }, atTurn, { reappraisal: true });
+      if (!fact) continue;
+      fact.knownBy = [holder];
+      fact.sourceEpisodeId = ep.id;
+      logOps.push({ kind: item.kind, targetId: fact.id });
     } else if (item.kind === 'resolve_hook') {
       const ep = item.targetEp;
       logOps.push({
@@ -253,6 +297,7 @@ export function applyConsolidationProposals(ledger, proposals, {
           hookStatus: ep.hookStatus || null,
           dormant: Boolean(ep.dormant),
           dormantAtTurn: Number.isInteger(ep.dormantAtTurn) ? ep.dormantAtTurn : null,
+          dormantBy: ep.dormantBy ?? null,
         },
       });
       ep.hookResolved = true;
@@ -277,6 +322,7 @@ export function applyConsolidationProposals(ledger, proposals, {
     }
   }
 
+  if (!logOps.length) return { applied: 0, runId: null, abortedReason: null, ops: [] };
   ledger.consolidationLog ||= [];
   ledger.consolidationLog.push({
     runId,
@@ -299,6 +345,7 @@ export function applyConsolidationProposals(ledger, proposals, {
 export async function proposeSleepConsolidation(ledger, settings, {
   chat = null,
   signal = null,
+  userName, charName,
   llmFn = callLogisticsLlm,
 } = {}) {
   const api = settings?.logisticsApi;
@@ -310,27 +357,34 @@ export async function proposeSleepConsolidation(ledger, settings, {
     return { ok: true, proposals: [], reason: 'nothing_to_do' };
   }
 
-  const factLines = candidateFacts.map((f) => (
+  // Include existing beliefs in an already scheduled pass; never start a call solely for reappraisal.
+  const prior = ledger.facts.filter(f => f.predicate === '心结' && f.validUntilTurn === null && !isMemoryProtected(f)
+    && isFactVisible(f, chat, ledger, ledger.lastExtractedTurn) && !candidateFacts.includes(f)).slice(-8);
+  const factLines = [...candidateFacts, ...prior].map((f) => (
     f.isRelation && f.target
       ? `[${f.id}] (#${f.validFromTurn + 1}起) ${perspectiveLabel(f)}${resolveCanonicalName(ledger.aliases, f.subject)} → ${resolveCanonicalName(ledger.aliases, f.target)} (${f.predicate}): ${f.object}`
       : `[${f.id}] (#${f.validFromTurn + 1}起) ${perspectiveLabel(f)}${resolveCanonicalName(ledger.aliases, f.subject)}·${f.predicate}: ${f.object}`
   )).join('\n');
 
-  const hookLines = candidateHooks.map((ep) => (
-    `[${ep.id}] (#${ep.startTurn + 1}) 伏笔：${ep.hook} (关联:${(ep.entities || []).join('/') || '无'}${ep.dormant ? ', 已休眠' : ''})`
-  )).join('\n');
+  const hookLines = candidateHooks.map(ep => {
+    const days = storyAge(ledger, ep, ledger.lastExtractedTurn);
+    return `[${ep.id}] (#${ep.startTurn + 1}) 伏笔：${ep.hook} (关联:${(ep.entities || []).join('/') || '无'}${ep.dormant ? ', 已休眠' : ''}${days == null ? '' : `，已过约${days}天`})`;
+  }).join('\n');
 
-  const epLines = recentEpisodes.map((ep) => (
-    `[${ep.id}] (#${ep.startTurn + 1}-${(ep.endTurn ?? ep.startTurn) + 1}) 《${ep.title}》：${ep.summary}`
-  )).join('\n');
+  const epLines = recentEpisodes.map(ep => {
+    const quotes = milestoneQuotes(ep, chat, userName, charName);
+    const evidence = quotes.length ? ` [里程碑；原话：${quotes.join(' / ')}]` : '';
+    return `[${ep.id}] (#${ep.startTurn + 1}-${(ep.endTurn ?? ep.startTurn) + 1}) 《${ep.title}》：${ep.summary}${evidence}`;
+  }).join('\n');
 
   const systemPrompt = [
     '你是长篇记忆库的后台维护整理员。请仅做极保守、有明确依据的整理，宁缺毋滥；没有明确冗余或回收证据时返回 {"ops":[]}。',
-    '只允许以下 4 种非破坏性操作：',
+    '只允许以下 5 种非破坏性操作：',
     '1. {"op":"retire_duplicate","targetFactId":"旧或重复factId","keepFactId":"保留的同主体factId","reason":"简述"}',
     '2. {"op":"supersede","targetFactId":"已过时factId","newerFactId":"更新后的同主体冲突factId","reason":"简述"}',
     '3. {"op":"resolve_hook","targetEpId":"伏笔epId","evidenceEpId":"晚于伏笔且明确解决它的证据epId","quote":"从证据事件原文逐字复制的>=4字短句","reason":"简述"}',
-    '4. {"op":"mark_dormant","targetEpId":"超过150楼未再推进的旧伏笔epId","reason":"简述"}（仅标休眠，绝不删除）',
+    '4. {"op":"mark_dormant","targetEpId":"长期未推进的旧伏笔epId"}（剧情已过30天，时间未知时按150楼；仅标休眠）',
+    '5. {"op":"reappraise","sourceEpisodeId":"有原话的里程碑ID","holder":"该里程碑原话的发言者","object":"原话与后续情节支持的心结或看法变化"}。至多两人，禁止推测或把个人理解当事实。',
     '客观事实、个人认知、传闻与秘辛必须分开；标签或知情人不同的事实禁止合并或相互取代。',
     '严格约束：单次 retire+supersede 不可超过 8 条，resolve_hook 不可超过 3 条；只输出纯 JSON 对象 {"ops":[...]}。',
   ].join('\n');
@@ -339,7 +393,7 @@ export async function proposeSleepConsolidation(ledger, settings, {
     `当前已归档至：#${(ledger.lastExtractedTurn ?? 0) + 1} 楼`,
     ...(factLines ? ['<候选现行事实>', factLines, '</候选现行事实>'] : []),
     ...(hookLines ? ['<候选未完伏笔>', hookLines, '</候选未完伏笔>'] : []),
-    ...(epLines ? ['<近期纪事（仅作伏笔回收证据参考）>', epLines, '</近期纪事（仅作伏笔回收证据参考）>'] : []),
+    ...(epLines ? ['<近期纪事与再评价证据>', epLines, '</近期纪事与再评价证据>'] : []),
   ].join('\n');
 
   try {

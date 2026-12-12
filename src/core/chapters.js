@@ -1,7 +1,7 @@
 // L3 Chapter layer: deterministic local chapter partitioning/summarization + optional grounded LLM synopsis polisher.
 // Chapters are pure derived metadata (never stored in TriviumDB, never consume ledger.nextSeq, never touch undoLog).
 
-import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactVisible, isUserManuallyHidden } from './hide-manager.js';
+import { hasUnloadedFloorInRange, isEpisodeManuallyHidden, isFactVisible, isUserManuallyHidden, memoryPrivacy } from './hide-manager.js';
 import { resolveCanonicalName } from './state.js';
 import { fnv1aHex } from '../host/tt-host.js';
 import { extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
@@ -23,6 +23,7 @@ function getSafeExtractedEpisodes(ledger, chat = null, { maxTurn = Infinity, exc
   const bound = Number.isFinite(maxTurn) ? Math.min(watermark, maxTurn) : watermark;
   if (bound < 0 || !Array.isArray(ledger?.episodes) || ledger.episodes.length === 0) return [];
   const dirtyFrom = Number.isInteger(ledger?.chapterBuild?.dirtyFrom) ? ledger.chapterBuild.dirtyFrom : null;
+  const { safeEpisode } = memoryPrivacy(ledger);
   return ledger.episodes
     .filter((ep) => {
       if (!ep || !Number.isInteger(ep.startTurn)) return false;
@@ -31,7 +32,7 @@ function getSafeExtractedEpisodes(ledger, chat = null, { maxTurn = Infinity, exc
       if (dirtyFrom !== null && endT >= dirtyFrom) return false;
       if (chat && isEpisodeManuallyHidden(ep, chat)) return false;
       if (excludeUnloaded && chat && hasUnloadedFloorInRange(chat, ep.startTurn, endT)) return false;
-      return true;
+      return safeEpisode(ep);
     })
     .sort((a, b) => (
       (a.startTurn - b.startTurn)
@@ -79,7 +80,7 @@ export function computeChapterSourceFp(members, chapterFacts) {
 function buildOpenThreads(members) {
   const threads = [];
   for (const ep of members) {
-    if (ep.hook && !ep.hookResolved && ep.hookStatus !== 'abandoned') {
+    if (ep.hook && !ep.trigger && !ep.hookResolved && ep.hookStatus !== 'abandoned') {
       threads.push({ epId: ep.id, text: clipText(ep.hook, 50) });
       if (threads.length >= 3) break;
     }
@@ -371,7 +372,7 @@ function publicChapterFacts(chapter, members, ledger, chat) {
   const facts = [];
   for (const f of ledger.facts) {
     if (f.validFromTurn < chapter.startTurn || f.validFromTurn > chapter.endTurn || f.validUntilTurn !== null
-      || f.epistemic !== 'fact' || f.knownBy?.length || !isFactVisible(f, chat)) continue;
+      || f.predicate === '心结' || f.epistemic !== 'fact' || f.knownBy?.length || !isFactVisible(f, chat, ledger)) continue;
     const subject = resolveCanonicalName(ledger.aliases, f.subject);
     if (entities.size && !entities.has(subject)) continue;
     facts.push(f.isRelation && f.target
@@ -399,9 +400,10 @@ export async function polishChapterWithLlm(chapter, ledger, settings, {
   }
 
   const epById = new Map((ledger.episodes || []).map((ep) => [ep.id, ep]));
+  const { safeEpisode } = memoryPrivacy(ledger);
   const members = (chapter.sourceEpIds || [])
     .map((id) => epById.get(id))
-    .filter((ep) => ep && !(chat && isEpisodeManuallyHidden(ep, chat)) && !(chat && hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)));
+    .filter(ep => ep && safeEpisode(ep) && !isEpisodeManuallyHidden(ep, chat) && !hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn));
   if (members.length === 0 || members.length !== (chapter.sourceEpIds || []).length) {
     return { ok: false, chapter, reason: 'members_changed' };
   }
@@ -411,7 +413,7 @@ export async function polishChapterWithLlm(chapter, ledger, settings, {
 
   const epLines = members.map((ep) => {
     const turnTag = ep.startTurn === ep.endTurn ? `#${ep.startTurn + 1}` : `#${ep.startTurn + 1}-${ep.endTurn + 1}`;
-    const hookStr = ep.hook && !ep.hookResolved ? ` [伏笔:${ep.hook}]` : '';
+    const hookStr = ep.hook && !ep.trigger && !ep.hookResolved ? ` [伏笔:${ep.hook}]` : '';
     return `[${ep.id}] (${turnTag}) 《${ep.title || '事件'}》：${ep.summary}${hookStr}`;
   }).join('\n');
 
