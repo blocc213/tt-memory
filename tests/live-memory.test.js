@@ -43,7 +43,7 @@ test('only visible state, authority, companion, location, returning aliases and 
   assert.deepEqual(hits(55), []);
   batch(ledger, 1, { scene: { presentRoster: [] } });
   batch(ledger, 2, { scene: { timeAndPlace: '夜·南城', presentRoster: [{ name: '青鸾' }] }, authority: [{ key: '山门', value: '开放' }],
-    rpgPatch: { stats: { 境界: '金丹' }, companionChanges: [{ name: '青鸾', realm: '金丹' }], inventoryChanges: [{ name: '玉牌', owner: '青鸾', qty: 1 }] } });
+    rpgPatch: { stats: { 境界: '金丹' }, companionChanges: [{ name: '青鸾', realm: '金丹' }], inventoryChanges: [{ name: '玉牌', owner: '青鸾', op: 'set', qty: 1 }] } });
   assert.deepEqual(hits(1), []);
   assert.deepEqual(hits(5), ['约定0', '约定1', '约定3', '约定4', '约定5']);
   assert.deepEqual(hits(55), conditions.map((_, i) => `约定${i}`));
@@ -71,8 +71,9 @@ test('only visible state, authority, companion, location, returning aliases and 
 test('trigger channel outranks pins, spends only episode budget and rolls back multiple firings without vector changes', async () => {
   let ledger = createEmptyLedger('rpg');
   const chat = dialogue(80);
-  batch(ledger, 0, { episodes: [{ summary: '旧事', hook: '揭开封印', trigger: stateTrigger, pinned: true },
-    { summary: '无关内容'.repeat(80), pinned: true }], rpgPatch: { stats: { 境界: '金丹' } } });
+  batch(ledger, 0, { episodes: [{ summary: '旧事', hook: '揭开封印', trigger: stateTrigger },
+    { summary: '无关内容'.repeat(80) }], rpgPatch: { stats: { 境界: '金丹' } } });
+  for (const ep of ledger.episodes) ep.pinned = true;
   const graph = new TriviumMemoryGraph({});
   const fp = graph.episodeCompositeFp(ledger.episodes[0]);
   const params = { ledger, chat, settings: { ...settings, tokenBudget: { episodes: 65 } }, currentTurn: 30 };
@@ -98,6 +99,41 @@ test('trigger channel outranks pins, spends only episode budget and rolls back m
   assert.equal(check(30), 1);
 });
 
+test('stable pins and emitted triggers free ranked slots without duplicating participant promises or raising Top-K', async () => {
+  const ledger = createEmptyLedger('rpg');
+  const chat = dialogue(40);
+  chat[39].mes = '阿青来访。';
+  batch(ledger, 0, { episodes: [
+    { summary: '置顶旧事' },
+    { summary: '触发旧事', hook: '揭开封印', trigger: stateTrigger },
+    { summary: '人物旧事', hook: '交还玉镯', entities: ['阿青'] },
+    ...Array.from({ length: 8 }, (_, i) => ({ summary: `候补${i}`, importance: 'milestone' })),
+  ], rpgPatch: { stats: { 境界: '金丹' } } });
+  const [pin, trigger, promise, ...ranked] = ledger.episodes;
+  pin.pinned = true;
+  const params = { ledger, chat, currentTurn: 39, settings: { ...settings, enableRawChunkFallback: false } };
+  const result = await new RecallCoordinator().executeRecall({ ...params, useStableChannel: true });
+  assert.match(result.stableText, /置顶旧事/);
+  assert.doesNotMatch(result.text, /置顶旧事|触发旧事/);
+  assert.deepEqual(result.triggeredHookIds, [trigger.id]);
+  assert.deepEqual(result.episodes.map(ep => ep.id), [trigger, promise, ...ranked.slice(0, 4)].map(ep => ep.id));
+  assert.ok(estimateTokens(result.sections.episodes) <= settings.tokenBudget.episodes);
+
+  let requests = 0;
+  const rec = await recallRelevantEpisodes({ ...params, topK: 3,
+    settings: { ...params.settings, rerankApi: { enabled: true, model: 'offline', minScore: 0.5, topN: 2 } },
+    rerankFn: async (_, docs, config) => {
+      requests++;
+      return docs.map((doc, index) => ({ index, score: doc.includes('置顶') ? 1 : doc.includes('候补7') ? 0.9
+        : doc.includes('候补6') ? 0.8 : 0.1 })).sort((a, b) => b.score - a.score).slice(0, config.topN);
+    } });
+  assert.equal(requests, 1);
+  assert.equal(rec.episodes.length, 3);
+  assert.deepEqual(rec.participantHooks, [promise]);
+  const assembled = assembleMemoryInjection({ ...params, ...rec, topK: 3, recalledEpisodes: rec.episodePool, stablePinnedEpisodeIds: [pin.id] });
+  assert.deepEqual(assembled.emittedEpisodes, [trigger, promise, ranked[7]]);
+});
+
 test('alias-aware isolation survives DB hits, pins, verbatim fallbacks, changing speakers and same-turn cache', async () => {
   const ledger = createEmptyLedger();
   const chat = dialogue(40);
@@ -105,8 +141,9 @@ test('alias-aware isolation survives DB hits, pins, verbatim fallbacks, changing
     ['secret', '持有账本', '小林'], ['belief', '相信证人', '玩家'], ['rumor', '花园闹鬼', '路人']];
   ledger.aliases = { 阿青: '青鸾', 白衣人: '隐士' };
   batch(ledger, 0, { scene: { presentRoster: [{ name: '阿青' }] },
-    facts: facts.map(([epistemic, object, who], i) => ({ subject: '船夫', predicate: `线索${i}`, object, epistemic, knownBy: [who], pinned: true })),
-    episodes: [{ summary: '暗桩在北塔', pinned: true }] });
+    facts: facts.map(([epistemic, object, who], i) => ({ subject: '船夫', predicate: `线索${i}`, object, epistemic, knownBy: [who] })),
+    episodes: [{ summary: '暗桩在北塔' }] });
+  for (const record of [...ledger.facts, ...ledger.episodes]) record.pinned = true;
   chat[0].mes = '暗桩在北塔';
   chat[39] = { mes: '白衣人提到船夫和北塔。', name: '路人' };
   const db = { async searchAdvanced() { return { hits: ledger.facts.map(f => ({ payload: { factId: f.id } })) }; } };
@@ -323,10 +360,11 @@ test('restricted sources never become clipped chapters, polished summaries, remi
   const secret = '密库密码是白鹭，钥匙藏在北塔，' + '绝不可外传。'.repeat(12);
   chat[0].mes = `金色铜铃，${secret}`;
   chat[80].mes = '金色铜铃在哪里？';
-  batch(ledger, 0, { episodes: [{ summary: secret, pinned: true }, { summary: '旧约', hook: '使用密库密码白鹭',
+  batch(ledger, 0, { episodes: [{ summary: secret }, { summary: '旧约', hook: '使用密库密码白鹭',
     trigger: { type: 'location_enter', target: '渡口' } }] });
-  batch(ledger, 50, { episodes: [{ summary: '金色铜铃在船头', pinned: true }],
+  batch(ledger, 50, { episodes: [{ summary: '金色铜铃在船头' }],
     scene: { timeAndPlace: '渡口', immediateHooks: ['使用密库密码白鹭'], presentRoster: [{ name: '阿青' }] } });
+  ledger.episodes[0].pinned = ledger.episodes[2].pinned = true;
   const [stale] = syncLocalChapters(ledger, chat).chapters;
   assert.match(stale.synopsis, /白鹭/);
   applyFactUpdate(ledger, { subject: '隐士', predicate: '秘密', object: secret, epistemic: 'secret', knownBy: ['隐士'] }, 0);

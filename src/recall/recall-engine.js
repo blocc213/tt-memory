@@ -1287,7 +1287,8 @@ export async function recallRelevantEpisodes({
     .map(([key]) => chunkByKey.get(key))
     .filter(Boolean);
 
-  let finalEpisodes = rrfCandidates.slice(0, topK);
+  let rankedEpisodes = rrfCandidates;
+  let rankedLimit = topK;
   // Gate 2 (No-Rerank fallback): pure DB-only chunks require real L1 vector, local hit, or >=2 specific low-DF overlaps IN THIS CHUNK!
   let rankedChunkPool = rrfChunkCandidates
     .filter((c) => localChunkKeySet.has(c.key) || hasRealChunkVec || (dbChunkSpecificHitCount.get(c.key) || 0) >= 2)
@@ -1302,7 +1303,7 @@ export async function recallRelevantEpisodes({
     status: rerankEnabled ? 'idle' : 'off',
     candidateEpisodes: rrfCandidates.length,
     candidateChunks: rrfChunkCandidates.length,
-    keptEpisodes: finalEpisodes.length,
+    keptEpisodes: 0,
     keptChunks: Math.min(maxRawChunks, rankedChunkPool.length),
     topScore: null,
     minScore,
@@ -1352,7 +1353,8 @@ export async function recallRelevantEpisodes({
         // Unified focused reranker query leads with latest turn + active roster/hooks so T-2/T-1 boilerplate cannot dilute current-turn props
         const rerankQuery = (queryInfo.focusedQueryText || queryInfo.latestTurnText || queryInfo.rawQueryText).slice(0, 600);
         const desiredTop = Math.min(topK, Math.max(1, Math.floor(Number(effectiveRerankApi.topN)) || topK));
-        const needPool = liveCombined.some(x => x.type === 'chunk' || weight(x.item) !== 1);
+        const needPool = liveCombined.some(x => x.type === 'chunk' || x.item.pinned || x.item.trigger
+          || participantHooks.includes(x.item) || weight(x.item) !== 1);
         const requestTopN = needPool ? liveCombined.length : Math.min(liveCombined.length, desiredTop);
 
         const ranked = await rerankFn(rerankQuery, liveCombined.map((x) => x.doc), {
@@ -1371,11 +1373,11 @@ export async function recallRelevantEpisodes({
           });
         if (!valid.length) throw new Error('重排接口未返回有效评分或索引');
 
-        finalEpisodes = valid
+        rankedEpisodes = valid
           .filter((r) => liveCombined[r.index].type === 'episode' && r.score >= minScore)
           .sort((a, b) => b.score * weight(liveCombined[b.index].item) - a.score * weight(liveCombined[a.index].item))
-          .slice(0, desiredTop)
           .map((r) => liveCombined[r.index].item);
+        rankedLimit = desiredTop;
 
         // Preserve RRF omitted-detail rank as a bounded tie-breaker when cross-encoder scores on L1 chunks are close
         const chunkRrfRank = new Map(rrfChunkCandidates.map((c, idx) => [c.key, idx]));
@@ -1421,12 +1423,16 @@ export async function recallRelevantEpisodes({
   const triggeredHooks = evaluateHookTriggers(ledger, { chat, currentTurn, userName, visibleState: liveState, safeEpisode: live.safeEpisode });
   const liveEpisode = ep => canRecallEpisode(ep, currentTurn, visibleStartTurn, chat) && live.safeEpisode(ep);
   const liveParticipantHooks = participantHooks.filter(liveEpisode);
-  const priority = [...triggeredHooks, ...liveParticipantHooks];
-  const seenEpIds = new Set(priority.map(ep => ep.id));
-  finalEpisodes = [
-    ...priority,
-    ...finalEpisodes.filter(ep => !seenEpIds.has(ep.id) && liveEpisode(ep)),
-  ].slice(0, topK);
+  // Keep the public Top-K and the live, score-qualified tail for cross-section deduplication.
+  const episodePool = [...triggeredHooks, ...liveParticipantHooks];
+  const seenEpIds = new Set(episodePool.map(ep => ep.id));
+  let selectedCount = episodePool.length;
+  for (const [rank, ep] of rankedEpisodes.entries()) {
+    if (seenEpIds.has(ep.id) || !liveEpisode(ep)) continue;
+    episodePool.push(ep);
+    if (rank < rankedLimit) selectedCount++;
+  }
+  const finalEpisodes = episodePool.slice(0, Math.min(topK, selectedCount));
   rankedChunkPool = rankedChunkPool.filter(c => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat)
     && live.safeChunk(c));
   const finalRawChunks = rankedChunkPool.slice(0, maxRawChunks);
@@ -1436,6 +1442,9 @@ export async function recallRelevantEpisodes({
   return {
     dbInvalid,
     episodes: finalEpisodes,
+    episodePool,
+    topK,
+    rankedLimit,
     participantHooks: liveParticipantHooks,
     triggeredHooks,
     rawChunks: finalRawChunks,
@@ -1590,7 +1599,9 @@ export class RecallCoordinator {
 
     const assembled = assembleMemoryInjection({
       ledger,
-      recalledEpisodes: recalled.episodes,
+      recalledEpisodes: recalled.episodePool,
+      topK: recalled.topK,
+      rankedLimit: recalled.rankedLimit,
       participantHooks: recalled.participantHooks || [],
       triggeredHooks: recalled.triggeredHooks,
       recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,

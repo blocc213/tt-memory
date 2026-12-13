@@ -744,7 +744,7 @@ test('swipe generation injects the pre-branch snapshot, never mutating the archi
   c.ledger.mode = 'rpg';
   await c.upsertAuthorityEntry({ key: '地点', value: '城外' });
   applyExtractionBatch(c.ledger, { facts: [{ subject: '面具客', predicate: '职业', object: '医师' }],
-    rpgPatch: { inventoryChanges: [{ name: '灵丹', qty: 2 }], companionChanges: [{ name: '乙', status: '健康' }] } }, { startTurn: 0, endTurn: 0 });
+    rpgPatch: { inventoryChanges: [{ name: '灵丹', op: 'set', qty: 2 }], companionChanges: [{ name: '乙', status: '健康' }] } }, { startTurn: 0, endTurn: 0 });
   applyExtractionBatch(c.ledger, { aliases: [{ alias: '面具客', canonical: '赵明' }], authority: [{ key: '地点', value: '城内' }], rpgPatch: {
     inventoryChanges: [{ name: '灵丹', op: 'remove' }], companionChanges: [{ name: '乙', status: '死亡' }],
   } }, { startTurn: 1, endTurn: 1 });
@@ -1277,8 +1277,51 @@ test('buildExtractionMessages keeps O(1) bounded prompt and switches RPG schema 
     cardBrief: '西幻地牢冒险',
   });
   assert.equal(msgs.length, 2);
-  assert.match(msgs[1].content, /rpgPatch/);
+  assert.match(msgs[0].content, /"rpgPatch"/);
+  assert.doesNotMatch(msgs[1].content, /"rpgPatch"/);
   assert.match(msgs[1].content, /#1 冒险者/);
+});
+
+test('extraction system prefix stays byte-identical across batches, names, panels and repairs within each mode', () => {
+  for (const mode of ['story', 'rpg']) {
+    const ledger = createEmptyLedger(mode);
+    const build = (turn, userName, charName, isMidRangeRepair = false) => buildExtractionMessages(ledger,
+      [{ turn, msg: { mes: `新剧情${turn}` } }], { startTurn: turn, endTurn: turn, userName, charName, isMidRangeRepair });
+    const [system, first] = build(0, '苏晚', '阿青');
+    ledger.rpg.stats.气血 = 781;
+    ledger.scene.timeAndPlace = '青石镇';
+    const [next, user] = build(899, '沈七', '小舟');
+    assert.equal(system.role, 'system');
+    assert.equal(next.content, system.content);
+    assert.equal(build(12, '苏晚', '小舟', true)[0].content, system.content);
+    assert.match(system.content, /"startFloor"[\s\S]*"quotes"[\s\S]*"core"/);
+    assert.equal(system.content.includes('"rpgPatch"'), mode === 'rpg');
+    assert.match(first.content, /苏晚.*阿青/);
+    assert.match(user.content, /沈七.*小舟[\s\S]*青石镇[\s\S]*#900 至 #900[\s\S]*新剧情899/);
+    assert.equal(user.content.includes('781'), mode === 'rpg');
+    assert.doesNotMatch(user.content, /"startFloor"|"expectedFactId"/);
+  }
+});
+
+test('all-invalid nonempty episodes retry once before any mutation; empty and mixed results are valid', async t => {
+  const chat = [{ mes: '阿青进城' }];
+  const { ledger, settings } = archivedChatFixture(t, chat);
+  const bad = { scene: { timeAndPlace: '错误地点' }, episodes: [null, [], '坏', { title: '进城' }, { summary: '  ' }, { summary: {} }] };
+  const replies = [bad, bad, bad, { episodes: [{}, { summary: '进城' }] }, { episodes: [] }];
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ choices: [{ message: { content: JSON.stringify(replies[calls++]) } }] }));
+  const run = () => extractRangeIntoLedger({ ledger, chat, startTurn: 0, endTurn: 0, settings, retryDelayMs: 0 });
+  const before = structuredClone(ledger);
+  await assert.rejects(run(), /episodes/);
+  assert.equal(calls, 2);
+  assert.deepEqual(ledger, before);
+  assert.equal((await run()).episodesCount, 1);
+  assert.equal(calls, 4);
+  assert.equal(ledger.lastExtractedTurn, 0);
+  assert.equal(ledger.episodes[0].summary, '进城');
+  assert.equal(ledger.scene.timeAndPlace, before.scene.timeAndPlace);
+  assert.equal((await run()).episodesCount, 0);
+  assert.equal(calls, 5);
 });
 
 test('hybrid associative recall bridges 300+ floor distant episodes & skips already-visible turns', async () => {
@@ -1517,9 +1560,10 @@ test('graph sync failures rebuild cleanly on retry', async () => {
 test('coordinator passes chat so pinned memories on manually hidden floors are not injected', async () => {
   const ledger = createEmptyLedger();
   applyExtractionBatch(ledger, { episodes: [
-    { summary: '不可注入的手动隐藏秘密', startTurn: 0, endTurn: 0, pinned: true },
-    { summary: '允许注入的自动隐藏记忆', startTurn: 1, endTurn: 1, pinned: true },
+    { summary: '不可注入的手动隐藏秘密', startTurn: 0, endTurn: 0 },
+    { summary: '允许注入的自动隐藏记忆', startTurn: 1, endTurn: 1 },
   ] }, { startTurn: 0, endTurn: 1 });
+  for (const ep of ledger.episodes) ep.pinned = true;
   const chat = Array.from({ length: 20 }, () => ({ mes: '普通对话' }));
   chat[0].is_system = true;
   chat[1].is_system = true;
@@ -2846,7 +2890,10 @@ test('v1.2.0 2000-floor hardening: attitude synonyms, dossier core/LRU tags, par
   assert.equal(rec.episodes[0].title, '立冬之约');
   const inj = assembleMemoryInjection({
     ledger,
-    recalledEpisodes: rec.episodes,
+    recalledEpisodes: rec.episodePool,
+    topK: rec.topK,
+    rankedLimit: rec.rankedLimit,
+    triggeredHooks: rec.triggeredHooks,
     participantHooks: rec.participantHooks,
     focusEntities: rec.focusEntities,
     currentTurn: 439,
@@ -3372,7 +3419,7 @@ for (const path of ['manual', 'tail', 'middle']) {
         if (path === 'manual') assert.equal(c.ledger.lastExtractedTurn, 2);
       }
       requests.push(floors);
-      const content = JSON.stringify({ rpgPatch: { inventoryChanges: floors.map(n => ({ name: `物品${n}`, qty: 1 })) } });
+      const content = JSON.stringify({ rpgPatch: { inventoryChanges: floors.map(n => ({ name: `物品${n}`, op: 'set', qty: 1 })) } });
       return Response.json({ choices: [{ message: { content } }] });
     });
     if (path === 'manual') await c.manualExtractNow();
@@ -3585,8 +3632,9 @@ test('only all-closed searches detach the DB; next generation reopens even on th
   const chat = [{ mes: '雨夜借伞', is_user: true }];
   const c = archivedChatFixture(t, chat);
   globalThis.SillyTavern.getContext().setExtensionPrompt = () => {};
-  applyExtractionBatch(c.ledger, { episodes: [{ summary: '雨夜借伞', pinned: true }],
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '雨夜借伞' }],
     facts: [{ subject: '乙', predicate: '持有物', object: '伞' }] }, { startTurn: 0, endTurn: 0 });
+  c.ledger.episodes[0].pinned = true;
   const fixture = createMockGraphDbApi();
   let opens = 0, fresh = 0;
   c.graph = new TriviumMemoryGraph({ async open(ns, opts) {

@@ -96,14 +96,14 @@ test('rollbackLedgerToTurn cleanly rewinds episodes, bi-temporal facts, scene an
     scene: { timeAndPlace: '第一章·青石镇客栈', presentRoster: [{ name: '艾莉亚', attire: '斗篷', status: '完好' }] },
     facts: [{ subject: '艾莉亚', predicate: '身份', object: '流浪游侠' }],
     episodes: [{ title: '初遇', summary: '在客栈换取情报', startTurn: 0, endTurn: 1 }],
-    rpgPatch: { worldLabel: '西幻跑团', resources: { 金币: 50 }, inventoryChanges: [{ name: '铁剑', qty: 1 }] },
+    rpgPatch: { worldLabel: '西幻跑团', resources: { 金币: 50 }, inventoryChanges: [{ name: '铁剑', op: 'set', qty: 1 }] },
   }, { startTurn: 0, endTurn: 1 });
 
   applyExtractionBatch(ledger, {
     scene: { timeAndPlace: '第二章·地下迷宫', presentRoster: [{ name: '艾莉亚', attire: '破损斗篷', status: '轻伤' }] },
     facts: [{ subject: '艾莉亚', predicate: '身份', object: '王室遗孤' }],
     episodes: [{ title: '身世揭晓', summary: '在祭坛发现纹章戒指', startTurn: 2, endTurn: 3 }],
-    rpgPatch: { resources: { 金币: 10 }, inventoryChanges: [{ name: '纹章戒指', qty: 1 }] },
+    rpgPatch: { resources: { 金币: 10 }, inventoryChanges: [{ name: '纹章戒指', op: 'set', qty: 1 }] },
   }, { startTurn: 2, endTurn: 3 });
 
   assert.equal(ledger.lastExtractedTurn, 3);
@@ -155,7 +155,7 @@ test('dual-mode prompt assembly hides RPG stats in story mode without deleting R
     scene: { timeAndPlace: '长安夜雨', presentRoster: [{ name: '李星云', attire: '蓑衣', status: '持剑' }] },
     facts: [{ subject: '李星云', target: '姬如雪', isRelation: true, predicate: '羁绊', object: '彼此信任' }],
     episodes: [{ title: '雨夜赠剑', summary: '在桥头立下三月之约', quotes: ['三月之后，不见不散。'] }],
-    rpgPatch: { worldLabel: '江湖录', resources: { 银两: 120 }, inventoryChanges: [{ name: '龙泉剑', qty: 1 }] },
+    rpgPatch: { worldLabel: '江湖录', resources: { 银两: 120 }, inventoryChanges: [{ name: '龙泉剑', op: 'set', qty: 1 }] },
   }, { startTurn: 0, endTurn: 2, sliceText: '三月之后，不见不散。' });
 
   const rpgPrompt = assembleMemoryInjection({
@@ -858,7 +858,7 @@ test('authority is lock-first and budgeted; only existing unlocked values follow
         { key: '未知', value: '擅自新增' },
       ],
       rpgPatch: {
-        inventoryChanges: [{ name: '玉佩', quality: '上品', owner: '阿雪', qty: t + 1 }],
+        inventoryChanges: [{ name: '玉佩', quality: '上品', owner: '阿雪', op: 'set', qty: t + 1 }],
         questChanges: [{ title: '登山', progress: t }],
         companionChanges: [{ name: '阿雪', affinity: t }],
       },
@@ -883,6 +883,46 @@ test('authority is lock-first and budgeted; only existing unlocked values follow
   }
 });
 
+test('inventory aliases preserve delta provenance; invalid operations never replace or delete stock', () => {
+  const ledger = createEmptyLedger('rpg');
+  const change = (op, qty, turn) => applyRpgPatch(ledger, { inventoryChanges: [{ name: '药瓶', op, qty }] }, turn);
+  change('set', 30, 1);
+  change('add', '2', 2);
+  assert.equal(ledger.rpg.inventory[0].qty, 32);
+  change('sub', 1, 3);
+  change('consume', 1, 4);
+  const before = structuredClone(ledger.rpg.inventory);
+  assert.equal(before[0].qty, 30);
+  assert.deepEqual(before[0].sources.qty, [1, 4]);
+  for (const op of ['unknown', undefined, null, '', ['set']]) {
+    change(op, 2, 5);
+    change(op, 0, 5);
+  }
+  for (const op of ['add', 'sub', 'consume']) {
+    for (const qty of [-2, 0, '两瓶', null]) change(op, qty, 5);
+  }
+  assert.deepEqual(ledger.rpg.inventory, before);
+  change('delta', -30, 6);
+  assert.deepEqual(ledger.rpg.inventory, []);
+});
+
+test('only manual edits can pin memories, including explicit fact replacements', () => {
+  const ledger = createEmptyLedger();
+  const fact = { subject: '阿青', predicate: '身份', object: '医师', pinned: true };
+  applyExtractionBatch(ledger, { facts: [fact], episodes: [{ summary: '行医', pinned: true }] }, { startTurn: 0, endTurn: 0 });
+  assert.equal(ledger.episodes[0].pinned, false);
+  assert.equal(ledger.facts[0].pinned, false);
+  const replacement = applyFactUpdate(ledger, { ...fact, object: '掌柜', expectedFactId: ledger.facts[0].id }, 1);
+  assert.equal(replacement.pinned, false);
+  const manual = applyFactUpdate(ledger, fact, 2, { trustedUserEdit: true });
+  assert.equal(manual.pinned, true);
+  ledger.episodes[0].pinned = true;
+  const restored = normalizeLedger(ledger);
+  const stable = assembleStablePrefix({ ledger: restored, maxTurn: 2 });
+  assert.deepEqual(stable.pinnedEpisodeIds, [ledger.episodes[0].id]);
+  assert.equal(restored.facts.at(-1).pinned, true);
+});
+
 test('RPG legacy rows, variant identity, field and row locks, numeric validation and hostile keys', () => {
   const ledger = normalizeLedger({ mode: 'rpg', rpg: {
     worldLabel: '修行', stats: { HP: 50, MP: 10, bad: NaN }, resources: { 灵石: 10 },
@@ -896,11 +936,11 @@ test('RPG legacy rows, variant identity, field and row locks, numeric validation
     resources: { 灵石: 0, prototype: 8, 错误: Infinity, 未知: 'NaN' },
     inventoryChanges: [
       { name: '丹', owner: '甲', quality: '上', op: 'remove' },
-      { name: '丹', owner: '乙', quality: '上', qty: '2', note: '疗伤' },
-      { name: '丹', owner: '乙', quality: '下', qty: 4 },
+      { name: '丹', owner: '乙', quality: '上', op: 'set', qty: '2', note: '疗伤' },
+      { name: '丹', owner: '乙', quality: '下', op: 'set', qty: 4 },
       { name: '丹', owner: '乙', quality: '下', qty: -2, op: 'delta' },
-      { name: '丹', qty: NaN }, { name: '丹', qty: null }, { name: '丹', qty: -4 },
-      { name: '丹', owner: '__proto__', op: 'remove' }, { name: '__proto__', qty: 1 },
+      { name: '丹', op: 'set', qty: NaN }, { name: '丹', op: 'set', qty: null }, { name: '丹', op: 'set', qty: -4 },
+      { name: '丹', owner: '__proto__', op: 'remove' }, { name: '__proto__', op: 'set', qty: 1 },
     ],
     questChanges: [{ title: '守城', progress: '3/5', stage: '决战', deadline: '子时' }, { title: '解围', status: 'remove' }],
     companionChanges: [{ name: '甲', realm: '金丹' }, { name: '路人', note: '经过' },
@@ -976,17 +1016,17 @@ test('legacy text quantities survive reload, both checkpoint types and delta unt
   update({ op: 'delta', qty: -2 });
   assert.equal(saved.rpg.inventory[0].qty, 8);
   applyRpgPatch(saved, { inventoryChanges: [
-    { name: '金库', op: 'delta', qty: -1 }, { name: '新库存', qty: huge }, { name: '纪念券', note: '留存' },
+    { name: '金库', op: 'delta', qty: -1 }, { name: '新库存', op: 'set', qty: huge }, { name: '纪念券', op: 'set', note: '留存' },
   ] });
   assert.deepEqual(saved.rpg.inventory.map(i => i.qty), [8, 0, huge]);
-  applyRpgPatch(saved, { inventoryChanges: [{ name: '纪念券', qty: 0 }, { name: '金库', qty: 1 }] });
+  applyRpgPatch(saved, { inventoryChanges: [{ name: '纪念券', op: 'set', qty: 0 }, { name: '金库', op: 'set', qty: 1 }] });
   assert.deepEqual(saved.rpg.inventory.map(i => i.qty), [8, 1]);
 });
 
 test('manual RPG locks and unlocks override undo, sparse and deep snapshots before replay', () => {
   const ledger = createEmptyLedger('rpg');
   applyExtractionBatch(ledger, { rpgPatch: {
-    stats: { HP: 100 }, resources: { 钱: 12 }, inventoryChanges: [{ name: '药', qty: 1 }],
+    stats: { HP: 100 }, resources: { 钱: 12 }, inventoryChanges: [{ name: '药', op: 'set', qty: 1 }],
     companionChanges: [{ name: '甲', status: '健康' }], questChanges: [{ title: '归乡', status: 'active' }],
   } }, { startTurn: 0, endTurn: 0 });
   ledger.rpg.lockedFields.resources = ['钱'];
@@ -1039,7 +1079,7 @@ test('authority and individual RPG fields share visibility rules for generation 
   initial.rpg.stats.门派 = '武当';
   initial.rpg.companions.push({ name: '阿青', realm: '筑基' });
   applyExtractionBatch(initial, { authority: [{ key: '密令', value: '青龙' }], rpgPatch: {
-    worldLabel: '密境', stats: { 特性: '夜视' }, resources: { 令牌: 42 }, inventoryChanges: [{ name: '密函', qty: 1 }],
+    worldLabel: '密境', stats: { 特性: '夜视' }, resources: { 令牌: 42 }, inventoryChanges: [{ name: '密函', op: 'set', qty: 1 }],
     companionChanges: [{ name: '阿青', status: '内应' }], questChanges: [{ title: '潜入' }],
   } }, { startTurn: 0, endTurn: 1 });
   applyExtractionBatch(initial, { rpgPatch: { companionChanges: [{ name: '阿青', affinity: 22 }] } }, { startTurn: 2, endTurn: 2 });
@@ -1092,6 +1132,7 @@ test('tail replay keeps a pinned secret successor without reopening its public p
   const ledger = createEmptyLedger();
   const fact = { subject: '甲', predicate: '身份', object: '皇帝私生子', pinned: true };
   applyExtractionBatch(ledger, { facts: [fact] }, { startTurn: 0, endTurn: 0 });
+  ledger.facts[0].pinned = true;
   applyExtractionBatch(ledger, {}, { startTurn: 1, endTurn: 1 });
   const successor = applyFactUpdate(ledger, { ...fact, epistemic: 'secret', knownBy: ['乙'] }, 1, { trustedUserEdit: true });
   Object.assign(ledger.facts[0], { validUntilTurn: 1, supersededBy: successor.id });

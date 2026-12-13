@@ -141,7 +141,7 @@ async function make(world = newWorld(), n = 6, controller = new entry.constructo
   d.ctx = { name1: '行者', name2: '阿青', chatId: 'A', get chat() { return d.chats[this.chatId]; }, eventTypes: Object.fromEntries(types.map(k => [k,k])), eventSource: { on(k, fn) { events.set(k, fn); } }, setExtensionPrompt(_, text) { d.prompts.push(text); }, async saveChat() { d.chatSaved = clone(this.chat); } };
   d.emit = (k, ...args) => events.get(k)(...args);
   d.SillyTavern = { getContext: () => d.ctx };
-  d.window = { __TAURITAVERN__: { api: { extension: { store: { async tryGetJson() { return { found: true, value: clone(world.settings) }; }, async setJson({value}) { world.settings = clone(value); } } },
+  d.window = { confirm: () => true, __TAURITAVERN__: { api: { extension: { store: { async tryGetJson() { return { found: true, value: clone(world.settings) }; }, async setJson({value}) { world.settings = clone(value); } } },
     chat: { current: { ref: () => d.ctx.chatId }, open: sid => ({ stableId: () => sid, store: {
       listKeys: () => world.disk.has(sid) ? ['ledger'] : [], getJson: () => clone(world.disk.get(sid)),
       async setJson({ value }) { if (d.failPut) { d.failPut--; throw Error('disk: quota exceeded'); } d.writes.push([sid, Buffer.byteLength(json(value))]); world.disk.set(sid, clone(value)); },

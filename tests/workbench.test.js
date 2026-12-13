@@ -152,6 +152,14 @@ test('scene save and fact deletion queued during archive I/O both survive public
   del.dataset = { delFact: c.ledger.facts[0].id };
   container.querySelectorAll = selector => selector === '[data-del-fact]' ? [del] : [];
   ui.renderGraphInspector(container, 1, ['张三']);
+  const previousWindow = globalThis.window;
+  let accepted = false;
+  globalThis.window = { confirm: message => { assert.match(message, /删除.*张三.*船夫/); return accepted; } };
+  t.after(() => { if (previousWindow === undefined) delete globalThis.window; else globalThis.window = previousWindow; });
+  await click('[data-del-fact]');
+  assert.equal(c.ledger.facts.length, 1);
+  assert.equal(saved, undefined);
+  accepted = true;
   const candidate = structuredClone(c.ledger);
   applyExtractionBatch(candidate, { episodes: [{ summary: '新纪事', startTurn: 1, endTurn: 1 }] }, { startTurn: 1, endTurn: 1 });
   const archive = c.commitExtraction(candidate, () => true, c.ledgerMutationSeq, { startTurn: 1, endTurn: 1 });
@@ -981,6 +989,81 @@ test('manual perspective edits retire the selected version without overwriting a
   assert.equal(facts.find(f => f.id === secret.id).supersededBy, facts.at(-1).id);
 });
 
+test('chronicle pages newest first, debounces full-history search and confirms deletion before saving', async t => {
+  const { c, ui, container } = await sceneFixture(t);
+  applyExtractionBatch(c.ledger, { episodes: Array.from({ length: 103 }, (_, i) => ({
+    title: `纪事${i}`, summary: i ? '行路' : '青石桥旧约',
+  })) }, { startTurn: 0, endTurn: 0 });
+  const list = container.querySelector('#ttm-ep-list-wrap');
+  const search = container.querySelector('#ttm-ep-search');
+  const del = container.querySelector('[data-del-ep]');
+  del.dataset = { delEp: c.ledger.episodes[0].id };
+  const edit = container.querySelector('[data-edit-ep]');
+  edit.dataset = { editEp: c.ledger.episodes.at(-1).id };
+  list.querySelector = selector => selector.startsWith('#') && list.innerHTML.includes(`id="${selector.slice(1)}"`)
+    ? container.querySelector(selector) : null;
+  list.querySelectorAll = selector => {
+    if (selector === '[data-del-ep]' && list.innerHTML.includes('青石桥旧约')) return [del];
+    if (selector === '[data-edit-ep]') return [edit];
+    return [];
+  };
+  ui.render = () => ui.renderEpisodesTab(container);
+  ui.render();
+  const titles = () => [...list.innerHTML.matchAll(/<h4 class="ttm-tl-title">纪事(\d+)<\/h4>/g)].map(m => Number(m[1]));
+  const more = () => list.querySelector('#ttm-ep-more').listeners.click();
+  assert.deepEqual(titles(), Array.from({ length: 50 }, (_, i) => 102 - i));
+  assert.match(list.innerHTML, /加载更多（剩余 53 条）/);
+  ui.editingEpisodeId = c.ledger.episodes.at(-1).id;
+  ui.render();
+  assert.doesNotMatch(list.innerHTML, /ttm-ep-more/);
+  ui.editingEpisodeId = null;
+  ui.render();
+  more();
+  assert.equal(titles().length, 100);
+  assert.match(list.innerHTML, /剩余 3 条/);
+  more();
+  assert.equal(titles().length, 103);
+  assert.doesNotMatch(list.innerHTML, /加载更多/);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const type = text => { search.value = text; search.listeners.input(); };
+  type('行路');
+  t.mock.timers.tick(100);
+  type('青石桥');
+  t.mock.timers.tick(149);
+  assert.equal(titles().length, 103);
+  t.mock.timers.tick(1);
+  assert.deepEqual(titles(), [0]);
+  type('');
+  t.mock.timers.tick(150);
+  assert.equal(titles().length, 50);
+  type('旧约');
+  edit.listeners.click();
+  t.mock.timers.tick(150);
+  assert.match(list.innerHTML, /ttm-ed-title" value="纪事102"/);
+  type('行路');
+  t.mock.timers.tick(150);
+  assert.match(list.innerHTML, /ttm-ed-title" value="纪事102"/);
+  list.querySelector('#ttm-ed-cancel').listeners.click();
+  assert.match(list.innerHTML, /剩余 52 条/);
+  search.listeners.compositionstart();
+  type('旧约');
+  t.mock.timers.tick(200);
+  assert.equal(titles().length, 50);
+  search.listeners.compositionend();
+  t.mock.timers.tick(150);
+  assert.deepEqual(titles(), [0]);
+  t.mock.timers.reset();
+  let accepted = false;
+  window.confirm = message => { assert.match(message, /删除.*#1.*纪事0/); return accepted; };
+  await del.listeners.click();
+  assert.equal(c.ledger.episodes.length, 103);
+  assert.equal(c.chatHandle.store.saved, undefined);
+  accepted = true;
+  await del.listeners.click();
+  assert.equal(c.chatHandle.store.saved.episodes.length, 102);
+  assert.deepEqual(titles(), []);
+});
+
 test('chronicle quotes use only grounded extraction text and escape hook content', async t => {
   const { c, ui, container } = await sceneFixture(t);
   applyExtractionBatch(c.ledger, { episodes: [{ title: '约定', summary: '归还', hook: '<img>还伞', quotes: ['甲：明天见', '无中生有'] }] },
@@ -1018,7 +1101,7 @@ test('quick RPG edits round-trip multiline values and separators without rewriti
   const { c, ui, container } = await sceneFixture(t);
   applyExtractionBatch(c.ledger, { rpgPatch: {
     stats: { HP: 100, '心:情：值': '正常\nHP: 0', MP: 20 }, resources: { 钱: '2:3' },
-    inventoryChanges: [{ name: '草|药', qty: 2, note: '止血\n药 | 5' }],
+    inventoryChanges: [{ name: '草|药', op: 'set', qty: 2, note: '止血\n药 | 5' }],
     questChanges: [{ title: '逃|跑', progress: '2/3', note: '山|谷' }],
   } }, { startTurn: 0, endTurn: 1 });
   const original = c.ledger.rpg;
@@ -1100,7 +1183,7 @@ test('archive, retry, backfill and vector completion preserve open editors and b
 test('locked card identities migrate in undo and sparse history, never duplicating on rollback', async t => {
   const { c, ui, action, save } = await sceneFixture(t);
   applyExtractionBatch(c.ledger, { rpgPatch: {
-    stats: { HP: 8 }, resources: { 铜币: 1 }, inventoryChanges: [{ name: '丹', owner: '甲', quality: '下', qty: 2 }],
+    stats: { HP: 8 }, resources: { 铜币: 1 }, inventoryChanges: [{ name: '丹', owner: '甲', quality: '下', op: 'set', qty: 2 }],
     companionChanges: [{ name: '乙', status: '同行' }], questChanges: [{ title: '采药' }],
   } }, { startTurn: 0, endTurn: 0 });
   ui.render();

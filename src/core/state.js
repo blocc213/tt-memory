@@ -860,7 +860,7 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null,
       validUntilTurn: null,
       supersededBy: null,
       evolvedFrom: explicitTarget.id,
-      pinned: Boolean(rawFact.pinned),
+      pinned: trustedUserEdit && Boolean(rawFact.pinned),
       ...(trustedUserEdit ? { userLocked: true } : {}),
       ...perspective,
     };
@@ -928,7 +928,7 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null,
     validUntilTurn: null,
     supersededBy: null,
     evolvedFrom: previousId,
-    pinned: Boolean(rawFact.pinned),
+    pinned: trustedUserEdit && Boolean(rawFact.pinned),
     ...(trustedUserEdit ? { userLocked: true } : {}),
     ...perspective,
   };
@@ -1073,11 +1073,19 @@ export function applyRpgPatch(ledger, patch, turn = null, startTurn = turn) {
   for (const [kind, changes] of [['inventory', patch.inventoryChanges], ['quests', patch.questChanges], ['companions', patch.companionChanges]]) {
     if (!Array.isArray(changes)) continue;
     const rows = rpg[kind] ||= [];
-    for (const raw of changes) {
+    for (let raw of changes) {
       if (!isRecord(raw)) continue;
       const name = safeName(kind === 'quests' ? raw.title || raw.name : raw.name);
       if (!name) continue;
-      if (kind === 'inventory' && ['owner', 'quality'].some(k => raw[k] != null && raw[k] !== '' && !safeName(raw[k]))) continue;
+      if (kind === 'inventory') {
+        if (['add', 'sub', 'consume'].includes(raw.op)) {
+          const qty = quantity(raw.qty);
+          if (!(qty > 0)) continue;
+          raw = { ...raw, op: 'delta', qty: raw.op === 'add' ? qty : -qty };
+        }
+        if (!['set', 'delta', 'remove'].includes(raw.op)) continue;
+        if (['owner', 'quality'].some(k => raw[k] != null && raw[k] !== '' && !safeName(raw[k]))) continue;
+      }
       const key = kind === 'inventory' ? inventoryKey(raw) : name;
       const idx = rows.findIndex(x => (kind === 'inventory' ? inventoryKey(x) : x.name || x.title) === key);
       const prev = rows[idx];
@@ -1354,7 +1362,7 @@ export function applyExtractionBatch(ledger, extraction, {
         hookResolved: false,
         hookResolvedAtTurn: null,
         importance,
-        pinned: Boolean(rawEp.pinned),
+        pinned: false,
         causedBy: Array.isArray(rawEp.causedBy) ? rawEp.causedBy.filter((id) => typeof id === 'string') : [],
       };
       if (ep.hook) {

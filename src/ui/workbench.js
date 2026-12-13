@@ -34,6 +34,7 @@ function esc(str) {
 
 const AUTHORITY_CATEGORIES = { world: '世界', identity: '身份', plot: '主线', rule: '规则' };
 const QUEST_STATUS = { active: '进行中', done: '已完成', failed: '已失败' };
+const EPISODE_PAGE_SIZE = 50;
 const STATE_GROUPS = {
   authority: ['权威常驻状态', { category: '类别', key: '键', value: '值' }],
   stats: ['核心属性', { key: '属性', value: '数值 / 状态' }],
@@ -336,6 +337,7 @@ export class MemoryWorkbenchUI {
   }
 
   resetChatStatus() {
+    this.episodeLimit = EPISODE_PAGE_SIZE;
     this.backfillState = { running: false, text: '', batchSize: 8, includeHidden: false, rangeStart: 1, rangeEnd: '' };
     this.statusMessage = '';
     this.adoptionTask = null;
@@ -599,6 +601,7 @@ export class MemoryWorkbenchUI {
 
   close() {
     this.clearResetConfirm();
+    this.episodeLimit = EPISODE_PAGE_SIZE;
     this.isDraggingGraph = false;
     this.editingEpisodeId = null;
     this.newEpisodeDraft = null;
@@ -1766,6 +1769,8 @@ export class MemoryWorkbenchUI {
     box.querySelectorAll?.('[data-del-fact]')?.forEach((btn) => {
       btn.addEventListener('click', async () => {
         if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        const fact = ledger.facts.find(f => f.id === btn.dataset.delFact);
+        if (!fact || !window.confirm(`确定删除人物事实「${fact.subject}·${fact.predicate}：${fact.object}」？此操作无法撤销。`)) return;
         try {
           await this.ctrl.mutateAndPersistLedger(cand => {
             cand.facts = cand.facts.filter(x => x.id !== btn.dataset.delFact);
@@ -1859,17 +1864,27 @@ export class MemoryWorkbenchUI {
     });
 
     const listWrap = container.querySelector('#ttm-ep-list-wrap');
+    const searchInput = container.querySelector('#ttm-ep-search');
+    const applySearch = () => {
+      if (!searchInput || searchInput.value === this.episodeQuery) return;
+      this.episodeQuery = searchInput.value;
+      this.episodeLimit = EPISODE_PAGE_SIZE;
+    };
+    let searchTimer;
     const renderList = () => {
+      clearTimeout(searchTimer);
       const q = this.episodeQuery.trim().toLowerCase();
-      const baseList = [...(ledger.episodes || [])].reverse();
-      const filtered = baseList.filter((ep) => {
+      const episodes = ledger.episodes || [];
+      const filtered = !q && this.episodeFilter === 'all' ? episodes : episodes.filter((ep) => {
         if (this.episodeFilter === 'pinned' && !ep.pinned) return false;
         if (this.episodeFilter === 'hooks' && getEffectiveHookStatus(ep) !== 'open') return false;
         if (!q) return true;
         const hay = `${ep.title} ${ep.summary} ${(ep.quotes || []).join(' ')} ${(ep.entities || []).join(' ')} ${ep.hook || ''}`.toLowerCase();
         return hay.includes(q);
       });
-      const displayList = this.newEpisodeDraft ? [this.newEpisodeDraft, ...filtered] : filtered;
+      const remaining = Math.max(0, filtered.length - this.episodeLimit);
+      const displayList = filtered.slice(remaining).reverse();
+      if (this.newEpisodeDraft) displayList.unshift(this.newEpisodeDraft);
 
       // Map each chapter's newest episode (in reverse-chronological display) to render a subtle chapter divider above it
       const chapterByAnchorEp = new Map();
@@ -1953,7 +1968,14 @@ export class MemoryWorkbenchUI {
               `;
             }).join('')}
           </ol>
+          ${remaining && !this.editingEpisodeId ? `<button type="button" class="ttm-btn" id="ttm-ep-more">加载更多（剩余 ${remaining} 条）</button>` : ''}
         `;
+
+      listWrap.querySelector('#ttm-ep-more')?.addEventListener('click', () => {
+        if (this.editingEpisodeId) return;
+        this.episodeLimit += EPISODE_PAGE_SIZE;
+        renderList();
+      });
 
       listWrap.querySelectorAll?.('[data-pin-ep]')?.forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -2028,6 +2050,7 @@ export class MemoryWorkbenchUI {
         this.editingEpisodeId = null;
         this.newEpisodeDraft = null;
         this.episodeEditDraft = null;
+        applySearch();
         renderList();
         if (this.pendingBackgroundRefresh) this.refreshIfOpen();
       });
@@ -2097,6 +2120,7 @@ export class MemoryWorkbenchUI {
             if (isDraft) this.newEpisodeDraft = null;
             this.editingEpisodeId = null;
             this.episodeEditDraft = null;
+            applySearch();
             this.setStatus(!synced
               ? '纪事已保存到本地，但检索库同步未完成（可稍后重试）'
               : '纪事已更新并同步至检索库');
@@ -2117,6 +2141,8 @@ export class MemoryWorkbenchUI {
         btn.addEventListener('click', async () => {
           if (!this.isCurrentChatContext(renderedEpoch, ledger)) return;
           const delId = btn.dataset.delEp;
+          const ep = ledger.episodes.find(x => x.id === delId);
+          if (!ep || !window.confirm(`确定删除 #${ep.startTurn + 1} 楼纪事「${ep.title}」？此操作无法撤销。`)) return;
           btn.disabled = true;
           try {
             const applyDel = (cand) => {
@@ -2139,26 +2165,32 @@ export class MemoryWorkbenchUI {
       });
     };
 
-    const searchInput = container.querySelector('#ttm-ep-search');
     let imeComposing = false;
-    searchInput?.addEventListener('compositionstart', () => { imeComposing = true; });
+    const scheduleSearch = () => {
+      if (imeComposing || this.editingEpisodeId) return;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        if (searchInput.isConnected === false || !this.isCurrentChatContext(renderedEpoch, ledger)) return;
+        applySearch();
+        renderList();
+      }, 150);
+    };
+    searchInput?.addEventListener('compositionstart', () => {
+      imeComposing = true;
+      clearTimeout(searchTimer);
+    });
     searchInput?.addEventListener('compositionend', () => {
       imeComposing = false;
-      this.episodeQuery = searchInput.value;
-      if (this.editingEpisodeId) return;
-      renderList();
+      scheduleSearch();
     });
-    searchInput?.addEventListener('input', () => {
-      if (imeComposing) return;
-      this.episodeQuery = searchInput.value;
-      if (this.editingEpisodeId) return;
-      renderList();
-    });
+    searchInput?.addEventListener('input', scheduleSearch);
 
     container.querySelectorAll?.('[data-epf]')?.forEach((btn) => {
       btn.addEventListener('click', () => {
         if (this.editingEpisodeId) return;
+        applySearch();
         this.episodeFilter = btn.dataset.epf;
+        this.episodeLimit = EPISODE_PAGE_SIZE;
         container.querySelectorAll?.('[data-epf]')?.forEach((p) => {
           const active = p.dataset.epf === this.episodeFilter;
           p.classList?.toggle?.('active', active);
@@ -2190,6 +2222,7 @@ export class MemoryWorkbenchUI {
       this.episodeQuery = '';
       if (searchInput) searchInput.value = '';
       this.episodeFilter = 'all';
+      this.episodeLimit = EPISODE_PAGE_SIZE;
       container.querySelectorAll?.('[data-epf]')?.forEach((p) => p.classList?.toggle?.('active', p.dataset.epf === 'all'));
       renderList();
     });

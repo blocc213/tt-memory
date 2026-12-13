@@ -148,7 +148,10 @@ async function runReplayEval() {
   const stable = assembleStablePrefix({ ledger, settings: DEFAULT_GLOBAL_SETTINGS, chat: chatReunion });
   const injReunion = assembleMemoryInjection({
     ledger,
-    recalledEpisodes: recReunion.episodes,
+    recalledEpisodes: recReunion.episodePool,
+    topK: recReunion.topK,
+    rankedLimit: recReunion.rankedLimit,
+    triggeredHooks: recReunion.triggeredHooks,
     participantHooks: recReunion.participantHooks,
     recalledRawChunks: recReunion.rawChunks,
     recalledFactIds: recReunion.recalledFactIds,
@@ -236,8 +239,9 @@ async function runReplayEval() {
     settings: DEFAULT_GLOBAL_SETTINGS, useStableChannel: true, isPreview: true });
   applyExtractionBatch(archive, { episodes: [{ summary: '师父留下封缄。', hook: '启封山河图',
     trigger: { type: 'state_enter', key: '境界', value: '金丹' } }],
-    facts: [{ subject: '师父', predicate: '秘密', object: '秘库藏在枯井底', knownBy: ['守阁人'], epistemic: 'secret', pinned: true }],
+    facts: [{ subject: '师父', predicate: '秘密', object: '秘库藏在枯井底', knownBy: ['守阁人'], epistemic: 'secret' }],
     scene: { presentRoster: [{ name: '师父' }] }, rpgPatch: { stats: { 境界: '筑基' } } }, { startTurn: 0, endTurn: 0 });
+  archive.facts[0].pinned = true;
   longChat[1800].mes = '口头讨论突破金丹。';
   const talk = await preview();
   longChat[1800].mes = '我站起身。';

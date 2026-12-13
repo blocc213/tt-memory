@@ -779,6 +779,8 @@ export function assembleStablePrefix({
 export function assembleMemoryInjection({
   ledger,
   recalledEpisodes = [],
+  topK = Infinity,
+  rankedLimit = topK,
   participantHooks = [],
   triggeredHooks = [],
   recalledRawChunks = [],
@@ -847,11 +849,16 @@ export function assembleMemoryInjection({
     && safeEpisode(ep);
 
   // Priority pool: participant-keyed open promises + recalled episodes (protected by budget reservation!)
+  // Triggered hooks count toward topK while stable-pinned episodes free their dynamic recall slot.
+  const dynamicCap = Math.max(0, topK - emittedHooks.length);
   const priorityMap = new Map();
   for (const ep of participantHooks || []) {
+    if (priorityMap.size >= dynamicCap) break;
     if (available(ep)) priorityMap.set(ep.id, ep);
   }
+  const priorityLimit = Math.min(dynamicCap, priorityMap.size + rankedLimit);
   for (const ep of recalledEpisodes || []) {
+    if (priorityMap.size >= priorityLimit) break;
     if (available(ep) && !priorityMap.has(ep.id)) priorityMap.set(ep.id, ep);
   }
 
