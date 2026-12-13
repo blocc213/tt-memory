@@ -33,6 +33,7 @@ function toolsFixture(overrides = {}, savedForm = false) {
     '#ttm-emb-model': 'new-embedding', '#ttm-emb-format': 'openai',
   };
   for (const [key, value] of Object.entries(values)) container.querySelector(key).value = value;
+  container.querySelector('#ttm-ignore-tags').value = settings.ignoreTags.join(', ');
   if (savedForm) {
     container.querySelector('#ttm-global-enabled').checked = settings.enabled;
     container.querySelector('#ttm-logi-proxy').checked = settings.logisticsApi.useTtProxy;
@@ -42,6 +43,32 @@ function toolsFixture(overrides = {}, savedForm = false) {
   }
   return { ui, ctrl, settings, container, click: (id) => container.querySelector(id).listeners.click() };
 }
+
+test('tools save and clear ignored tags globally, escaping untrusted draft values', async t => {
+  const { controller } = await import('../index.js');
+  const c = new controller.constructor();
+  const previous = globalThis.__TAURITAVERN__;
+  let saved;
+  globalThis.__TAURITAVERN__ = { api: { extension: { store: { async setJson({ value }) { saved = value; } } } } };
+  t.after(() => { if (previous === undefined) delete globalThis.__TAURITAVERN__; else globalThis.__TAURITAVERN__ = previous; });
+  const { ui, container, click } = toolsFixture(c, true);
+  assert.match(container.innerHTML, /id="ttm-ignore-tags"[^>]*value="平行世界"/);
+  const field = container.querySelector('#ttm-ignore-tags');
+  field.value = ' 幕后剧场，parallel_world, 幕后剧场';
+  assert.deepEqual(c.settings.ignoreTags, ['平行世界']);
+  await click('#ttm-save-api');
+  assert.deepEqual(saved.ignoreTags, ['幕后剧场', 'parallel_world']);
+  assert.match(container.innerHTML, /value="幕后剧场, parallel_world"/);
+  field.value = '';
+  await click('#ttm-save-api');
+  assert.deepEqual(saved.ignoreTags, []);
+  assert.deepEqual(c.settings.ignoreTags, []);
+  assert.match(container.innerHTML, /id="ttm-ignore-tags"[^>]*value=""/);
+  ui.settingsDraft = { ...c.settings, ignoreTags: ['"><img src=x onerror=alert(1)>&'] };
+  ui.render();
+  assert.match(container.innerHTML, /&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;&amp;/);
+  assert.doesNotMatch(container.innerHTML, /<img src=x/);
+});
 
 test('workbench discloses excluded sources and rescue requires explicit confirmation', async (t) => {
   const counts = { indexed: 0, expected: 0 };
@@ -80,6 +107,7 @@ test('rescue reads the live vector, L1, proxy and inherited endpoint drafts befo
   let calls = 0;
   for (const [selector, value] of [
     ['#ttm-emb-raw-chunks', false], ['#ttm-raw-chunk-enabled', false], ['#ttm-logi-proxy', false],
+    ['#ttm-ignore-tags', '幕后剧场'],
     ['#ttm-logi-url', 'https://new.test'], ['#ttm-logi-key', 'new-key'], ['#ttm-emb-model', 'new-model'],
     ['#ttm-emb-enabled', false], ['#ttm-logi-source', 'st_current'],
   ]) {

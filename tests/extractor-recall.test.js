@@ -8,6 +8,7 @@ import {
   extractRangeIntoLedger,
   extractStatusBarSnippet,
   parseExtractionResponse,
+  stripIgnoredTagBlocks,
 } from '../src/ai/extractor.js';
 import {
   callLogisticsLlm,
@@ -30,6 +31,7 @@ import {
   normalizeLedger,
   rollbackLedgerToTurn,
 } from '../src/core/state.js';
+import { buildArchivedRawChunks } from '../src/core/chunker.js';
 import { applyConsolidationProposals } from '../src/core/consolidation.js';
 import { isEligibleForMemory, isFactManuallyHidden, isUserManuallyHidden } from '../src/core/hide-manager.js';
 import { TriviumMemoryGraph, fnv1aHex } from '../src/host/tt-host.js';
@@ -121,6 +123,19 @@ function stampArchive(c, chat) {
 
 function mockExtraction(t) {
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ choices: [{ message: { content: '{"episodes":[]}' } }] })));
+}
+
+function tagChangeFixture(t, chat, saveChat) {
+  const c = archivedChatFixture(t, chat, saveChat);
+  c.settings.ignoreTags = [];
+  c.settings.logisticsApi.apiKey = 'test-credential';
+  const previous = globalThis.__TAURITAVERN__;
+  globalThis.__TAURITAVERN__ = { api: { extension: { store: { setJson: t.mock.fn() } } } };
+  t.after(() => {
+    if (previous === undefined) delete globalThis.__TAURITAVERN__;
+    else globalThis.__TAURITAVERN__ = previous;
+  });
+  return c;
 }
 
 const archiveVectors = { enabled: true, embedRawChunks: true, dims: 2, model: 'm', baseUrl: 'https://mock.test/v1', apiKey: 'k', useTtProxy: false };
@@ -278,12 +293,12 @@ test('900-floor v2.0.2 vector archive: unchanged bytes, namespace, all fingerpri
     await freshGraph.syncLedgerToDb('archive', upgraded, cfg, async texts => {
       calls.push(...texts);
       return texts.map(() => [0, 1]);
-    }, { chat });
+    }, { chat, ignoreTags: DEFAULT_GLOBAL_SETTINGS.ignoreTags });
     assert.deepEqual(calls, []);
     assert.equal(upgraded.indexMeta.namespace, namespace);
     assert.deepEqual(upgraded.indexMeta.fingerprints, fingerprints);
     assert.deepEqual(upgraded.indexMeta.nodeMap, nodeMap);
-    assert.equal(freshGraph.getIntegritySummary('archive', upgraded, cfg, { chat }).totalIndexed, 904);
+    assert.equal(freshGraph.getIntegritySummary('archive', upgraded, cfg, { chat, ignoreTags: DEFAULT_GLOBAL_SETTINGS.ignoreTags }).totalIndexed, 904);
   }
   const hidden = { ...fact, epistemic: 'secret', knownBy: ['掌门'] };
   assert.match(graph.factIndexText(hidden), /秘辛·仅掌门知晓/);
@@ -314,7 +329,7 @@ test('900-floor v2.1.0 default fields retain schema 2, byte-identical archive id
   assert.equal(upgraded.indexMeta.schemaVer, 2);
   assert.equal(identity(upgraded), before);
   embeds = 0;
-  await new TriviumMemoryGraph(fixture.api).syncLedgerToDb('v210', upgraded, cfg, embed, { chat });
+  await new TriviumMemoryGraph(fixture.api).syncLedgerToDb('v210', upgraded, cfg, embed, { chat, ignoreTags: DEFAULT_GLOBAL_SETTINGS.ignoreTags });
   assert.equal(embeds, 0);
   assert.equal(identity(upgraded), before);
 });
@@ -339,6 +354,225 @@ test('real generation consumes trigger cooldown only on reply; swipe removes the
   await c.onMessageSwiped(2);
   assert.equal(c.chatHandle.store.saved.episodes[0].trigger.firedAtTurn, undefined);
   assert.match((await c.previewRecallNow()).text, /揭开封条/);
+});
+
+test('ignored blocks precede RPG splitting, extraction, L1 chunking and recent query construction', async t => {
+  const raw = '进城<平行世界>暗线<平行世界>套层</平行世界 >暗尾<details>HP: 999</details></平行世界  >。'
+    + '<details>HP: 80</details><平行世界>未闭合```status\nHP: 777\n```';
+  const chat = [{ mes: raw }, { mes: '<平行世界>支线<details>HP: 555</details></平行世界>' }, { mes: '回家。' }];
+  const { ledger, settings } = archivedChatFixture(t, chat);
+  ledger.mode = 'rpg';
+  const prompts = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    prompts.push(JSON.parse(init.body).messages[1].content);
+    return Response.json({ choices: [{ message: { content: '{"episodes":[]}' } }] });
+  });
+  const batch = await extractRangeIntoLedger({ ledger, settings, chat, startTurn: 0, endTurn: 2 });
+  assert.equal(batch.eligibleCount, 2);
+  assert.match(prompts[0], /进城。\n\[状态栏数值参考\]\nHP: 80/);
+  assert.doesNotMatch(prompts[0], /暗线|套层|暗尾|未闭合|支线|999|777|555/);
+  assert.equal(extractStatusBarSnippet(raw, settings), 'HP: 80');
+  assert.deepEqual(buildArchivedRawChunks(chat, 2, settings).map(c => c.text), ['进城。', '回家。']);
+  const recall = await recallRelevantEpisodes({ ledger, settings, chat, currentTurn: 2 });
+  assert.equal(recall.recentQueryText, '进城。\n回家。');
+  assert.doesNotMatch(recall.queryPreview, /暗线|套层|暗尾|未闭合|支线|999|777|555/);
+});
+
+test('custom names are literal, bounded and nested; clearing the list restores default cleaner behavior', () => {
+  const raw = '甲<幕后剧场>一<parallel_world>二</parallel_world>三</幕后剧场 >乙<a.b>四</a.b><axb>五</axb>';
+  const options = mergeGlobalSettings({ ignoreTags: '幕后剧场，parallel_world,a.b' });
+  assert.equal(cleanSourceMessageText(raw, options), '甲乙五');
+  assert.equal(cleanSourceMessageText('甲<parallel_world>二</parallel_world>乙', options), '甲乙');
+  const ordinary = '1 < 2，3 > 2，<平行世界线>正文</平行世界线><平行世界/>结束';
+  assert.equal(stripIgnoredTagBlocks(ordinary, ['平行世界', '.*', '[', 'x'.repeat(5000), null]), ordinary);
+  const msg = { mes: '正文<平行世界>支线<details>HP: 999</details></平行世界>' };
+  const off = mergeGlobalSettings({ ignoreTags: [] });
+  assert.equal(stripIgnoredTagBlocks(msg.mes, []), msg.mes);
+  assert.equal(cleanSourceMessageText(msg.mes), '正文支线');
+  assert.equal(cleanSourceMessageText(msg.mes, off), '正文支线');
+  assert.equal(extractStatusBarSnippet(msg.mes, off), 'HP: 999');
+  const prompt = settings => buildExtractionMessages(createEmptyLedger('rpg'), [{ turn: 0, msg }],
+    { startTurn: 0, endTurn: 0, ignoreTags: settings.ignoreTags })[1].content;
+  assert.match(prompt(off), /正文支线[\s\S]*HP: 999/);
+  assert.doesNotMatch(prompt(DEFAULT_GLOBAL_SETTINGS), /正文支线|HP: 999/);
+});
+
+test('comments and quoted attributes cannot open or close ignored blocks', () => {
+  const tags = ['平行世界'];
+  const unchanged = '甲\r\n<!-- <平行世界> --> <div title="<平行世界>">正文</div> 乙 ';
+  assert.equal(stripIgnoredTagBlocks(unchanged, tags), unchanged);
+  assert.equal(cleanSourceMessageText(unchanged, { ignoreTags: tags }), '甲\r\n 正文 乙');
+  const raw = `甲<平行世界 condition="1 < 2" next='a > b'>秘密A<!-- </平行世界> -->`
+    + `<span title='</平行世界>'>秘密B</span></平行世界 fake>秘密C</平行世界 >乙`;
+  assert.equal(stripIgnoredTagBlocks(raw, tags), '甲乙');
+  assert.equal(cleanSourceMessageText(raw, { ignoreTags: tags }), '甲乙');
+});
+
+test('unclosed ignored blocks stop inside reasoning and folding boundaries on both L1 and RPG paths', () => {
+  const settings = DEFAULT_GLOBAL_SETTINGS;
+  for (const name of ['think', 'thinking', 'thought', 'reasoning', 'cot', 'analysis', 'details']) {
+    const open = `<${name} title="1 > 0">私密<!-- </${name}> -->`;
+    const tail = `</${name}>正常剧情<details>HP:80</details>`;
+    const mes = `${open}<平行世界>\nHP:999${tail}`;
+    assert.equal(stripIgnoredTagBlocks(mes, settings.ignoreTags), open + tail);
+    assert.equal(cleanSourceMessageText(mes, settings), '正常剧情');
+    assert.equal(extractStatusBarSnippet(mes, settings), 'HP:80');
+    const prompt = buildExtractionMessages(createEmptyLedger('rpg'), [{ turn: 0, msg: { mes } }],
+      { startTurn: 0, endTurn: 0, ignoreTags: settings.ignoreTags })[1].content;
+    assert.match(prompt, /正常剧情\n\[状态栏数值参考\]\nHP:80/);
+    assert.doesNotMatch(prompt, /私密|999/);
+  }
+  const outer = '甲<平行世界><details>HP:999</details></平行世界>乙';
+  assert.equal(stripIgnoredTagBlocks(outer, settings.ignoreTags), '甲乙');
+  assert.equal(extractStatusBarSnippet(outer, settings), '');
+});
+
+test('ordinary comparisons survive final HTML cleanup, L1 chunking and extraction', () => {
+  const mes = '1 < 2，重要剧情。<平行世界>支线</平行世界>关键约定。<br><b title="x > y">结束</b>';
+  const expected = '1 < 2，重要剧情。关键约定。结束';
+  assert.equal(cleanSourceMessageText(mes, DEFAULT_GLOBAL_SETTINGS), expected);
+  assert.equal(cleanSourceMessageText('甲<乙，正文<br/>1 < 2，3 > 2'), '甲<乙，正文1 < 2，3 > 2');
+  assert.equal(buildArchivedRawChunks([{ mes }], 0, DEFAULT_GLOBAL_SETTINGS)[0].text, expected);
+  const prompt = buildExtractionMessages(createEmptyLedger(), [{ turn: 0, msg: { mes } }],
+    { startTurn: 0, endTurn: 0, ignoreTags: DEFAULT_GLOBAL_SETTINGS.ignoreTags })[1].content;
+  assert.ok(prompt.includes(expected));
+});
+
+test('initial RPG request filters each card field independently before clipping', async t => {
+  const c = archivedChatFixture(t, [{ mes: '新楼层' }]);
+  c.ledger.mode = 'rpg';
+  c.settings.ignoreTags.push('幕后剧场');
+  globalThis.SillyTavern.getContext().getCharacterCardFields = () => ({
+    description: `商人<平行世界>${'隐文'.repeat(1000)}`,
+    personality: '开朗<幕后剧场>隐文</幕后剧场>',
+    scenario: '城镇<平行世界>隐文',
+    firstMes: '进入城镇。<平行世界>隐文剧情，HP:999</平行世界>',
+  });
+  mockExtraction(t);
+  await c.manualExtractNow();
+  const prompt = JSON.parse(fetch.mock.calls[0].arguments[1].body).messages[1].content;
+  assert.match(prompt, /角色卡初始设定参考：商人\n开朗\n城镇\n进入城镇。/);
+  assert.doesNotMatch(prompt, /隐文|999/);
+});
+
+test('saving ignore tags during 503 backoff invalidates the prepared batch even if tags are restored', async t => {
+  const c = tagChangeFixture(t, [{ mes: '进城<幕后剧场>私下约定</幕后剧场>' }]);
+  const sleep = Promise.withResolvers();
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => ms === 2000 ? sleep.resolve(fn) : schedule(fn, ms, ...args));
+  t.mock.method(globalThis, 'fetch', async () => new Response('busy', { status: 503 }));
+  const step = c.runExtractionStep(c.stableId, 0, 0);
+  const resume = await sleep.promise;
+  assert.match(fetch.mock.calls[0].arguments[1].body, /私下约定/);
+  await c.updateSettings({ ...c.settings, ignoreTags: ['幕后剧场'] });
+  await c.updateSettings({ ...c.settings, ignoreTags: [] });
+  resume();
+  assert.ok((await step).abortedStale);
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(c.ledger.lastExtractedTurn, -1);
+  assert.equal(c.chatHandle.store.saved, undefined);
+});
+
+test('a tag change during tail replay blocks transport retries and discards prior batches', async t => {
+  const c = tagChangeFixture(t, [{ mes: '进城' }, { mes: '<幕后剧场>秘密</幕后剧场>' }]);
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++attempts === 2) {
+      await c.updateSettings({ ...c.settings, ignoreTags: ['幕后剧场'] });
+      return new Response('max_tokens', { status: 400 });
+    }
+    return Response.json({ choices: [{ message: { content: '{"episodes":[{"summary":"旧规则"}]}' } }] });
+  });
+  await assert.rejects(c.rescanTurnRange({ startFloor: 1, endFloor: 2, batchSize: 1 }), /变动/);
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.equal(c.chatHandle.store.saved, undefined);
+  assert.equal(c.ledger.lastExtractedTurn, -1);
+  assert.deepEqual(c.ledger.episodes, []);
+});
+
+for (const stage of ['ledger', 'adoption']) {
+  test(`a tag change during ${stage} persistence rolls back the stale extraction`, async t => {
+    const chat = [{ mes: '<幕后剧场>秘密</幕后剧场>', is_system: true }];
+    const change = () => c.updateSettings({ ...c.settings, ignoreTags: ['幕后剧场'] });
+    const saveChat = t.mock.fn();
+    saveChat.mock.mockImplementationOnce(change);
+    const c = tagChangeFixture(t, chat, saveChat);
+    const store = c.chatHandle.store;
+    if (stage === 'ledger') {
+      const save = store.setJson.bind(store);
+      store.setJson = async op => {
+        await save(op);
+        if (op.value.lastExtractedTurn === 0) await change();
+      };
+    }
+    mockExtraction(t);
+    await assert.rejects(c.runLegacyBackfill({ includeHidden: true }), /变动/);
+    assert.equal(c.ledger.lastExtractedTurn, -1);
+    assert.equal(store.saved.lastExtractedTurn, -1);
+    assert.ok(isUserManuallyHidden(chat[0]));
+    assert.equal(c.syncHealth.failedRange, null);
+  });
+}
+
+for (const stage of ['search', 'rewrite']) {
+  test(`saving ignore tags during recall ${stage} blocks stale rewrite, retries and rerank`, async t => {
+    const chat = Array.from({ length: 12 }, () => ({ mes: '闲聊' }));
+    chat.at(-1).mes = '上次那件事呢？<幕后剧场>秘密</幕后剧场>';
+    const c = tagChangeFixture(t, chat);
+    c.settings.experimentalQueryRewrite = true;
+    c.settings.rerankApi = { ...c.settings.logisticsApi, enabled: true };
+    c.ledger.dossiers.青衣 = { name: '青衣', core: '商人', updatedAtTurn: 0 };
+    applyExtractionBatch(c.ledger, { episodes: [{ summary: '商人进城', entities: ['青衣'] }] }, { startTurn: 0, endTurn: 0 });
+    const pending = Promise.withResolvers();
+    const hits = [{ payload: { epId: c.ledger.episodes[0].id } }];
+    const db = { searchAdvanced: t.mock.fn(async () => stage === 'search' ? pending.promise : { hits }) };
+    c.db = db;
+    t.mock.method(globalThis, 'fetch', async url => {
+      if (url.endsWith('/rerank')) return Response.json({ results: [{ index: 0, relevance_score: 1 }] });
+      if (stage === 'rewrite') return pending.promise;
+      return Response.json({ choices: [{ message: { content: '{"entities":["青衣"]}' } }] });
+    });
+    const preview = c.previewRecallNow();
+    await new Promise(setImmediate);
+    assert.match(db.searchAdvanced.mock.calls[0].arguments[1].queryText, /秘密/);
+    if (stage === 'rewrite') assert.match(fetch.mock.calls[0].arguments[1].body, /秘密/);
+    await c.updateSettings({ ...c.settings, ignoreTags: ['幕后剧场'] });
+    pending.resolve(stage === 'search' ? { hits } : new Response('max_tokens', { status: 400 }));
+    assert.equal(await preview, null);
+    assert.equal(fetch.mock.callCount(), stage === 'search' ? 0 : 1);
+    assert.equal(c.recallCoordinator.lastPreview, null);
+    c.db = db;
+    await c.previewRecallNow();
+    assert.match(fetch.mock.calls.at(-1).arguments[0], /\/rerank$/);
+    assert.doesNotMatch(fetch.mock.calls.at(-1).arguments[1].body, /秘密/);
+  });
+}
+
+test('same-turn reuse and L1 cache follow tag changes; controller sync and integrity agree without changing turn hashes', async t => {
+  const chat = Array.from({ length: 25 }, () => ({ mes: '闲话' }));
+  chat[0].mes = '<幕后剧场>独一无二的星辰星盘。</幕后剧场>';
+  chat[1].mes = '渡口<幕后剧场>密语</幕后剧场>';
+  chat[24].mes = '独一无二的星辰星盘在哪？<幕后剧场>密语</幕后剧场>';
+  const c = archivedChatFixture(t, chat);
+  c.graph = new TriviumMemoryGraph(createMockGraphDbApi().api);
+  applyExtractionBatch(c.ledger, {}, { startTurn: 0, endTurn: 1 });
+  stampArchive(c, chat);
+  const hashes = structuredClone(c.ledger.turnHashes);
+  const recall = () => c.recallCoordinator.prepareForGeneration({ stableId: c.stableId, ledger: c.ledger, chat,
+    settings: c.settings, currentTurn: 24, db: null });
+  assert.match((await recall()).text, /独一无二的星辰星盘/);
+  assert.ok(await c.syncGraphQuietly());
+  assert.deepEqual(c.getVectorIndexIntegrity().chunks, { expected: 2, indexed: 2 });
+  c.settings.ignoreTags.push('幕后剧场');
+  assert.deepEqual((await recall()).rawChunks, []);
+  assert.deepEqual(c.getVectorIndexIntegrity().chunks, { expected: 1, indexed: 0 });
+  assert.ok(await c.syncGraphQuietly());
+  assert.deepEqual(c.getVectorIndexIntegrity().chunks, { expected: 1, indexed: 1 });
+  assert.equal(c.getVectorIndexIntegrity().complete, true);
+  assert.equal(c.ledger.indexMeta.nodeMap['chk:0:0'], undefined);
+  assert.deepEqual(c.ledger.turnHashes, hashes);
+  c.settings.ignoreTags = [];
+  assert.match((await recall()).text, /独一无二的星辰星盘/);
 });
 
 test('RPG-only status reference rejects reasoning, styles, scripts and decoration, preserves floor attribution', () => {

@@ -12,6 +12,7 @@ import {
   getEffectiveInterval,
   getEffectiveKeepVisible,
   inventoryKey,
+  normalizeIgnoreTags,
   perspectiveLabel,
   planRescan,
   registerAlias,
@@ -2212,6 +2213,7 @@ export class MemoryWorkbenchUI {
     const current = resolveEffectiveSubApi(saved.embeddingApi, saved.logisticsApi);
     const next = resolveEffectiveSubApi(draft.embeddingApi, draft.logisticsApi);
     return draft.enabled !== saved.enabled || draft.enableRawChunkFallback !== saved.enableRawChunkFallback
+      || JSON.stringify(draft.ignoreTags) !== JSON.stringify(saved.ignoreTags)
       || Object.keys(current).some(key => current[key] !== next[key]);
   }
 
@@ -2329,6 +2331,11 @@ export class MemoryWorkbenchUI {
             ${this.renderModelSelectHtml('ttm-logi-model-select', this.fetchedModels.chat, logi.model)}
           </div>
         </div>
+        <label class="ttm-field">
+          <span>忽略的自定义标签（逗号分隔）</span>
+          <input type="text" id="ttm-ignore-tags" placeholder="平行世界, 幕后剧场, 小剧场" value="${esc(Array.isArray(settings.ignoreTags) ? settings.ignoreTags.join(', ') : settings.ignoreTags)}">
+          <small>匹配 &lt;标签&gt;...&lt;/标签&gt; 整块过滤，不进纪事、状态栏、L1 原文或召回；留空即关闭。</small>
+        </label>
         <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;">
           <button type="button" class="ttm-btn" id="ttm-logi-test">测试连接</button>
           <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-save-api">保存全部接口设置</button>
@@ -2697,6 +2704,7 @@ export class MemoryWorkbenchUI {
       return {
         ...settings,
         enabled: container.querySelector('#ttm-global-enabled').checked,
+        ignoreTags: normalizeIgnoreTags(container.querySelector('#ttm-ignore-tags').value),
         memoryScale: container.querySelector('#ttm-memory-scale')?.value || settings.memoryScale || 'standard',
         autoChapterLlm: container.querySelector('#ttm-auto-chapter-llm')
           ? container.querySelector('#ttm-auto-chapter-llm').checked
@@ -3055,6 +3063,9 @@ export class MemoryWorkbenchUI {
     });
 
     const ensureLogisticsReadyBeforeScan = async (draft) => {
+      if (JSON.stringify(draft.ignoreTags) !== JSON.stringify(this.ctrl.settings.ignoreTags)) {
+        throw new Error('忽略标签已更改，请先点击「保存全部接口设置」。');
+      }
       const savedLogi = this.ctrl.settings.logisticsApi;
       const logiDirty = ['source', 'format', 'useTtProxy', 'baseUrl', 'apiKey', 'model']
         .some((k) => savedLogi[k] !== draft.logisticsApi[k]);

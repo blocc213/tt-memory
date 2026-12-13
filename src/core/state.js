@@ -14,6 +14,7 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
   autoDetectMode: true,
   storyInterval: 4,
   rpgInterval: 2,
+  ignoreTags: ['平行世界'],
   autoHide: true,
   keepVisibleTurns: 20,
   autoHideHysteresis: 12,
@@ -83,6 +84,21 @@ function normalizeDictionary(value) {
     : {};
 }
 
+export function normalizeIgnoreTags(value) {
+  const items = typeof value === 'string' ? value.split(/[,，\r\n]/) : value;
+  if (!Array.isArray(items)) return [...DEFAULT_GLOBAL_SETTINGS.ignoreTags];
+  const tags = new Map();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim();
+    if (!/^\p{L}[\p{L}\p{N}_.-]{0,31}$/u.test(name)) continue;
+    const key = name.toLowerCase();
+    if (isSafeKey(key) && !tags.has(key)) tags.set(key, name);
+    if (tags.size === 20) break;
+  }
+  return [...tags.values()];
+}
+
 export function mergeGlobalSettings(saved = {}) {
   const base = cloneJson(DEFAULT_GLOBAL_SETTINGS);
   if (!saved || typeof saved !== 'object') return base;
@@ -99,6 +115,7 @@ export function mergeGlobalSettings(saved = {}) {
     ...base,
     ...saved,
     settingsVersion: 3,
+    ignoreTags: normalizeIgnoreTags(saved.ignoreTags),
     tokenBudget: isUntouchedV1Budget
       ? cloneJson(base.tokenBudget)
       : { ...base.tokenBudget, ...savedBudget },

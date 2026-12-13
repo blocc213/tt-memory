@@ -11,6 +11,7 @@ import {
   editAuthority,
   getActiveFactsAtTurn,
   getRelationTimeline,
+  mergeGlobalSettings,
   normalizeLedger,
   registerAlias,
   resolveCanonicalName,
@@ -34,6 +35,19 @@ import { collectEligibleTurnsInRange } from '../src/ai/extractor.js';
 import { assembleMemoryInjection, assembleStablePrefix, estimateTokens, formatEpisodesBlock } from '../src/core/prompt-assembler.js';
 import { polishChapterWithLlm, syncLocalChapters } from '../src/core/chapters.js';
 import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
+
+test('ignore tags normalize bounded literal names and distinguish a blank setting from a legacy save', () => {
+  const tags = ignoreTags => mergeGlobalSettings({ ignoreTags }).ignoreTags;
+  assert.deepEqual(mergeGlobalSettings({ settingsVersion: 3 }).ignoreTags, ['平行世界']);
+  assert.deepEqual(tags('  幕后剧场， parallel_world,\n幕后剧场\r\nParallel_World, a.b '), ['幕后剧场', 'parallel_world', 'a.b']);
+  assert.deepEqual(tags(' ,，\n'), []);
+  assert.deepEqual(tags([]), []);
+  const longest = '界'.repeat(32);
+  assert.deepEqual(tags([null, {}, 12, '', '__proto__', 'constructor', 'prototype', '---', '<剧场>', 'a b', '.*',
+    'x" onclick="x', `${longest}界`, longest, ' 小剧场 ', '小剧场']), [longest, '小剧场']);
+  const many = Array.from({ length: 25 }, (_, i) => `tag${i}`);
+  assert.deepEqual(tags(many), many.slice(0, 20));
+});
 
 test('bi-temporal facts preserve evolution history instead of overwriting', () => {
   const ledger = createEmptyLedger('story');

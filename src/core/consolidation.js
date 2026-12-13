@@ -19,12 +19,12 @@ function storyAge(ledger, ep, turn) {
   return clock.dayIndex - ep.storyDay;
 }
 
-function milestoneQuotes(ep, chat, userName, charName) {
+function milestoneQuotes(ep, chat, userName, charName, ignoreTags) {
   if (ep.importance !== 'milestone' || !ep.quotes?.length || isMemoryProtected(ep) || !chat?.length
     || isEpisodeManuallyHidden(ep, chat) || hasUnloadedFloorInRange(chat, ep.startTurn, ep.endTurn)) return [];
   // Imported and edited cards can't be trusted on the strength of a nonempty quotes array.
   const evidence = collectEligibleTurnsInRange(chat, ep.startTurn, ep.endTurn)
-    .map(item => quoteEvidence(extractionTurn(item, false, userName || item.msg.name, charName)));
+    .map(item => quoteEvidence(extractionTurn(item, false, userName || item.msg.name, charName, ignoreTags)));
   return verifiedQuotes(ep.quotes, evidence, ep.startTurn, ep.endTurn);
 }
 
@@ -130,7 +130,7 @@ export function applyConsolidationProposals(ledger, proposals, {
   allowedFactIds = null,
   allowedHookIds = null,
   allowedEvidenceIds = null,
-  userName, charName,
+  userName, charName, ignoreTags,
 } = {}) {
   if (!ledger || !Array.isArray(proposals) || proposals.length === 0) {
     return { applied: 0, runId: null, abortedReason: null, ops: [] };
@@ -199,7 +199,7 @@ export function applyConsolidationProposals(ledger, proposals, {
       const holder = canon(raw.holder);
       const object = raw.object.trim();
       if (!ep || ep.endTurn > atTurn || !holder || holders.has(holder) || !object || object.length > 160
-        || !milestoneQuotes(ep, chat, userName, charName).some(q => canon(q.match(/^([^:：]{1,32})[:：].+$/s)?.[1]) === holder)) continue;
+        || !milestoneQuotes(ep, chat, userName, charName, ignoreTags).some(q => canon(q.match(/^([^:：]{1,32})[:：].+$/s)?.[1]) === holder)) continue;
       const previous = ledger.facts.filter(f => f.validUntilTurn === null && f.epistemic === 'belief' && f.predicate === '心结'
         && !f.target && canon(f.subject) === holder);
       const old = previous[0];
@@ -372,7 +372,7 @@ export async function proposeSleepConsolidation(ledger, settings, {
   }).join('\n');
 
   const epLines = recentEpisodes.map(ep => {
-    const quotes = milestoneQuotes(ep, chat, userName, charName);
+    const quotes = milestoneQuotes(ep, chat, userName, charName, settings.ignoreTags);
     const evidence = quotes.length ? ` [里程碑；原话：${quotes.join(' / ')}]` : '';
     return `[${ep.id}] (#${ep.startTurn + 1}-${(ep.endTurn ?? ep.startTurn) + 1}) 《${ep.title}》：${ep.summary}${evidence}`;
   }).join('\n');

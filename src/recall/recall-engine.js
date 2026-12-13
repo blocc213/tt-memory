@@ -56,13 +56,14 @@ function archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName) {
   return true;
 }
 
-function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', charName = '角色' } = {}) {
+function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', charName = '角色', ignoreTags } = {}) {
   const limit = Array.isArray(chat) ? Math.min(Number(maxArchiveTurn), chat.length - 1) : -1;
   if (!(limit >= 0)) {
     return { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
   }
   const cached = ARCHIVE_CHUNK_CACHE.get(chat);
-  if (archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName)) return cached.value;
+  const tagsKey = JSON.stringify(ignoreTags);
+  if (cached?.tagsKey === tagsKey && archiveInputsMatch(cached, chat, maxArchiveTurn, userName, charName)) return cached.value;
 
   const refs = new Array(limit + 1);
   for (let i = 0; i <= limit; i++) {
@@ -78,7 +79,7 @@ function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', char
       : null;
   }
 
-  const chunks = buildArchivedRawChunks(chat, maxArchiveTurn, { userName, charName });
+  const chunks = buildArchivedRawChunks(chat, maxArchiveTurn, { userName, charName, ignoreTags });
   const chunkTokensMap = new Map();
   const chunkTokenLenMap = new Map();
   const chunkDf = new Map();
@@ -97,7 +98,7 @@ function getCachedArchiveIndex(chat, maxArchiveTurn, { userName = '玩家', char
     }
   }
   const value = { chunks, chunkTokensMap, chunkTokenLenMap, chunkDf, tokenToChunks };
-  ARCHIVE_CHUNK_CACHE.set(chat, { maxArchiveTurn, userName, charName, refs, value });
+  ARCHIVE_CHUNK_CACHE.set(chat, { maxArchiveTurn, userName, charName, tagsKey, refs, value });
   return value;
 }
 
@@ -281,7 +282,7 @@ export function findMatchedEntitiesInText(text, candidatesMap) {
  * Builds recall query signals from recent 3 eligible turns + current scene roster & aliases.
  */
 export function buildRecallQuery(chat, ledger, currentTurn, userName = '', model = visibleModelState(ledger, chat, currentTurn),
-  allowed = factAudience(ledger, chat, currentTurn, userName, model.scene), privacy = memoryPrivacy(ledger, allowed)) {
+  allowed = factAudience(ledger, chat, currentTurn, userName, model.scene), privacy = memoryPrivacy(ledger, allowed), settings = {}) {
   const { safeEpisode, safeText, safeTurn } = privacy;
   const recentMessages = [];
   const hi = Math.min((chat?.length ?? 0) - 1, currentTurn);
@@ -290,7 +291,7 @@ export function buildRecallQuery(chat, ledger, currentTurn, userName = '', model
   for (let i = hi; i >= 0 && recentMessages.length < desiredCount; i--) {
     const msg = chat[i];
     if (!msg || !isEligibleForMemory(msg, { includeHidden: false })) continue;
-    const cleaned = cleanSourceMessageText(msg.mes);
+    const cleaned = cleanSourceMessageText(msg.mes, settings);
     if (!cleaned || !safeTurn(i) || !safeText(cleaned)) continue;
     if (recentMessages.length === 0 && ANAPHORA_RE.test(cleaned)) {
       desiredCount = 5;
@@ -375,12 +376,12 @@ function referenceText(text) {
   return String(text || '').replace(/[\s\p{P}]/gu, '');
 }
 
-function citationWeights(chat, currentTurn, index) {
+function citationWeights(chat, currentTurn, index, settings) {
   const replies = [];
   for (let turn = Math.min(currentTurn, (chat?.length ?? 0) - 1); turn >= Math.max(0, currentTurn - 25); turn--) {
     const m = chat[turn];
     if (!isEligibleForMemory(m) || m.is_system || m.is_user || m.role === 'user') continue;
-    replies.push({ turn, text: referenceText(cleanSourceMessageText(m.mes)) });
+    replies.push({ turn, text: referenceText(cleanSourceMessageText(m.mes, settings)) });
   }
   const weights = new Map();
   return ep => {
@@ -686,7 +687,7 @@ async function runExperimentalAnaphoraRewrite({
   chat,
   settings,
   deadline,
-  initialManualHideFp = null,
+  verifyStillCurrent,
   privacy,
   llmFn = callLogisticsLlm,
 }) {
@@ -700,10 +701,7 @@ async function runExperimentalAnaphoraRewrite({
   if (Number.isInteger(lastTurn) && Math.abs(currentTurn - lastTurn) < 3) return [];
   const api = settings.logisticsApi;
   if (!api || api.source === 'st_current' || !api.baseUrl || !api.model) return [];
-  // Abort if manual hides changed while awaiting DB so hidden dialogue is never sent externally
-  if (initialManualHideFp !== null && buildManualHideFingerprint(chat, currentTurn) !== initialManualHideFp) {
-    return [];
-  }
+  if (!verifyStillCurrent()) return [];
 
   // Request-side privacy guard: only include entities with visible, loaded dossier sources & safe chapters!
   const entityWhitelist = Object.keys(visibleModelState(ledger, chat, currentTurn).dossiers).filter(privacy.safeText).slice(-40);
@@ -723,12 +721,13 @@ async function runExperimentalAnaphoraRewrite({
     safeChapters.length ? `章节白名单：\n${safeChapters.map((c) => `${c.id}: 《${c.title}》`).join('\n')}` : '',
   ].filter(Boolean).join('\n');
 
+  const messages = [{ role: 'system', content: sys }, { role: 'user', content: usr }];
+  const refreshMessages = () => {
+    if (!verifyStillCurrent()) throw new Error('召回来源已变动');
+    return messages;
+  };
   try {
-    const raw = await llmFn(
-      [{ role: 'system', content: sys }, { role: 'user', content: usr }],
-      { ...api, maxTokens: 160 },
-      { timeoutMs, chat },
-    );
+    const raw = await llmFn(messages, { ...api, maxTokens: 160 }, { timeoutMs, refreshMessages });
     const parsed = JSON.parse(sanitizeJsonStringLiterals(extractJsonObjectString(raw)));
     const pickedEntities = new Set(
       (Array.isArray(parsed?.entities) ? parsed.entities : [])
@@ -1000,8 +999,11 @@ export async function recallRelevantEpisodes({
   rerankFn = rerankDocuments,
   onStage = null,
   deadlineMs = null,
+  verifyStillCurrent: isCurrent = () => true,
 }) {
   const deadline = Number.isFinite(deadlineMs) ? deadlineMs : (Date.now() + RECALL_TOTAL_BUDGET_MS);
+  const tagsKey = JSON.stringify(settings.ignoreTags);
+  const verifyStillCurrent = () => isCurrent() && JSON.stringify(settings.ignoreTags) === tagsKey;
   const keepVisible = getEffectiveKeepVisible(ledger, settings);
   // Only skip echoing episodes from the immediate unhidden recent tail (last ~6 turns)
   // unless the floor was already auto-hidden (`is_system === true`).
@@ -1016,6 +1018,7 @@ export async function recallRelevantEpisodes({
     stage: 'searching',
     useVec: Boolean(effectiveEmbApi?.enabled && effectiveEmbApi?.dims > 0),
   });
+  if (!verifyStillCurrent()) return null;
 
   const rerankEnabled = Boolean(effectiveRerankApi?.enabled && effectiveRerankApi?.model);
   const candidateLimit = rerankEnabled
@@ -1027,9 +1030,9 @@ export async function recallRelevantEpisodes({
   const model = visibleModelState(ledger, chat, currentTurn);
   const allowed = factAudience(ledger, chat, currentTurn, userName, model.scene);
   const privacy = memoryPrivacy(ledger, allowed, chat);
-  const queryInfo = buildRecallQuery(chat, ledger, currentTurn, userName, model, allowed, privacy);
+  const queryInfo = buildRecallQuery(chat, ledger, currentTurn, userName, model, allowed, privacy, settings);
   const epIndex = getCachedEpisodeIndex(ledger);
-  const weight = citationWeights(chat, currentTurn, epIndex);
+  const weight = citationWeights(chat, currentTurn, epIndex, settings);
   const participantHooks = selectParticipantOpenHooks(ledger, queryInfo, {
     currentTurn,
     visibleStartTurn,
@@ -1055,7 +1058,7 @@ export async function recallRelevantEpisodes({
     ? getCachedArchiveIndex(chat, Math.min(currentTurn, ledger.lastExtractedTurn), {
       userName: userName || '玩家',
       charName: charName || '角色',
-      manualHideFp,
+      ignoreTags: settings.ignoreTags,
     })
     : { chunks: [], chunkTokensMap: new Map(), chunkTokenLenMap: new Map(), chunkDf: new Map(), tokenToChunks: new Map() };
   const eligibleChunks = archiveIndex.chunks.filter(c => canRecallRawChunk(c, currentTurn, fullVisibleStartTurn, chat)
@@ -1106,6 +1109,7 @@ export async function recallRelevantEpisodes({
         } catch (err) {
           console.warn('[TT-Memory] Query embedding failed, using text search:', err?.message || err);
         }
+        if (!verifyStillCurrent()) return null;
       }
 
       // Split TriviumDB searchAdvanced per kind so episodes, facts, and raw_chunks have separate quotas
@@ -1181,6 +1185,7 @@ export async function recallRelevantEpisodes({
       console.warn('[TT-Memory] TriviumDB searchAdvanced fallback to local recall:', err?.message || err);
     }
   }
+  if (!verifyStillCurrent()) return null;
 
   // Fuse DB fact hits + local fact relevance hits via RRF, strictly re-validating against live active facts & manual hide
   const activeFactById = new Map(
@@ -1227,9 +1232,10 @@ export async function recallRelevantEpisodes({
     chat,
     settings,
     deadline,
-    initialManualHideFp: manualHideFp,
+    verifyStillCurrent: () => verifyStillCurrent() && buildManualHideFingerprint(chat, currentTurn) === manualHideFp,
     privacy,
   });
+  if (!verifyStillCurrent()) return null;
   rewriteHits.forEach((ep, rank) => {
     rrfScores.set(ep.id, (rrfScores.get(ep.id) || 0) + 0.8 / (K + rank + 1));
   });
@@ -1341,6 +1347,7 @@ export async function recallRelevantEpisodes({
         candidateCount: liveCombined.length,
         model: effectiveRerankApi.model,
       });
+      if (!verifyStillCurrent()) return null;
       try {
         // Unified focused reranker query leads with latest turn + active roster/hooks so T-2/T-1 boilerplate cannot dilute current-turn props
         const rerankQuery = (queryInfo.focusedQueryText || queryInfo.latestTurnText || queryInfo.rawQueryText).slice(0, 600);
@@ -1403,6 +1410,7 @@ export async function recallRelevantEpisodes({
         rerankReport.error = String(err?.message || err);
         console.warn('[TT-Memory] Rerank failed, falling back to RRF ranking:', err?.message || err);
       }
+      if (!verifyStillCurrent()) return null;
     }
   }
 
@@ -1501,7 +1509,7 @@ export class RecallCoordinator {
       const msg = chat[i];
       window.push(msg && !msg.is_system && isEligibleForMemory(msg) ? turnContentHash(msg) : '');
     }
-    const audience = JSON.stringify([userName, chat?.[currentTurn]?.name, ledger.scene?.presentRoster, window]);
+    const audience = JSON.stringify([userName, chat?.[currentTurn]?.name, ledger.scene?.presentRoster, window, settings?.ignoreTags]);
     // A checkpoint-free swipe can keep the same watermark but has no trusted scene, aliases or RPG state.
     const checkpoint = ledger.undoLog?.at(-1)?.endTurn ?? ledger.sparseCheckpoints?.at(-1)?.endTurn ?? -1;
     return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${checkpoint}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}::${audience}`;
@@ -1568,7 +1576,9 @@ export class RecallCoordinator {
       charName: charName || '角色',
       onStage,
       deadlineMs,
+      verifyStillCurrent: () => this.revision === revision,
     });
+    if (!recalled || this.revision !== revision) return null;
     if (recalled.dbInvalid) this.onInvalidDb?.(db);
 
     const stable = useStableChannel
@@ -1624,10 +1634,10 @@ export class RecallCoordinator {
       elapsedMs: Math.max(1, Date.now() - startedAt),
       timestamp: Date.now(),
     };
-    if (!isPreview && this.revision === revision && this.requestId === requestId) {
+    if (!isPreview && this.requestId === requestId) {
       this.lastCommit = result;
       this.lastPreview = result;
-    } else if (isPreview && this.revision === revision) {
+    } else if (isPreview) {
       this.lastPreview = result;
     }
     return result;

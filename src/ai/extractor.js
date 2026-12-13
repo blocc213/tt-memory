@@ -6,45 +6,81 @@ import {
   cleanName,
   getActiveFactsAtTurn,
   isStoryDelta,
+  normalizeIgnoreTags,
   perspectiveLabel,
   resolveCanonicalName,
 } from '../core/state.js';
 import { callLogisticsLlm, isTransientApiError } from './llm-client.js';
 
+// A comment or quoted attribute consumes its contents before any nested '<' can start a tag.
+const SOURCE_TAG = /<!--[\s\S]*?-->|<(\/\s*)?(\p{L}[\p{L}\p{N}_.:-]*)(\s(?:[^<>"']|"[^"]*"|'[^']*')*)?\/?>/gu;
+const TAG_OR_FENCE = new RegExp(SOURCE_TAG.source + '|```([\\s\\S]*?)```', 'gu');
+const EXTRACTION_BLOCKS = new Set(['think', 'thinking', 'thought', 'reasoning', 'cot', 'analysis', 'style', 'script']);
+const L1_BLOCKS = new Set([...EXTRACTION_BLOCKS, 'details']);
+
 /**
  * Strips hidden CoT tags, collapsible thinking blocks, HTML/style/script status bars,
  * code fences, OOC notes, and prompt delimiter spoofing from raw RP messages before extraction.
  */
-export function cleanSourceMessageText(rawText) {
-  return String(rawText ?? '')
-    .replace(/<(think|thinking|thought|reasoning)>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, '')
-    .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+export function cleanSourceMessageText(rawText, { ignoreTags = [] } = {}) {
+  const source = stripIgnoredTagBlocks(String(rawText ?? ''), ignoreTags);
+  // L1 historically drops only complete blocks; extraction also hides unfinished reasoning.
+  return stripTagBlocks(source, L1_BLOCKS, { dropUnclosed: false })
     .replace(/```[\s\S]*?```/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<\/?(?:新增对话楼层|已知参考上下文|当前RPG状态面板|memory_context)[^>]*>/gi, '')
-    .replace(/<[^>]+>/g, '')
+    .replace(SOURCE_TAG, '')
     .replace(/[（(]\s*OOC\s*[:：][\s\S]*?[)）]/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
-// Separate from the v2.0.2 cleaner: L1 chunk text is part of the paid vector identity.
-function stripReasoning(raw) {
-  const text = String(raw ?? '').replace(/<!--[\s\S]*?(?:-->|$)/g, '');
-  const stack = [];
-  let start = 0, out = '';
-  for (const tag of text.matchAll(/<(\/?)(think|thinking|thought|reasoning|cot|analysis)\b[^>]*>/gi)) {
-    const name = tag[2].toLowerCase();
-    if (!tag[1]) {
-      if (!stack.length) out += text.slice(start, tag.index);
-      stack.push(name);
-    } else if (stack.at(-1) === name) {
+export function stripIgnoredTagBlocks(rawText, ignoreTags) {
+  if (!ignoreTags?.length || !rawText?.includes('<')) return rawText;
+  const names = new Set(normalizeIgnoreTags(ignoreTags).map(name => name.toLowerCase()));
+  return names.size ? stripTagBlocks(rawText, names, { scoped: true }) : rawText;
+}
+
+function* blockTags(text, pattern) {
+  for (const tag of text.matchAll(pattern)) {
+    const [token, closing, name, attrs, fence] = tag;
+    if (fence !== undefined || (name && !token.endsWith('/>') && !(closing && attrs?.trim()))) yield tag;
+  }
+}
+
+function stripTagBlocks(text, names, { scoped = false, dropUnclosed = true } = {}) {
+  if (!text.includes('<')) return text;
+  const stack = [], scopes = [];
+  let cursor = 0, start = 0, out = '';
+  for (const tag of blockTags(text, SOURCE_TAG)) {
+    const [token, closing, rawName] = tag;
+    const name = rawName.toLowerCase();
+    let end = tag.index + token.length;
+    const ignored = names.has(name);
+    const boundary = scoped && L1_BLOCKS.has(name);
+    if (!closing) {
+      if (boundary) scopes.push({ name, depth: stack.length });
+      if (ignored) {
+        if (!stack.length) start = tag.index;
+        stack.push(name);
+      }
+      continue;
+    }
+    if (boundary) {
+      // Truncate unfinished children here, not through the enclosing close or into later prose.
+      if (scopes.at(-1)?.name !== name) continue;
+      const { depth } = scopes.pop();
+      if (stack.length === depth) continue;
+      stack.length = depth;
+      if (!ignored) end = tag.index;
+    } else {
+      if (stack.at(-1) !== name || stack.length === scopes.at(-1)?.depth) continue;
       stack.pop();
-      if (!stack.length) start = tag.index + tag[0].length;
+    }
+    if (!stack.length) {
+      out += text.slice(cursor, start);
+      cursor = end;
     }
   }
-  return stack.length ? out : out + text.slice(start);
+  return out + text.slice(cursor, stack.length && dropUnclosed ? start : undefined);
 }
 
 const COT_LABEL = /\b(?:cot|think(?:ing)?|thoughts?|reasoning|analysis|chain[ -]?of[ -]?thought)\b|思考|思维链|推理过程|内心分析/i;
@@ -52,24 +88,26 @@ const CODE_LABEL = /^(?:js|javascript|ts|typescript|py|python|css|sql|bash|sh|ja
 const STATUS_FIELD = /^[\s{\["'|*•-]*(?:hp|mp|sp|exp|san|str|dex|int|atk|def|lv|status|inventory|quest|stats|气血|生命|法力|魔力|灵力|真气|体力|精力|理智|经验|等级|境界|修为|灵石|金币|银两|积分|好感|声望|属性|资源|状态|物品|道具|背包|装备|技能|功法|任务|(?:主线|支线)(?:任务)?)(?:值|度|栏|进度)?[\s"'*]*[:：=|]\s*\S/i;
 const UNSAFE_STATUS = /\[\s*#|\{\{|\b(?:gm|system|assistant|user|developer)\s*[:：]|\b(?:ooc|ignore|disregard|instructions?|prompt|override|forget|obey|execute)\b|指令|提示词|忽略|无视|系统消息|请你|扮演|输出|旁白|第\s*[\d一二三四五六七八九十]+\s*章/i;
 
-export function extractStatusBarSnippet(rawMes) {
-  return splitSource(rawMes, true).status;
+export function extractStatusBarSnippet(rawMes, { ignoreTags } = {}) {
+  return splitSource(rawMes, true, ignoreTags).status;
 }
 
-function splitSource(raw, isRpg) {
-  const text = stripReasoning(raw).replace(/<(style|script)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '');
+function splitSource(raw, isRpg, ignoreTags) {
+  const source = stripIgnoredTagBlocks(String(raw ?? ''), ignoreTags).replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+  const text = stripTagBlocks(source, EXTRACTION_BLOCKS);
   const stack = [];
   let prose = '', cursor = 0, result = '';
   // A child's status is provisional until every enclosing details block has closed.
-  for (const tag of text.matchAll(/<(\/?)details\b([^>]*)>|```([\s\S]*?)```/gi)) {
+  for (const tag of blockTags(text, TAG_OR_FENCE)) {
+    let block = tag[4];
+    if (block === undefined && tag[2].toLowerCase() !== 'details') continue;
     const preceding = text.slice(cursor, tag.index);
     cursor = tag.index + tag[0].length;
     if (stack.length) stack.at(-1).text += preceding;
     else prose += preceding;
-    let block = tag[3];
     if (block === undefined) {
       if (!tag[1]) {
-        stack.push({ attrs: tag[2], text: '' });
+        stack.push({ attrs: tag[3] || '', text: '' });
         continue;
       }
       if (!stack.length) continue;
@@ -84,8 +122,8 @@ function splitSource(raw, isRpg) {
       continue;
     }
     if (result.length >= 600) continue;
-    const lines = block.replace(/<\/?(?:br|div|p|li|tr|summary)\b[^>]*>/gi, '\n')
-      .replace(/<[^>]+>|```/g, ' ').split(/\r?\n/);
+    const lines = block.replace(SOURCE_TAG, (_, closing, name) => /^(?:br|div|p|li|tr|summary)$/i.test(name) ? '\n' : ' ')
+      .replace(/```/g, ' ').split(/\r?\n/);
     for (const line of lines) {
       const s = cleanName(line.replace(/[─━═╔╗╚╝│┌┐└┘]{2,}|[-=*_~]{3,}/g, ' '));
       if (s.length > 120 || !STATUS_FIELD.test(s) || COT_LABEL.test(s) || UNSAFE_STATUS.test(s) || /[。！？]/.test(s)) continue;
@@ -97,10 +135,10 @@ function splitSource(raw, isRpg) {
   return { body: cleanSourceMessageText(prose), status: result };
 }
 
-export function extractionTurn({ turn, msg }, isRpg, userName = '玩家', charName = '角色') {
+export function extractionTurn({ turn, msg }, isRpg, userName = '玩家', charName = '角色', ignoreTags) {
   return {
     turn, speaker: msg.is_user ? userName : (msg.name || charName),
-    ...splitSource(msg.mes, isRpg),
+    ...splitSource(msg.mes, isRpg, ignoreTags),
   };
 }
 
@@ -266,11 +304,11 @@ export function parseExtractionResponse(rawText, { startTurn, endTurn }) {
 const STATUS_BUDGET = 1800;
 const STATUS_HEADER = '[状态栏数值参考]\n';
 
-function prepareSlice(items, isRpg, userName, charName, endTurn) {
+function prepareSlice(items, isRpg, { userName, charName, endTurn, ignoreTags }) {
   const slice = [];
   let statusBudget = STATUS_BUDGET;
   for (const item of items) {
-    const turn = item.body === undefined ? extractionTurn(item, isRpg, userName, charName) : item;
+    const turn = item.body === undefined ? extractionTurn(item, isRpg, userName, charName, ignoreTags) : item;
     if (!turn.body && !(isRpg && turn.status)) continue;
     if (!turn.body) {
       const size = STATUS_HEADER.length + turn.status.length;
@@ -290,7 +328,7 @@ function prepareSlice(items, isRpg, userName, charName, endTurn) {
  * at 1000+ floors, while keeping canonical names, active facts, and open Chekhov's guns visible.
  */
 export function buildExtractionMessages(ledger, chatSlice, options) {
-  const batch = prepareSlice(chatSlice, ledger.mode === 'rpg', options.userName, options.charName, options.endTurn);
+  const batch = prepareSlice(chatSlice, ledger.mode === 'rpg', options);
   return messagesForBatch(ledger, batch, options);
 }
 
@@ -634,7 +672,7 @@ export async function extractRangeIntoLedger({
   userName,
   charName,
   cardBrief,
-  verifyStillCurrent = () => true,
+  verifyStillCurrent: sourceMatches = () => true,
   onBeforeApply = null,
   includeHidden = false,
   isMidRangeRepair = false,
@@ -643,6 +681,8 @@ export async function extractRangeIntoLedger({
   signal,
 }) {
   signal?.throwIfAborted();
+  const tagsKey = JSON.stringify(settings.ignoreTags);
+  const verifyStillCurrent = () => sourceMatches() && JSON.stringify(settings.ignoreTags) === tagsKey;
   if (!verifyStillCurrent()) return { abortedStale: true };
   if (!Array.isArray(chat) || !Number.isInteger(startTurn) || !Number.isInteger(endTurn) || startTurn < 0 || endTurn < startTurn || endTurn >= chat.length) {
     throw new Error('抽取楼层范围无效');
@@ -651,12 +691,15 @@ export async function extractRangeIntoLedger({
     if (!chat[turn]) throw new Error('抽取范围包含未加载楼层');
   }
   const eligible = collectEligibleTurnsInRange(chat, startTurn, endTurn, { includeHidden });
-  const batch = prepareSlice(eligible, ledger.mode === 'rpg', userName, charName, endTurn);
+  const batch = prepareSlice(eligible, ledger.mode === 'rpg', { userName, charName, endTurn, ignoreTags: settings.ignoreTags });
   const { slice } = batch;
   endTurn = batch.endTurn;
   if (slice.length === 0) {
     if (!isMidRangeRepair) {
-      onBeforeApply?.();
+      if (onBeforeApply) {
+        onBeforeApply();
+        if (!verifyStillCurrent()) return { abortedStale: true };
+      }
       // Push a real undo frame even for empty/OOC skipped batches so rollback never sees a missing-checkpoint gap
       applyExtractionBatch(ledger, {}, { startTurn, endTurn, isMidRangeRepair: false });
     }
@@ -730,7 +773,10 @@ export async function extractRangeIntoLedger({
       });
     }
 
-    onBeforeApply?.();
+    if (onBeforeApply) {
+      onBeforeApply();
+      if (!verifyStillCurrent()) return { abortedStale: true };
+    }
     const applied = applyExtractionBatch(ledger, parsed, {
       startTurn,
       endTurn,

@@ -17,14 +17,14 @@ function quickStringHash(str) {
 /**
  * Strips CoT/reasoning/details/HTML/OOC noise identically to the L2 extractor before chunking raw prose.
  */
-export function cleanRawMessageProse(rawMes) {
-  return cleanSourceMessageText(rawMes)
+export function cleanRawMessageProse(rawMes, options) {
+  return cleanSourceMessageText(rawMes, options)
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function splitTextIntoChunks(text, maxChars = 220) {
-  const clean = cleanRawMessageProse(text);
+export function splitTextIntoChunks(text, maxChars = 220, options) {
+  const clean = cleanRawMessageProse(text, options);
   if (!clean) return [];
   if (clean.length <= maxChars) return [clean];
 
@@ -64,11 +64,8 @@ export function splitTextIntoChunks(text, maxChars = 220) {
  * Builds deterministic L1 raw chunks for archived turns `0..maxArchivedTurn`.
  * Includes auto-hidden / adopted hidden dialogue turns while respecting user manual hides.
  */
-export function buildArchivedRawChunks(chat, maxArchivedTurn, {
-  userName = '玩家',
-  charName = '角色',
-  maxChars = 220,
-} = {}) {
+export function buildArchivedRawChunks(chat, maxArchivedTurn, options = {}) {
+  const { userName = '玩家', charName = '角色', maxChars = 220 } = options;
   if (!Array.isArray(chat) || chat.length === 0 || maxArchivedTurn < 0) return [];
   const hi = Math.min(chat.length - 1, maxArchivedTurn);
   const out = [];
@@ -77,7 +74,7 @@ export function buildArchivedRawChunks(chat, maxArchivedTurn, {
     const msg = chat[turn];
     if (!isEligibleForMemory(msg, { includeHidden: false })) continue;
     const speaker = msg.is_user ? userName : (msg.name || charName);
-    const parts = splitTextIntoChunks(msg.mes, maxChars);
+    const parts = splitTextIntoChunks(msg.mes, maxChars, options);
     for (let partIdx = 0; partIdx < parts.length; partIdx++) {
       const text = parts[partIdx];
       const key = `chk:${turn}:${partIdx}`;

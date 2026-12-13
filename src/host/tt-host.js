@@ -224,6 +224,7 @@ export class TriviumMemoryGraph {
       ? buildArchivedRawChunks(options.chat, ledger.lastExtractedTurn, {
         userName: options.userName || '玩家',
         charName: options.charName || '角色',
+        ignoreTags: options.ignoreTags,
       })
       : [];
 
@@ -657,6 +658,7 @@ export class TriviumMemoryGraph {
         ? buildArchivedRawChunks(chat, ledger.lastExtractedTurn, {
           userName: options.userName || '玩家',
           charName: options.charName || '角色',
+          ignoreTags: options.ignoreTags,
         })
         : []);
     const aliasesFingerprint = this.canonicalAliasesFingerprint(ledger.aliases);

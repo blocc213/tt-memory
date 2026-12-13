@@ -3,6 +3,7 @@
 import {
   collectEligibleTurnsInRange,
   extractRangeIntoLedger,
+  stripIgnoredTagBlocks,
 } from './src/ai/extractor.js';
 import {
   embedTexts,
@@ -93,6 +94,7 @@ class TtMemoryController {
     this.tt = null;
     this.graph = null;
     this.settings = mergeGlobalSettings(DEFAULT_GLOBAL_SETTINGS);
+    this.ignoreTagsRevision = 0;
     this.chatHandle = null;
     this.stableId = '';
     this.ledger = null;
@@ -373,6 +375,7 @@ class TtMemoryController {
       const ctx = getStContext();
       const fields = ctx.getCharacterCardFields?.() || {};
       return [fields.description, fields.personality, fields.scenario, fields.firstMes]
+        .map(field => stripIgnoredTagBlocks(String(field ?? ''), this.settings.ignoreTags))
         .filter(Boolean)
         .join('\n')
         .slice(0, 1600);
@@ -792,6 +795,7 @@ class TtMemoryController {
             userName: this.getUserName(),
             charName: this.getCharName(),
             enableRawChunks: settings.enableRawChunkFallback !== false,
+            ignoreTags: settings.ignoreTags,
             repairTextIndex,
             signal: abortCtrl.signal,
             onProgress: ({ done, total, stage = '正在生成向量' }) => {
@@ -921,7 +925,7 @@ class TtMemoryController {
     return work;
   }
 
-  async saveHideChanges(chat, mutate, start = 0, end = chat.length - 1) {
+  async saveHideChanges(chat, mutate, start = 0, end = chat.length - 1, filterRevision = null) {
     const { ledger, chatEpoch, chatHandle, stableId } = this;
     if (this.savingChat === ledger && ledger) throw new Error('正在保存隐藏楼层，请稍后重试');
     if (chat !== this.getChatArray()) throw new Error('聊天已切换或发生变动');
@@ -942,7 +946,8 @@ class TtMemoryController {
         // A successful host write belongs to the original chat. Never undo it only in RAM or save into another chat.
         stale = this.chatEpoch !== chatEpoch || this.chatHandle !== chatHandle || this.stableId !== stableId
           || this.ledger !== ledger || this.getChatArray() !== chat || getStContext().chatId !== chatId;
-        if (!stale && (ledger?.lastExtractedTurn !== watermark || !unchanged())) {
+        if (!stale && (ledger?.lastExtractedTurn !== watermark || !unchanged()
+          || (filterRevision !== null && this.ignoreTagsRevision !== filterRevision))) {
           restore();
           try {
             await save();
@@ -965,6 +970,7 @@ class TtMemoryController {
     const { ledger, chatEpoch: epoch, stableId, chatHandle } = this;
     const { startTurn, endTurn, includeHidden } = range;
     const watermark = ledger.lastExtractedTurn;
+    const filterRevision = this.ignoreTagsRevision;
     const verify = () => {
       if (this.chatEpoch !== epoch || this.ledger !== ledger || this.chatHandle !== chatHandle
         || this.stableId !== stableId || ledger.lastExtractedTurn !== watermark || !sourceMatches()) {
@@ -982,7 +988,8 @@ class TtMemoryController {
             const chat = this.getChatArray();
             adopted = await this.saveHideChanges(chat, before => adoptHiddenFloorsInRange(
               chat, startTurn, endTurn, before, candidate.invalidatedTurns,
-            ), startTurn, endTurn);
+            ), startTurn, endTurn, filterRevision);
+            if (this.ignoreTagsRevision !== filterRevision) throw new Error('忽略标签已变动，已取消归档');
           }
         } catch (err) {
           // Still inside the same revision-checked write lock; never compensate through the new chat's handle.
@@ -1085,8 +1092,9 @@ class TtMemoryController {
 
   runExtractionStep(expectedStableId, startTurn, endTurn, options = {}) {
     const epoch = this.chatEpoch;
+    const filterRevision = this.ignoreTagsRevision;
     const work = this.extractQueue.then(() => (
-      epoch === this.chatEpoch
+      epoch === this.chatEpoch && filterRevision === this.ignoreTagsRevision
         ? this.extractStep(expectedStableId, startTurn, endTurn, options)
         : { abortedStale: true }
     ));
@@ -1150,7 +1158,9 @@ class TtMemoryController {
     else chatSignal?.addEventListener('abort', onChatAbort, { once: true });
     const stepSignal = stepAbort.signal;
 
-    const sourceMatches = expectedSourceMatches || captureChatRange(chat, startTurn, endTurn);
+    const filterRevision = this.ignoreTagsRevision;
+    const chatMatches = expectedSourceMatches || captureChatRange(chat, startTurn, endTurn);
+    const sourceMatches = () => this.ignoreTagsRevision === filterRevision && chatMatches();
     if (!sourceMatches()) return { abortedStale: true };
     const revision = this.ledgerMutationSeq;
     const ledger = cloneJson(live);
@@ -1222,7 +1232,7 @@ class TtMemoryController {
       chatSignal?.removeEventListener('abort', onChatAbort);
     }
 
-    if (res.abortedStale || this.ledger !== live || this.chatEpoch !== epoch) {
+    if (res.abortedStale || this.ledger !== live || this.chatEpoch !== epoch || this.ignoreTagsRevision !== filterRevision) {
       if (this.syncHealth.state === 'running' || this.syncHealth.state === 'retrying') {
         this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedStableId });
       }
@@ -1404,6 +1414,7 @@ class TtMemoryController {
           atTurn: cand.lastExtractedTurn,
           chat: this.getChatArray(),
           userName: this.getUserName(), charName: this.getCharName(),
+          ignoreTags: this.settings.ignoreTags,
           allowedFactIds: proposed.allowedFactIds,
           allowedHookIds: proposed.allowedHookIds,
           allowedEvidenceIds: proposed.allowedEvidenceIds,
@@ -1628,6 +1639,7 @@ class TtMemoryController {
     const handle = this.chatHandle;
     const expectedId = this.stableId;
     const targetLedger = this.ledger;
+    const filterRevision = this.ignoreTagsRevision;
 
     if (this.rescanning || this.adopting === targetLedger) throw new Error('已有归档或接管任务正在进行，请稍候或先停止当前任务');
     this.stopLegacyBackfill();
@@ -1655,7 +1667,8 @@ class TtMemoryController {
 
       const controller = new AbortController();
       this.backfillAbort = controller;
-      const sourceMatches = captureChatRange(chat, 0, liveMaxTurn);
+      const chatMatches = captureChatRange(chat, 0, liveMaxTurn);
+      const sourceMatches = () => this.ignoreTagsRevision === filterRevision && chatMatches();
       if (this.syncHealth.scope === 'extract') this.setSyncHealth(this.createIdleHealth());
 
       const retireEpisodeIdsOnSuccess = new Set();
@@ -1796,7 +1809,7 @@ class TtMemoryController {
             skipAutoHide: true,
             retryRange,
             retireEpisodeIdsOnSuccess,
-            sourceMatches: () => guards.every(check => check()),
+            sourceMatches: () => this.ignoreTagsRevision === filterRevision && guards.every(check => check()),
           });
           if (res.abortedStale) throw new Error('聊天已切换或发生变动');
           cur = res.endTurn + 1;
@@ -1954,13 +1967,16 @@ class TtMemoryController {
   }
 
   async updateSettings(nextSettings, { awaitGraphSync = false } = {}) {
+    const saved = await saveGlobalSettings(nextSettings);
+    const tagsChanged = JSON.stringify(this.settings.ignoreTags) !== JSON.stringify(saved.ignoreTags);
     const prevEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
-    this.settings = await saveGlobalSettings(nextSettings);
+    this.settings = saved;
+    if (tagsChanged) this.ignoreTagsRevision++;
     const nextEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
-    if (prevEmbKey !== nextEmbKey) {
-      // Cancel any queued/in-flight sync for the old embedding profile immediately so old provider quota is never burned
+    if (prevEmbKey !== nextEmbKey || tagsChanged) {
+      // Queued syncs may still contain raw text excluded by the new filters.
       this.cancelVectorSync();
-      // Detach old DB handle immediately so recall never queries a mismatched embedding space
+      // Keep recall local until the index matches the new settings.
       this.db = null;
     }
     this.recallCoordinator.invalidate();
@@ -1990,6 +2006,7 @@ class TtMemoryController {
       userName: this.getUserName(),
       charName: this.getCharName(),
       enableRawChunks: this.settings.enableRawChunkFallback !== false,
+      ignoreTags: this.settings.ignoreTags,
     }) || null;
   }
 

@@ -217,6 +217,7 @@ function milestone() {
 test('reappraisal needs explicit whitelist, real quote, visible milestone and participant; cap two holders', () => {
   for (const change of [x => delete x.options.allowedEvidenceIds, x => x.options.allowedEvidenceIds = [], x => x.op.holder = '外人',
     x => x.ledger.episodes[0].importance = 'high', x => x.ledger.episodes[0].quotes = [], x => x.chat[0].mes = '伪造原话',
+    x => { x.options.ignoreTags = ['幕后剧场']; x.chat[0].mes = `<幕后剧场>${x.chat[0].mes}</幕后剧场>`; },
     x => x.chat[0].name = '阿蓝', x => x.chat[0].is_system = true, x => x.chat[0] = null, x => x.ledger.episodes[0].pinned = true]) {
     const fixture = milestone();
     change(fixture);
