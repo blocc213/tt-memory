@@ -78,7 +78,7 @@ test('trigger channel outranks pins, spends only episode budget and rolls back m
   const fp = graph.episodeCompositeFp(ledger.episodes[0]);
   const params = { ledger, chat, settings: { ...settings, tokenBudget: { episodes: 65 } }, currentTurn: 30 };
   const output = await new RecallCoordinator().executeRecall({ ...params, useStableChannel: true, isPreview: true });
-  assert.match(output.text, /伏笔触发提醒[\s\S]*揭开封印/);
+  assert.match(output.text, /【条件已满足的未了事项】\n- #1：揭开封印/);
   assert.equal(output.text.split('揭开封印').length, 2);
   assert.doesNotMatch(output.stableText, /揭开封印/);
   const { triggeredHooks } = await recallRelevantEpisodes(params);
@@ -185,7 +185,8 @@ test('quote cooldown uses only visible assistant replies; same-turn swipe and ag
   chat[55] = { mes: `“${quote}。”`, is_user: false };
   assert.equal(await first(), b);
   const committed = await coord.prepareForGeneration(params);
-  assert.match(committed.text, /勿机械背诵或反复复述/);
+  assert.ok(committed.text.includes(`原话：船夫：${quote}`));
+  assert.doesNotMatch(committed.text, /影响语气|机械背诵|反复复述/);
   chat[55] = { mes: '起风了。', is_user: false };
   assert.notEqual(await coord.prepareForGeneration(params), committed);
   const rerank = async () => (await recallRelevantEpisodes({ ...params, settings: { ...settings,

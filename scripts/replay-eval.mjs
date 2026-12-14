@@ -248,7 +248,7 @@ async function runReplayEval() {
   applyExtractionBatch(archive, { rpgPatch: { stats: { 境界: '金丹' } } }, { startTurn: 1799, endTurn: 1799 });
   const actual = await preview();
   record('Trigger / 1800-floor state change without keywords', !talk.text.includes('启封山河图')
-    && /伏笔触发提醒[^\n]*\n- #1：启封山河图/.test(actual.text), `talk=${talk.triggeredHookIds.length}; actual=${actual.triggeredHookIds.length}`);
+    && /【条件已满足的未了事项】\n- #1：启封山河图/.test(actual.text), `talk=${talk.triggeredHookIds.length}; actual=${actual.triggeredHookIds.length}`);
   archive.scene.presentRoster.push({ name: '守阁人' });
   const present = await preview();
   const secret = archive.facts[0].object;

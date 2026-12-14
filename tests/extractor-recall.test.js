@@ -32,6 +32,7 @@ import {
   rollbackLedgerToTurn,
 } from '../src/core/state.js';
 import { buildArchivedRawChunks } from '../src/core/chunker.js';
+import { assembleMemoryInjection, assembleStablePrefix } from '../src/core/prompt-assembler.js';
 import { applyConsolidationProposals } from '../src/core/consolidation.js';
 import { isEligibleForMemory, isFactManuallyHidden, isUserManuallyHidden } from '../src/core/hide-manager.js';
 import { TriviumMemoryGraph, fnv1aHex } from '../src/host/tt-host.js';
@@ -334,6 +335,76 @@ test('900-floor v2.1.0 default fields retain schema 2, byte-identical archive id
   assert.equal(identity(upgraded), before);
 });
 
+test('v2.2.3 neutral prompts preserve facts, secrets and all indexed vectors across 900 floors', async () => {
+  const chat = Array.from({ length: 900 }, (_, i) => ({ name: '青衣', mes: `归途第${i}站。` }));
+  const legacy = createEmptyLedger('rpg');
+  applyExtractionBatch(legacy, { episodes: [
+    { summary: '定下行程', hook: '待取信件' },
+    { summary: '约在渡口会合' },
+    { summary: '收到信件', hook: '拆信', trigger: { type: 'location_enter', target: '渡口' } },
+  ] }, { startTurn: 0, endTurn: 1 });
+  legacy.episodes[0].pinned = true;
+  legacy.episodes[0].quotes = ['青衣：「明早出发。」', '「好。」'];
+  legacy.episodes[1].quotes = ['青衣：「渡口见。」'];
+  applyExtractionBatch(legacy, {
+    scene: { timeAndPlace: '渡口', atmosphere: '暗流涌动', immediateHooks: ['等船'], presentRoster: [{ name: '青衣' }] },
+    facts: [{ subject: '掌柜', predicate: '秘密', object: '密钥藏在井底', epistemic: 'secret', knownBy: ['掌柜'] }],
+    rpgPatch: { stats: { 里程: 900 } },
+  }, { startTurn: 2, endTurn: 899 });
+  const { api } = createMockGraphDbApi();
+  let embeds = 0;
+  const sync = ledger => new TriviumMemoryGraph(api).syncLedgerToDb('v223', ledger, archiveVectors, async texts => {
+    embeds += texts.length;
+    return texts.map(() => [1, 0]);
+  }, { chat });
+  await sync(legacy);
+  assert.equal(embeds, 904);
+  const ledger = normalizeLedger(structuredClone(legacy));
+  const { text: stableText, pinnedEpisodeIds } = assembleStablePrefix({ ledger, chat });
+  const { text } = assembleMemoryInjection({ ledger, chat, currentTurn: 899, settings: DEFAULT_GLOBAL_SETTINGS,
+    stableText, stablePinnedEpisodeIds: pinnedEpisodeIds, recalledEpisodes: ledger.episodes,
+    triggeredHooks: [ledger.episodes[2]], recalledRawChunks: buildArchivedRawChunks(chat, 0) });
+  for (const block of [stableText, text]) {
+    assert.doesNotMatch(block, /潜台词|微动作|勿生硬|播报|编年史|行囊|眼前悬念|未完伏笔|文风|语气|节奏|复述|写作示范/);
+    assert.doesNotMatch(block, /暗流涌动|密钥藏在井底|[「」]/);
+  }
+  assert.match(stableText, /已确认事实须保持一致/);
+  assert.match(stableText, /原话：青衣：明早出发。 \/ 好。 \[未了：待取信件\]/);
+  assert.match(text, /事实、关系、当前状态与承诺须保持一致/);
+  assert.match(text, /不知情的角色不得知道秘辛或据此行动/);
+  assert.match(text, /时空现场：渡口[\s\S]*进行中：等船/);
+  assert.match(text, /【角色状态与物品】/);
+  assert.match(text, /【条件已满足的未了事项】\n- #1：拆信/);
+  assert.match(text, /【历史事件与原话记录】\n- .*原话：青衣：渡口见。/);
+  assert.match(text, /【历史原文片段】\n- \(#1 青衣\)：归途第0站。/);
+  assert.deepEqual(ledger.episodes, legacy.episodes);
+  embeds = 0;
+  await sync(ledger);
+  assert.equal(embeds, 0);
+  assert.deepEqual(ledger.indexMeta.fingerprints, legacy.indexMeta.fingerprints);
+
+  // Stripping 「」 in display quotes must never reconstruct a cross-batch secret in stable or dynamic blocks.
+  const secretLedger = createEmptyLedger('story');
+  applyExtractionBatch(secretLedger, { episodes: [
+    { summary: '城南茶楼听闻' },
+    { summary: '渡口闲谈' },
+  ] }, { startTurn: 0, endTurn: 0 });
+  secretLedger.episodes[0].pinned = true;
+  secretLedger.episodes[0].quotes = ['甲：「青龙」「白虎」'];
+  secretLedger.episodes[1].quotes = ['甲：「青龙」「白虎」'];
+  applyExtractionBatch(secretLedger, {
+    scene: { timeAndPlace: '客栈', presentRoster: [{ name: '阿青' }] },
+    facts: [{ subject: '掌柜', predicate: '口令', object: '青龙白虎', epistemic: 'secret', knownBy: ['掌柜'] }],
+  }, { startTurn: 1, endTurn: 1 });
+  const secretChat = [{ name: '甲', mes: '茶楼' }, { name: '阿青', mes: '客栈' }];
+  const sStable = assembleStablePrefix({ ledger: secretLedger, chat: secretChat });
+  const sDyn = assembleMemoryInjection({ ledger: secretLedger, chat: secretChat, currentTurn: 1,
+    settings: DEFAULT_GLOBAL_SETTINGS, stableText: sStable.text, stablePinnedEpisodeIds: sStable.pinnedEpisodeIds,
+    recalledEpisodes: secretLedger.episodes });
+  assert.doesNotMatch(sStable.text, /青龙白虎/);
+  assert.doesNotMatch(sDyn.text, /青龙白虎/);
+});
+
 test('real generation consumes trigger cooldown only on reply; swipe removes the persisted firing', async t => {
   const chat = [{ mes: '收到信件。' }, { mes: '坐下。', is_user: true }];
   const c = archivedChatFixture(t, chat);
@@ -345,7 +416,7 @@ test('real generation consumes trigger cooldown only on reply; swipe removes the
     scene: { timeAndPlace: '傍晚·渡口' } }, { startTurn: 0, endTurn: 0 });
   await c.previewRecallNow();
   await c.onGenerateIntercept(null, 4096, null, 'normal');
-  assert.match(prompts.join(''), /伏笔触发提醒/);
+  assert.match(prompts.join(''), /【条件已满足的未了事项】\n- #1：揭开封条/);
   assert.equal(c.ledger.episodes[0].trigger.firedAtTurn, undefined);
   chat.push({ mes: '茶凉了。' });
   await c.onMessageReceived();
@@ -1873,8 +1944,8 @@ test('L1 raw dialogue chunk fallback recovers omitted minor props from hidden fl
   });
 
   assert.equal(committed.rawChunks.some((c) => c.turn === 2 && c.text.includes('银怀表')), true);
-  assert.match(committed.text, /【历史原文片段兜底（未归纳细节参考）】/);
-  assert.match(committed.text, /停在子时的银怀表/);
+  assert.match(committed.text, /【历史原文片段】/);
+  assert.ok(committed.text.includes(`：${chat[2].mes}`));
   assert.doesNotMatch(committed.text, /紫金罗盘/);
   // Verbatim quote from turn 1 is already in episode quotes, so not repeated in rawChunks
   assert.equal(committed.rawChunks.some((c) => c.turn === 1), false);
@@ -2799,7 +2870,6 @@ test('v1.1.3 cross-audit backend hardening: cross-protocol key isolation, o3 400
   assert.equal(hideChat[0][USER_VISIBLE_FLAG], true);
 
   // 5. Macro escaping neutralizes {{...}} inside injected memory text
-  const { assembleMemoryInjection } = await import('../src/core/prompt-assembler.js');
   const macroLedger = createEmptyLedger('story');
   applyExtractionBatch(macroLedger, {
     episodes: [{ title: '密信', summary: '信纸上写着 {{setvar::gold::999}}', startTurn: 0, endTurn: 0 }],
@@ -2816,7 +2886,6 @@ test('v1.1.3 cross-audit backend hardening: cross-protocol key isolation, o3 400
 
 test('v1.2.0 2000-floor hardening: attitude synonyms, dossier core/LRU tags, participant hooks, sparse checkpoints, warm-sync fast path, and pin reservation', async () => {
   const { getActiveFactsAtTurn } = await import('../src/core/state.js');
-  const { assembleMemoryInjection } = await import('../src/core/prompt-assembler.js');
 
   // 1. Paraphrased relation predicates ("态度" / "对林晚的态度" / "看法") supersede cleanly into 1 active fact
   const ledger = createEmptyLedger('rpg');

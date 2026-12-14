@@ -152,7 +152,8 @@ test('reconcileAutoHide hides old floors without touching user manual /hide floo
 test('dual-mode prompt assembly hides RPG stats in story mode without deleting RPG data', () => {
   const ledger = createEmptyLedger('rpg');
   applyExtractionBatch(ledger, {
-    scene: { timeAndPlace: '长安夜雨', presentRoster: [{ name: '李星云', attire: '蓑衣', status: '持剑' }] },
+    scene: { timeAndPlace: '长安夜雨', atmosphere: '暗流涌动', immediateHooks: ['等人送信'],
+      presentRoster: [{ name: '李星云', attire: '蓑衣', status: '持剑' }] },
     facts: [{ subject: '李星云', target: '姬如雪', isRelation: true, predicate: '羁绊', object: '彼此信任' }],
     episodes: [{ title: '雨夜赠剑', summary: '在桥头立下三月之约', quotes: ['三月之后，不见不散。'] }],
     rpgPatch: { worldLabel: '江湖录', resources: { 银两: 120 }, inventoryChanges: [{ name: '龙泉剑', op: 'set', qty: 1 }] },
@@ -167,6 +168,10 @@ test('dual-mode prompt assembly hides RPG stats in story mode without deleting R
   assert.match(rpgPrompt.text, /江湖录·状态栏/);
   assert.match(rpgPrompt.text, /银两: 120/);
   assert.match(rpgPrompt.text, /三月之后，不见不散/);
+  assert.match(rpgPrompt.text, /时空现场：长安夜雨/);
+  assert.match(rpgPrompt.text, /进行中：等人送信/);
+  assert.doesNotMatch(rpgPrompt.text, /暗流涌动/);
+  assert.equal(ledger.scene.atmosphere, '暗流涌动');
 
   // Switch mode to story: RPG block disappears from prompt, but ledger.rpg data stays intact!
   ledger.mode = 'story';
