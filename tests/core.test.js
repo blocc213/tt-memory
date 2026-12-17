@@ -871,7 +871,8 @@ test('authority is lock-first and budgeted; only existing unlocked values follow
   }
   applyExtractionBatch(ledger, { authority: [{ key: '地点', value: '旧址' }] }, { startTurn: 0, endTurn: 1, isMidRangeRepair: true });
   const output = assembleMemoryInjection({ ledger, currentTurn: 170, settings: DEFAULT_GLOBAL_SETTINGS });
-  assert.ok(output.text.indexOf('【权威状态（硬设定，须严格遵守）】') < output.text.indexOf('【当前现场备忘】'));
+  assert.match(output.text, /【已记录的核心设定与状态】[\s\S]*【当前现场备忘】/);
+  assert.doesNotMatch(output.text, /硬设定，须严格遵守/);
   assert.match(output.sections.authority, /禁令：不得飞行[\s\S]*地点：第170层/);
   assert.ok(estimateTokens(output.sections.authority) <= 260);
   for (const [cut, expected] of [[169, 169], [105, 100]]) {

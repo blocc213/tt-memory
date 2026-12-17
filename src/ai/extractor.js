@@ -1,6 +1,6 @@
 // Incremental O(1)-window memory extractor, resilient JSON parser & legacy chat backfill runner.
 
-import { factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
+import { factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isRecallableFact, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
 import {
   applyExtractionBatch,
   cleanName,
@@ -386,7 +386,7 @@ function messagesForBatch(ledger, { slice: turns, endTurn, statusBudget }, {
   // Permission to extract a hidden slice does not extend to unrelated L2 references.
   const filterHiddenRefs = Array.isArray(chat);
   const allowed = factAudience(ledger, chat, startTurn, userName, scene);
-  const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter(f => isFactVisible(f, chat, ledger, startTurn) && allowed(f));
+  const activeFacts = getActiveFactsAtTurn(ledger, startTurn).filter(f => isRecallableFact(f, chat, ledger, startTurn, allowed));
   // Entity-grouped reference facts: up to 6 entity groups × 4 most recent facts per entity (with [factId])
   // Mentioned entities come first (rarer/specific before protagonists) so returning NPCs never lose their facts.
   const factsByEntity = new Map();

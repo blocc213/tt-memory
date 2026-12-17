@@ -5,7 +5,7 @@ import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLite
 import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
-import { buildManualHideFingerprint, factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isFactVisible, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
+import { buildManualHideFingerprint, factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isRecallableFact, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
 import { turnContentHash } from '../host/tt-host.js';
 import {
@@ -328,7 +328,7 @@ export function buildRecallQuery(chat, ledger, currentTurn, userName = '', model
     }
   }
   for (const f of ledger.facts || []) {
-    if (!isFactVisible(f, chat, ledger, currentTurn) || !allowed(f)) continue;
+    if (!isRecallableFact(f, chat, ledger, currentTurn, allowed)) continue;
     if (f?.subject && !surfaceToCanon.has(f.subject)) surfaceToCanon.set(f.subject, resolveCanonicalName(ledger.aliases, f.subject));
     if (f?.target && !surfaceToCanon.has(f.target)) surfaceToCanon.set(f.target, resolveCanonicalName(ledger.aliases, f.target));
   }
@@ -943,7 +943,7 @@ export function scoreFactsLocally(ledger, queryInfo, {
   userName = '',
   allowed = factAudience(ledger, chat, currentTurn, userName, visibleModelState(ledger, chat, currentTurn).scene),
 } = {}) {
-  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter(f => isFactVisible(f, chat, ledger, currentTurn) && allowed(f));
+  const activeFacts = getActiveFactsAtTurn(ledger, currentTurn).filter(f => isRecallableFact(f, chat, ledger, currentTurn, allowed));
   if (activeFacts.length === 0) return [];
   const dialogueToks = queryInfo.dialogueTokens || new Set(tokenizeForRecall(queryInfo.rawQueryText));
   const latestToks = queryInfo.latestTurnTokens || dialogueToks;
@@ -1190,7 +1190,7 @@ export async function recallRelevantEpisodes({
   // Fuse DB fact hits + local fact relevance hits via RRF, strictly re-validating against live active facts & manual hide
   const activeFactById = new Map(
     getActiveFactsAtTurn(ledger, currentTurn)
-      .filter(f => isFactVisible(f, chat, ledger, currentTurn) && allowed(f))
+      .filter(f => isRecallableFact(f, chat, ledger, currentTurn, allowed))
       .map((f) => [f.id, f]),
   );
   const factRrfScores = new Map();
@@ -1451,7 +1451,7 @@ export async function recallRelevantEpisodes({
     rawChunkPool: rankedChunkPool,
     recalledFactIds: recalledFactIds.filter(id => {
       const f = activeFactById.get(id);
-      return isFactVisible(f, chat, ledger, currentTurn) && liveAllowed(f);
+      return isRecallableFact(f, chat, ledger, currentTurn, liveAllowed);
     }),
     rerankReport,
     focusEntities: queryInfo.focusEntities,

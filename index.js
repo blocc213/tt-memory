@@ -1413,8 +1413,6 @@ class TtMemoryController {
         const appliedRes = applyConsolidationProposals(cand, proposed.proposals, {
           atTurn: cand.lastExtractedTurn,
           chat: this.getChatArray(),
-          userName: this.getUserName(), charName: this.getCharName(),
-          ignoreTags: this.settings.ignoreTags,
           allowedFactIds: proposed.allowedFactIds,
           allowedHookIds: proposed.allowedHookIds,
           allowedEvidenceIds: proposed.allowedEvidenceIds,

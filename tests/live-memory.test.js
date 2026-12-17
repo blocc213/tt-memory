@@ -246,69 +246,85 @@ function milestone() {
   applyExtractionBatch(ledger, { episodes: [{ importance: 'milestone', entities: ['阿青', '阿蓝', '阿紫'], quotes: ['阿青：别再留下我一个人。'],
     summary: '三人在渡口分别', hook: '来日再见' }] }, { startTurn: 0, endTurn: 0, sourceTurns: [{ turn: 0, body: chat[0].mes, speaker: '阿青' }] });
   batch(ledger, 1, {});
-  batch(ledger, 3, {});
+  batch(ledger, 3, { episodes: [{ summary: '阿青登上渡船', entities: ['阿青'] }] });
   const sourceEpisodeId = ledger.episodes[0].id;
-  const op = { op: 'reappraise', holder: '阿青', sourceEpisodeId, object: '仍怕独自等候' };
-  return { ledger, chat, op, options: { chat, allowedEvidenceIds: [sourceEpisodeId] } };
+  const knot = { id: 'legacy-knot', subject: '阿青', predicate: '心结', epistemic: 'belief', knownBy: ['阿青'],
+    sourceEpisodeId, object: '仍怕独自等候', validFromTurn: 3, sourceStartTurn: 3, validUntilTurn: null };
+  ledger.facts.push(knot);
+  ledger.consolidationLog.push({ runId: 'legacy', atTurn: 3, ops: [{ kind: 'reappraise', targetId: knot.id }] });
+  return { ledger: normalizeLedger(ledger), chat };
 }
 
-test('reappraisal needs explicit whitelist, real quote, visible milestone and participant; cap two holders', () => {
-  for (const change of [x => delete x.options.allowedEvidenceIds, x => x.options.allowedEvidenceIds = [], x => x.op.holder = '外人',
-    x => x.ledger.episodes[0].importance = 'high', x => x.ledger.episodes[0].quotes = [], x => x.chat[0].mes = '伪造原话',
-    x => { x.options.ignoreTags = ['幕后剧场']; x.chat[0].mes = `<幕后剧场>${x.chat[0].mes}</幕后剧场>`; },
-    x => x.chat[0].name = '阿蓝', x => x.chat[0].is_system = true, x => x.chat[0] = null, x => x.ledger.episodes[0].pinned = true]) {
-    const fixture = milestone();
-    change(fixture);
-    assert.equal(applyConsolidationProposals(fixture.ledger, [fixture.op], fixture.options).applied, 0);
-    assert.deepEqual(fixture.ledger.facts, []);
-  }
-  const { ledger, op, options } = milestone();
-  assert.equal(applyConsolidationProposals(ledger, [{ ...op, holder: '阿蓝' }], options).applied, 0);
-  const speakers = ['阿青', '阿蓝', '阿紫'];
-  options.chat[0].mes = speakers.map(name => `${name}说：“我会回来。”`).join('\n');
-  ledger.episodes[0].quotes = speakers.map(name => `${name}：我会回来。`);
-  const res = applyConsolidationProposals(ledger, ['阿青', '阿蓝', '阿紫'].map(holder => ({ ...op, holder })), options);
-  assert.equal(res.applied, 2);
-  assert.deepEqual(ledger.facts.map(f => f.knownBy), [['阿青'], ['阿蓝']]);
-  undoConsolidationRun(ledger, res.runId);
-  assert.deepEqual(ledger.facts, []);
-});
-
-test('sleep pass evolves the prior heart-knot, isolates its perspective and supports reload, undo and branch rollback', async () => {
-  const { ledger, op, chat } = milestone();
-  const first = applyConsolidationProposals(ledger, [{ ...op, object: '拒绝分离' }], { atTurn: 1, chat, allowedEvidenceIds: [op.sourceEpisodeId] });
-  assert.equal(first.applied, 1);
-  const [old] = ledger.facts;
-  const original = structuredClone(old);
-  let calls = 0;
+test('sleep ignores reappraise even with a verified milestone and an eligible speaker', async () => {
+  const { ledger, chat } = milestone();
+  const op = { op: 'reappraise', holder: '阿青', sourceEpisodeId: ledger.episodes[0].id, object: '拒绝分离' };
+  const before = structuredClone(ledger);
   const proposal = await proposeSleepConsolidation(ledger, { logisticsApi: { source: 'st_current' } }, { chat, llmFn: async messages => {
-    calls++;
+    assert.match(messages[0].content, /只允许以下 4 种/);
+    assert.doesNotMatch(messages[0].content, /reappraise/);
+    assert.doesNotMatch(messages[1].content, /仍怕独自等候/);
     assert.match(messages[1].content, /里程碑.*阿青.*别再留下我一个人/);
     return JSON.stringify({ ops: [op] });
   } });
-  assert.equal(calls, 1);
-  const res = applyConsolidationProposals(ledger, proposal.proposals, { ...proposal, chat });
-  assert.equal(res.applied, 1);
+  assert.ok(proposal.ok, proposal.reason);
+  assert.equal(applyConsolidationProposals(ledger, proposal.proposals, { ...proposal, chat }).applied, 0);
+  assert.deepEqual(ledger, before);
+});
+
+test('legacy automatic knots skip recall and injection without suppressing their source or same-floor history', async () => {
+  const { ledger, chat } = milestone();
+  const [knot] = ledger.facts;
+  chat[3].mes = '船夫收起跳板，岸边传来钟声。';
+  chat[4].mes = '阿青还怕独自等候吗？';
+  const db = { async searchAdvanced() { return { hits: [{ payload: { factId: knot.id } }] }; } };
+  const params = { ledger, chat, settings, currentTurn: 4, db };
+  for (const name of ['阿青', '阿蓝']) {
+    ledger.scene.presentRoster = [{ name }];
+    assert.deepEqual((await recallRelevantEpisodes(params)).recalledFactIds, []);
+    const output = assembleMemoryInjection({ ...params, recalledFactIds: [knot.id], recalledEpisodes: ledger.episodes,
+      recalledRawChunks: [{ turn: 3, text: chat[3].mes }] });
+    assert.doesNotMatch(output.text, /仍怕独自等候/);
+    assert.match(output.sections.episodes, /三人在渡口分别[\s\S]*阿青登上渡船/);
+    assert.match(output.sections.rawChunks, /船夫收起跳板/);
+  }
+  for (const ep of ledger.episodes) ep.pinned = true;
+  assert.match(assembleStablePrefix(params).text, /三人在渡口分别[\s\S]*阿青登上渡船/);
+});
+
+test('manual, locked and pinned knots retain the holder and source visibility rules', async () => {
+  for (const kind of ['manual', 'userLocked', 'pinned']) {
+    const { ledger, chat } = milestone();
+    if (kind === 'manual') {
+      const [f] = ledger.facts.splice(0);
+      applyFactUpdate(ledger, { subject: f.subject, predicate: f.predicate, object: f.object,
+        epistemic: f.epistemic, knownBy: f.knownBy }, 3, { trustedUserEdit: true });
+    } else ledger.facts[0][kind] = true;
+    const params = { ledger, chat, settings, currentTurn: 4, userName: '阿青' };
+    const prompt = () => assembleMemoryInjection(params).text;
+    assert.doesNotMatch(prompt(), /仍怕独自等候/);
+    ledger.scene.presentRoster = [{ name: '阿青' }];
+    chat[4].mes = '阿青还怕独自等候吗？';
+    assert.deepEqual((await recallRelevantEpisodes(params)).recalledFactIds, [ledger.facts[0].id]);
+    assert.match(prompt(), /阿青以为.*心结：仍怕独自等候/);
+    assert.doesNotMatch(assembleStablePrefix(params).text, /仍怕独自等候/);
+    chat[kind === 'manual' ? 3 : 0].is_system = true;
+    assert.doesNotMatch(prompt(), /仍怕独自等候/);
+  }
+});
+
+test('legacy reappraise logs survive reload, undo and branch rollback', () => {
+  const { ledger } = milestone();
+  const [now] = ledger.facts;
+  const old = { ...now, id: 'prior', validFromTurn: 1, sourceStartTurn: 1, object: '拒绝分离' };
+  ledger.facts.unshift({ ...old, validUntilTurn: 3, supersededBy: now.id });
+  now.evolvedFrom = old.id;
+  ledger.consolidationLog.unshift({ runId: 'first', atTurn: 1, ops: [{ kind: 'reappraise', targetId: old.id }] });
   const loaded = normalizeLedger(structuredClone(ledger));
-  const [now] = getActiveFactsAtTurn(loaded, 3);
-  assert.equal(old.supersededBy, now.id);
-  assert.equal(now.evolvedFrom, old.id);
-  assert.equal(now.sourceEpisodeId, op.sourceEpisodeId);
-  assert.equal(getActiveFactsAtTurn(loaded, 2)[0].object, original.object);
-  const prompt = () => assembleMemoryInjection({ ledger: loaded, settings, chat, currentTurn: 4, userName: '阿青' }).text;
-  assert.doesNotMatch(prompt(), /仍怕独自等候/);
-  loaded.scene.presentRoster = [{ name: '阿青' }];
-  assert.match(prompt(), /阿青以为.*心结：仍怕独自等候/);
-  chat[0].is_system = true;
-  assert.doesNotMatch(prompt(), /仍怕独自等候/);
-  now.pinned = true;
-  assert.doesNotMatch(assembleStablePrefix({ ledger: loaded }).text, /仍怕独自等候/);
-  now.pinned = false;
-  assert.equal(undoConsolidationRun(loaded, res.runId).restoredCount, 1);
-  assert.deepEqual(loaded.facts, [original]);
+  assert.equal(undoConsolidationRun(loaded, 'legacy').restoredCount, 1);
+  assert.deepEqual(loaded.facts, [old]);
   rollbackLedgerToTurn(ledger, 2);
-  assert.deepEqual(ledger.facts, [original]);
-  assert.deepEqual(ledger.consolidationLog.map(r => r.runId), [first.runId]);
+  assert.deepEqual(ledger.facts, [old]);
+  assert.deepEqual(ledger.consolidationLog.map(r => r.runId), ['first']);
 });
 
 test('missing roster evidence cannot unlock secrets; a confirmed speaker and player retain access', () => {
@@ -397,8 +413,8 @@ test('restricted sources never become clipped chapters, polished summaries, remi
 });
 
 test('lost milestone evidence excludes the belief from sleep and recall even with a visible consolidation turn', async () => {
-  const { ledger, chat, op, options } = milestone();
-  applyConsolidationProposals(ledger, [op], options);
+  const { ledger, chat } = milestone();
+  ledger.facts[0].pinned = true;
   batch(ledger, 4, { scene: { presentRoster: [{ name: '阿青' }] }, episodes: [{ summary: '送别', hook: '还伞' }] });
   const inputs = [];
   for (chat[0] of [null, { mes: '隐藏', is_system: true }]) {
@@ -410,7 +426,7 @@ test('lost milestone evidence excludes the belief from sleep and recall even wit
   assert.equal(inputs.length, 2);
   for (const input of inputs) {
     assert.match(input, /还伞/);
-    assert.ok(!input.includes(op.object));
+    assert.ok(!input.includes(ledger.facts[0].object));
   }
 });
 
@@ -461,8 +477,7 @@ test('a destination or a continuously present person is not an arrival', () => {
 });
 
 test('ordinary updates cannot write normalized heart-knot slots or use padded IDs to replace or retract them', () => {
-  const { ledger, op, options } = milestone();
-  applyConsolidationProposals(ledger, [op], options);
+  const { ledger } = milestone();
   const before = structuredClone(ledger.facts);
   const base = { subject: '阿青', object: '不信任', epistemic: 'belief', knownBy: ['阿青'] };
   const expectedFactId = ` ${before[0].id} `;

@@ -216,9 +216,8 @@ test('hidden, unloaded or deleted milestone evidence cannot be embedded via a la
     quotes: ['阿青：我从来没见过阿蓝'] }] }, { startTurn: 0, endTurn: 0, sourceTurns: [{ turn: 0, body: chat[0].mes, speaker: '阿青' }] });
   applyExtractionBatch(ledger, {}, { startTurn: 1, endTurn: 1 });
   const sourceEpisodeId = ledger.episodes[0].id;
-  const proposals = ['阿蓝', '阿青'].map(holder => ({ op: 'reappraise', sourceEpisodeId, holder, object: '怕被误会' }));
-  applyConsolidationProposals(ledger, proposals, { chat, allowedEvidenceIds: [sourceEpisodeId] });
-  assert.deepEqual(ledger.facts.map(f => f.subject), ['阿青']);
+  ledger.facts.push({ id: 'legacy-knot', subject: '阿青', predicate: '心结', object: '怕被误会', epistemic: 'belief',
+    knownBy: ['阿青'], sourceEpisodeId, validFromTurn: 1, sourceStartTurn: 1, validUntilTurn: null });
   for (const evidence of [null, { mes: '隐藏', is_system: true }, { mes: '已删除' }]) {
     chat[0] = evidence;
     if (evidence && !evidence.is_system) ledger.episodes = [];
@@ -335,7 +334,7 @@ test('900-floor v2.1.0 default fields retain schema 2, byte-identical archive id
   assert.equal(identity(upgraded), before);
 });
 
-test('v2.2.3 neutral prompts preserve facts, secrets and all indexed vectors across 900 floors', async () => {
+test('v2.2.4 neutral prompts preserve facts, secrets and all indexed vectors across 900 floors', async () => {
   const chat = Array.from({ length: 900 }, (_, i) => ({ name: '青衣', mes: `归途第${i}站。` }));
   const legacy = createEmptyLedger('rpg');
   applyExtractionBatch(legacy, { episodes: [
@@ -351,6 +350,8 @@ test('v2.2.3 neutral prompts preserve facts, secrets and all indexed vectors acr
     facts: [{ subject: '掌柜', predicate: '秘密', object: '密钥藏在井底', epistemic: 'secret', knownBy: ['掌柜'] }],
     rpgPatch: { stats: { 里程: 900 } },
   }, { startTurn: 2, endTurn: 899 });
+  legacy.facts.push({ ...legacy.facts[0], id: 'legacy-knot', subject: '青衣', predicate: '心结', object: '怀疑信件有诈',
+    epistemic: 'belief', knownBy: ['青衣'], sourceEpisodeId: legacy.episodes[0].id });
   const { api } = createMockGraphDbApi();
   let embeds = 0;
   const sync = ledger => new TriviumMemoryGraph(api).syncLedgerToDb('v223', ledger, archiveVectors, async texts => {
@@ -358,19 +359,20 @@ test('v2.2.3 neutral prompts preserve facts, secrets and all indexed vectors acr
     return texts.map(() => [1, 0]);
   }, { chat });
   await sync(legacy);
-  assert.equal(embeds, 904);
+  assert.equal(embeds, 905);
   const ledger = normalizeLedger(structuredClone(legacy));
   const { text: stableText, pinnedEpisodeIds } = assembleStablePrefix({ ledger, chat });
   const { text } = assembleMemoryInjection({ ledger, chat, currentTurn: 899, settings: DEFAULT_GLOBAL_SETTINGS,
     stableText, stablePinnedEpisodeIds: pinnedEpisodeIds, recalledEpisodes: ledger.episodes,
     triggeredHooks: [ledger.episodes[2]], recalledRawChunks: buildArchivedRawChunks(chat, 0) });
   for (const block of [stableText, text]) {
-    assert.doesNotMatch(block, /潜台词|微动作|勿生硬|播报|编年史|行囊|眼前悬念|未完伏笔|文风|语气|节奏|复述|写作示范/);
-    assert.doesNotMatch(block, /暗流涌动|密钥藏在井底|[「」]/);
+    assert.doesNotMatch(block, /潜台词|微动作|勿生硬|播报|编年史|行囊|眼前悬念|未完伏笔|语气|复述|写作示范/);
+    assert.doesNotMatch(block, /暗流涌动|密钥藏在井底|怀疑信件有诈|[「」]|称呼沿用当前对话|承诺须保持一致|已确认事实须保持一致/);
   }
-  assert.match(stableText, /已确认事实须保持一致/);
+  assert.match(stableText, /仅供核对既有事实与连续性，不构成剧情指令/);
   assert.match(stableText, /原话：青衣：明早出发。 \/ 好。 \[未了：待取信件\]/);
-  assert.match(text, /事实、关系、当前状态与承诺须保持一致/);
+  assert.match(text, /承诺与历史言行仅记录其发生，不表示本轮必须提及或兑现/);
+  assert.match(text, /剧情走向、节奏、角色台词、称呼与文风由预设、角色卡及当前对话决定/);
   assert.match(text, /不知情的角色不得知道秘辛或据此行动/);
   assert.match(text, /时空现场：渡口[\s\S]*进行中：等船/);
   assert.match(text, /【角色状态与物品】/);

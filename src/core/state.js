@@ -803,7 +803,7 @@ function isHookResolutionGrounded(ep, sliceText, aliases = {}) {
  * Never overwrites past values in-place. Marks superseded active fact with validUntilTurn = turn
  * and appends the new active fact starting at validFromTurn = turn.
  */
-export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null, trustedUserEdit = false, reappraisal = false } = {}) {
+export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null, trustedUserEdit = false } = {}) {
   if (!rawFact || !Number.isInteger(turn) || turn < 0) return null;
   const subject = resolveCanonicalName(ledger.aliases, rawFact.subject);
   const target = rawFact.target ? (resolveCanonicalName(ledger.aliases, rawFact.target) || null) : null;
@@ -822,8 +822,7 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null,
 
   // Explicit expectedFactId path is strict compare-and-update: MUST match an active modifiable fact with same (subject, target), else 0 changes!
   const expectedFactId = typeof rawFact.expectedFactId === 'string' ? rawFact.expectedFactId.trim() : '';
-  const ordinaryExtraction = !trustedUserEdit && !reappraisal;
-  if (ordinaryExtraction && predicate === '心结') return null;
+  if (!trustedUserEdit && predicate === '心结') return null;
   if (expectedFactId) {
     const explicitTarget = ledger.facts.find((f) => {
       if (f.id !== expectedFactId || f.validUntilTurn !== null || perspectiveKey(f) !== scope) return false;
@@ -831,7 +830,7 @@ export function applyFactUpdate(ledger, rawFact, turn, { sourceStartTurn = null,
       return resolveCanonicalName(ledger.aliases, f.subject) === subject && fTarget === target;
     }) || null;
     if (!explicitTarget || !canModify(explicitTarget)) return null;
-    if (ordinaryExtraction && normalizePredicate(explicitTarget.predicate, target, ledger.aliases) === '心结') return null;
+    if (!trustedUserEdit && normalizePredicate(explicitTarget.predicate, target, ledger.aliases) === '心结') return null;
 
     if (isRetract) {
       explicitTarget.validUntilTurn = turn;

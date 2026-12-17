@@ -2,7 +2,7 @@
 // and strictly avoids touching user-manually-hidden (`is_system: true` without our flag) floors,
 // unless explicitly adopted during a user-initiated legacy backfill.
 
-import { dossierSources, resolveCanonicalName } from './state.js';
+import { dossierSources, isMemoryProtected, resolveCanonicalName } from './state.js';
 
 export const OWNED_HIDE_FLAG = 'tt_memory_hidden';
 export const ADOPTED_HIDE_FLAG = 'tt_memory_adopted';
@@ -148,6 +148,22 @@ export function isFactVisible(fact, chat, ledger, turn) {
   return factVisibility(fact, chat, ledger, turn) === 'visible';
 }
 
+function isAutoHeartKnot(f) {
+  return f.predicate === '心结' && f.epistemic === 'belief' && Boolean(f.sourceEpisodeId) && !isMemoryProtected(f);
+}
+
+function hasVisibleFactSource(f, chat, ledger, turn) {
+  // Manual knots have a floor but no milestone. Keep the vector index's evidence rules unchanged.
+  if (f.predicate === '心结' && !f.sourceEpisodeId) {
+    return !isFactManuallyHidden(f, chat) && !hasUnloadedFloorInRange(chat, f.sourceStartTurn ?? f.validFromTurn, f.validFromTurn);
+  }
+  return isFactVisible(f, chat, ledger, turn);
+}
+
+export function isRecallableFact(f, chat, ledger, turn, allowed) {
+  return !isAutoHeartKnot(f) && hasVisibleFactSource(f, chat, ledger, turn) && allowed(f);
+}
+
 // Focus includes names mentioned in passing; only the visible roster and actual speaker grant access.
 export function factAudience(ledger, chat, turn, userName, scene) {
   const canon = name => resolveCanonicalName(ledger.aliases, name);
@@ -157,7 +173,7 @@ export function factAudience(ledger, chat, turn, userName, scene) {
   const speakers = new Set([canon('玩家'), canon(userName)]);
   if (isEligibleForMemory(sender) && !sender.is_system) speakers.add(canon(sender.name));
   return f => {
-    if (f.predicate === '心结') return present.has(canon(f.knownBy?.[0] || f.subject)) && isFactVisible(f, chat, ledger, turn);
+    if (f.predicate === '心结') return present.has(canon(f.knownBy?.[0] || f.subject)) && hasVisibleFactSource(f, chat, ledger, turn);
     if (!['secret', 'belief'].includes(f.epistemic)) return true;
     if (!missingRoster && (!present.size || !f.knownBy?.length)) return true;
     return Boolean(f.knownBy?.some(name => present.has(canon(name)) || speakers.has(canon(name))));
@@ -170,7 +186,8 @@ export function publicFact(f) {
 
 // Check unabridged sources, not snippets generated from them. A batch can also contain unrelated public events.
 export function memoryPrivacy(ledger, allowed = publicFact, chat = null) {
-  const restricted = (ledger.facts || []).filter(f => !allowed(f));
+  // A retired inference is not a secret: never restrict its source episode or consolidation floor.
+  const restricted = (ledger.facts || []).filter(f => !isAutoHeartKnot(f) && !allowed(f));
   const overlaps = (f, start, end) => start <= f.validFromTurn && end >= (f.sourceStartTurn ?? f.validFromTurn);
   const safeTurn = turn => !restricted.some(f => overlaps(f, turn, turn));
   const related = (f, text, sameSource) => {

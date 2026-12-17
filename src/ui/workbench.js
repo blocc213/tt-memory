@@ -2404,7 +2404,7 @@ export class MemoryWorkbenchUI {
           </label>
           <label class="ttm-field-inline" title="每约 100 楼空闲时在后台清理重复旧事实、标记休眠伏笔；永不物理删除，永不修改已钉住/手改条目，随时可一键撤销">
             <input type="checkbox" class="ttm-switch" id="ttm-auto-sleep-cons" ${settings.autoSleepConsolidation !== false ? 'checked' : ''}>
-            <span>每 100 楼空闲自动整理重复事实、沉寂伏笔与人物心结</span>
+            <span>每 100 楼空闲自动整理重复事实与沉寂伏笔</span>
           </label>
           <label class="ttm-field-inline" title="仅当消息出现“那件事/老地方/上次”等模糊指代且本地置信偏低时，用小秘书从章节与实体白名单辅助定位（禁用主模型、硬超时 1.5s）">
             <input type="checkbox" class="ttm-switch" id="ttm-exp-query-rewrite" ${settings.experimentalQueryRewrite ? 'checked' : ''}>
