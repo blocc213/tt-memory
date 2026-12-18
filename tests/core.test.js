@@ -9,6 +9,7 @@ import {
   createEmptyLedger,
   detectRecommendedModeFromCard,
   editAuthority,
+  effectiveParallelTags,
   getActiveFactsAtTurn,
   getRelationTimeline,
   mergeGlobalSettings,
@@ -36,13 +37,13 @@ import { assembleMemoryInjection, assembleStablePrefix, estimateTokens, formatEp
 import { polishChapterWithLlm, syncLocalChapters } from '../src/core/chapters.js';
 import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
 
-test('v4 migrates only legacy logistics caps and preserves explicit v4 limits', () => {
+test('v5 migrates only legacy logistics caps and preserves explicit v4 limits', () => {
   const load = (settingsVersion, maxTokens, reasoningEffort) => mergeGlobalSettings({
     settingsVersion, logisticsApi: { maxTokens, reasoningEffort },
   });
   for (const cap of [2800, 8192]) {
     const migrated = load(3, cap, 'low');
-    assert.equal(migrated.settingsVersion, 4);
+    assert.equal(migrated.settingsVersion, 5);
     assert.equal(migrated.logisticsApi.maxTokens, 0);
     assert.equal(migrated.logisticsApi.reasoningEffort, 'low');
     assert.equal(load(4, cap).logisticsApi.maxTokens, cap);
@@ -67,6 +68,50 @@ test('ignore tags normalize bounded literal names and distinguish a blank settin
     'x" onclick="x', `${longest}界`, longest, ' 小剧场 ', '小剧场']), [longest, '小剧场']);
   const many = Array.from({ length: 25 }, (_, i) => `tag${i}`);
   assert.deepEqual(tags(many), many.slice(0, 20));
+});
+
+test('parallel settings migrate opt-in without widening the archive exclusion list', () => {
+  const saved = { settingsVersion: 4, ignoreTags: ['Side'] };
+  const legacy = mergeGlobalSettings(saved);
+  assert.deepEqual(legacy.parallelMemory, { enabled: false, tags: ['平行世界'], injectionEnabled: false, maxTokens: 240 });
+  assert.deepEqual(effectiveParallelTags(legacy), []);
+  for (const [value, expected] of [['999', 400], [-1, 60], [72.8, 72], [' ', 240], [null, 240], ['x', 240]]) {
+    const config = mergeGlobalSettings({ ...saved, parallelMemory: { enabled: 1, injectionEnabled: 0, tags: 'SIDE,side,幕后,<x>', maxTokens: value } });
+    assert.deepEqual(config.parallelMemory, { enabled: true, injectionEnabled: false, tags: ['SIDE', '幕后'], maxTokens: expected });
+    assert.deepEqual(effectiveParallelTags(config), ['SIDE']);
+    assert.deepEqual(config.ignoreTags, ['Side']);
+  }
+});
+
+test('parallel history is not checkpointed and follows the actual replay cut, even beyond the main watermark', () => {
+  const ledger = createEmptyLedger();
+  ledger.parallelRecords = [1, 2, 4, 5].map(endTurn => ({ id: `p-${endTurn}`, tag: '平行世界', startTurn: endTurn, endTurn,
+    entities: [], location: '', summary: '异地', knownBy: [], sourceHash: `h${endTurn}` }));
+  applyExtractionBatch(ledger, {}, { startTurn: 0, endTurn: 1 });
+  applyExtractionBatch(ledger, {}, { startTurn: 2, endTurn: 3 });
+  const restored = normalizeLedger(structuredClone(ledger));
+  assert.equal(restored.nextSeq, 1);
+  assert.deepEqual(restored.parallelRecords, ledger.parallelRecords);
+  assert.ok(ledger.undoLog.every(frame => !('parallelRecords' in frame.snapshot) && !('parallelRev' in frame.snapshot)));
+  restored.indexMeta.dirty = false;
+  rollbackLedgerToTurn(restored, 4);
+  assert.deepEqual(restored.parallelRecords.map(r => r.endTurn), [1, 2, 4]);
+  assert.equal(restored.indexMeta.dirty, false);
+  rollbackLedgerToTurn(restored, 2);
+  assert.equal(restored.lastExtractedTurn, 1);
+  assert.deepEqual(restored.parallelRecords.map(r => r.endTurn), [1]);
+  assert.equal(restored.parallelRev, 2);
+});
+
+test('parallel provenance must enclose its event and survives only a complete replay cut', () => {
+  const row = { id: 'early', tag: '平行世界', startTurn: 1, endTurn: 2, summary: '渡口', sourceHash: 'batch', sourceStartTurn: 0, sourceEndTurn: 4 };
+  const ledger = normalizeLedger({ ...createEmptyLedger(), parallelRecords: [row,
+    { ...row, id: 'late', sourceStartTurn: 2 }, { ...row, id: 'short', sourceEndTurn: 1 },
+    { ...row, id: 'missing', sourceEndTurn: undefined }] });
+  assert.deepEqual(ledger.parallelRecords.map(r => r.id), ['early']);
+  assert.equal(rollbackLedgerToTurn(ledger, 4).rolledBack, false);
+  assert.equal(rollbackLedgerToTurn(ledger, 3).parallelOnly, true);
+  assert.deepEqual(ledger.parallelRecords, []);
 });
 
 test('bi-temporal facts preserve evolution history instead of overwriting', () => {

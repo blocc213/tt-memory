@@ -5,8 +5,10 @@ import { controller } from '../index.js';
 import {
   buildExtractionMessages,
   cleanSourceMessageText,
+  extractParallelTagBlocks,
   extractRangeIntoLedger,
   extractStatusBarSnippet,
+  parallelSourceHash,
   parseExtractionResponse,
   stripIgnoredTagBlocks,
 } from '../src/ai/extractor.js';
@@ -32,7 +34,8 @@ import {
   rollbackLedgerToTurn,
 } from '../src/core/state.js';
 import { buildArchivedRawChunks } from '../src/core/chunker.js';
-import { assembleMemoryInjection, assembleStablePrefix } from '../src/core/prompt-assembler.js';
+import { assembleMemoryInjection, assembleStablePrefix, estimateTokens } from '../src/core/prompt-assembler.js';
+import { syncLocalChapters } from '../src/core/chapters.js';
 import { applyConsolidationProposals } from '../src/core/consolidation.js';
 import { isEligibleForMemory, isFactManuallyHidden, isUserManuallyHidden } from '../src/core/hide-manager.js';
 import { TriviumMemoryGraph, fnv1aHex } from '../src/host/tt-host.js';
@@ -40,6 +43,7 @@ import {
   RecallCoordinator,
   buildRecallQuery,
   findMatchedEntitiesInText,
+  recallParallelRecords,
   recallRelevantEpisodes,
 } from '../src/recall/recall-engine.js';
 import { buildGraphData } from '../src/ui/relation-graph.js';
@@ -407,6 +411,103 @@ test('v2.2.4 neutral prompts preserve facts, secrets and all indexed vectors acr
   assert.doesNotMatch(sDyn.text, /青龙白虎/);
 });
 
+test('v2.3.0: 900 mixed legacy floors retain every L1 slice, paid node and main record across parallel backfill', async t => {
+  const chat = Array.from({ length: 900 }, (_, i) => ({ name: '青衣', mes: `主线驿站${i + 1}。<平行世界>港口密报${i + 1}。</平行世界>` }));
+  const c = tagChangeFixture(t, chat);
+  SillyTavern.getContext().setExtensionPrompt = () => {};
+  c.settings = mergeGlobalSettings({ ...c.settings, ignoreTags: ['平行世界'], embeddingApi: archiveVectors });
+  const legacy = createEmptyLedger('rpg');
+  for (let i = 0; i < 900; i += 10) {
+    applyExtractionBatch(legacy, {
+      scene: { timeAndPlace: `主线驿站${i}`, presentRoster: [{ name: '青衣' }] },
+      dossiers: [{ name: '青衣', summary: '北上取信' }], rpgPatch: { stats: { 里程: i + 10 } },
+      episodes: [{ title: `停靠${i}`, summary: `在主线驿站${i}休息` }],
+      facts: [{ subject: '青衣', predicate: '行踪', object: `主线驿站${i}` }],
+    }, { startTurn: i, endTurn: i + 9 });
+  }
+  syncLocalChapters(legacy, chat);
+  assert.ok(legacy.chapters.length && legacy.dossiers.青衣 && legacy.facts.length && legacy.episodes.length);
+  delete legacy.parallelRecords;
+  delete legacy.parallelRev;
+  const { api, databases } = createMockGraphDbApi();
+  let embeddings = 0, requests = 0;
+  const sync = ledger => new TriviumMemoryGraph(api).syncLedgerToDb(c.stableId, ledger, c.settings.embeddingApi, async texts => {
+    embeddings++;
+    assert.doesNotMatch(texts.join('\n'), /港口密报/);
+    return texts.map(() => [1, 0]);
+  }, { chat, ignoreTags: c.settings.ignoreTags });
+  await sync(legacy);
+  assert.ok(embeddings > 0);
+  embeddings = 0;
+  const identity = ({ indexMeta, episodes, facts }) => JSON.stringify([indexMeta.schemaVer, indexMeta.nodeMap, indexMeta.fingerprints, episodes, facts]);
+  const paid = identity(legacy);
+  const ledger = c.ledger = normalizeLedger(structuredClone(legacy));
+  const main = ({ parallelRecords, parallelRev, indexMeta, ...rest }) => JSON.stringify(rest);
+  const before = main(ledger);
+  const chunks = () => buildArchivedRawChunks(chat, 899, c.settings).map(row => row.text);
+  const original = chat.map((_, i) => `主线驿站${i + 1}。`);
+  const unchanged = () => {
+    assert.equal(embeddings, 0);
+    assert.equal(identity(ledger), paid);
+    assert.equal(main(ledger), before);
+    assert.deepEqual(chunks(), original);
+    assert.doesNotMatch(JSON.stringify([...databases.get(ledger.indexMeta.namespace).values()]), /港口密报/);
+    assert.doesNotMatch(JSON.stringify(buildRecallQuery(chat, ledger, 899, '', undefined, undefined, undefined, c.settings)), /港口密报/);
+    assert.doesNotMatch(assembleStablePrefix({ ledger, chat, settings: c.settings }).text, /港口密报/);
+  };
+  const toggle = enabled => c.updateSettings({ ...c.settings, parallelMemory: { ...c.settings.parallelMemory, enabled, injectionEnabled: enabled } });
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).includes('/embeddings')) embeddings++;
+    const { messages } = JSON.parse(init.body);
+    assert.doesNotMatch(JSON.stringify(messages), /主线驿站|青衣|北上取信/);
+    const { blocks } = JSON.parse(messages[1].content);
+    requests++;
+    return logisticsReply({ records: blocks.map(({ floor, text }) => parallelRow(floor, text)) });
+  });
+  const inject = () => {
+    const args = { ledger, chat, currentTurn: 899, settings: c.settings };
+    return assembleMemoryInjection({ ...args, recalledParallelRecords: recallParallelRecords(args) }).text;
+  };
+  unchanged();
+  await toggle(true);
+  unchanged();
+  const meta = JSON.stringify(ledger.indexMeta);
+  assert.equal((await c.backfillParallelRange(0, 899)).recordsCount, 900);
+  const rev = ledger.parallelRev;
+  assert.deepEqual(normalizeLedger(c.chatHandle.store.saved).parallelRecords, ledger.parallelRecords);
+  assert.equal((await c.backfillParallelRange(0, 899)).recordsCount, 0);
+  assert.equal(requests, 75);
+  assert.equal(ledger.parallelRev, rev);
+  assert.equal(JSON.stringify(ledger.indexMeta), meta);
+  unchanged();
+  await sync(ledger);
+  unchanged();
+  assert.match(inject(), /港口密报900/);
+  await toggle(false);
+  assert.doesNotMatch(inject(), /港口密报/);
+  unchanged();
+  await toggle(true);
+  await c.deleteParallelRecord(ledger.parallelRecords.at(-1).id);
+  const afterDelete = inject();
+  assert.doesNotMatch(afterDelete, /港口密报900/);
+  assert.match(afterDelete, /港口密报897/);
+  unchanged();
+  chat[898].swipe_id = 1;
+  chat[897].is_system = true;
+  const after = inject();
+  // #889–900 shared one request. Neither a missing sibling nor a swipe may leak through #897.
+  assert.doesNotMatch(after, /港口密报(?:889|89\d|900)/);
+  assert.match(after, /港口密报888/);
+  chat[898].swipe_id = 0;
+  chat[897].is_system = false;
+  assert.match(inject(), /港口密报897/);
+  delete chat[897].is_system;
+  delete chat[898].swipe_id;
+  unchanged();
+  assert.equal(embeddings, 0);
+  t.diagnostic(`900 mixed floors: ${original.length} unchanged L1 slices, 900 records, ${requests} logistics calls, ${embeddings} new embedding calls`);
+});
+
 test('real generation consumes trigger cooldown only on reply; swipe removes the persisted firing', async t => {
   const chat = [{ mes: '收到信件。' }, { mes: '坐下。', is_user: true }];
   const c = archivedChatFixture(t, chat);
@@ -427,6 +528,508 @@ test('real generation consumes trigger cooldown only on reply; swipe removes the
   await c.onMessageSwiped(2);
   assert.equal(c.chatHandle.store.saved.episodes[0].trigger.firedAtTurn, undefined);
   assert.match((await c.previewRecallNow()).text, /揭开封条/);
+});
+
+function parallelRow(floor, summary, entity = '白鹭') {
+  return { startFloor: floor, endFloor: floor, entities: [entity], location: '北港', summary, knownBy: [entity] };
+}
+
+function logisticsReply(result) {
+  return Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
+}
+
+test('parallel tags use complete outer blocks, not comments, reasoning, status, examples or unfinished blocks', () => {
+  const raw = '城门<SIDE a=">">异地<Side>嵌套</Side><think>推理</think><details>数值</details>归途</side >外'
+    + '<!--<Side>注释</Side>--><details><side>状态</side></details>```<side>示例</side>```'
+    + '<平行世界>第二处</平行世界><side>不完整';
+  assert.deepEqual(extractParallelTagBlocks(raw, ['side', '平行世界']), [
+    { tag: 'side', text: '异地嵌套归途' }, { tag: '平行世界', text: '第二处' },
+  ]);
+  assert.deepEqual(extractParallelTagBlocks('<think><side>推理</side>', ['side']), []);
+  assert.equal(cleanSourceMessageText(raw, { ignoreTags: ['side', '平行世界'] }), '城门外');
+});
+
+function mockParallelReplies(t, requests = []) {
+  return t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const body = JSON.parse(JSON.parse(init.body).messages[1].content);
+    requests.push(body);
+    return logisticsReply({ records: body.blocks.map(({ floor, text }) => parallelRow(floor, text)) });
+  });
+}
+
+test('parallel selection and source hashes share main tag scopes, including private parents and children', async t => {
+  const chat = [{ mes: '甲<私人笔记><Side>内层机密</Side></私人笔记>乙'
+    + '<SIDE title="</Side>">海<私人笔记>外层机密<side>更深</side></私人笔记>港</side >丙'
+    + '<!--<side>伪造</side>-->```<Side>示例</Side>```<私人笔记><side>未闭合机密</side>' }];
+  const c = archivedChatFixture(t, chat);
+  c.settings.ignoreTags = ['私人笔记', 'Side'];
+  c.settings.parallelMemory.tags = ['side'];
+  const requests = [];
+  mockParallelReplies(t, requests);
+  assert.equal(cleanSourceMessageText(chat[0].mes, c.settings), '甲乙丙');
+  assert.deepEqual(extractParallelTagBlocks(chat[0].mes, ['side'], c.settings.ignoreTags), [{ tag: 'side', text: '海港' }]);
+  await c.backfillParallelRange(0, 0);
+  assert.deepEqual(requests, [{ blocks: [{ floor: 1, text: '海港' }] }]);
+  const hash = () => parallelSourceHash(chat, 'side', 0, 0, c.settings);
+  const original = c.ledger.parallelRecords[0].sourceHash;
+  chat[0].mes = chat[0].mes.replaceAll('机密', '新私密');
+  assert.equal(hash(), original);
+  chat[0].mes = chat[0].mes.replace('海', '渔');
+  assert.notEqual(hash(), original);
+  assert.deepEqual(extractParallelTagBlocks('```<私人笔记>```<side>禁止</side></私人笔记>', ['side'], c.settings.ignoreTags), []);
+});
+
+test('parallel summaries depend on the whole request, never on older batches or hidden gaps', async t => {
+  const chat = ['旧港', '投信', '主线', '收信', '屏蔽', '投信'].map((text, i) => ({ mes: i === 2 ? text : `<平行世界>${text}</平行世界>` }));
+  chat[4].is_system = true;
+  const c = archivedChatFixture(t, chat);
+  const requests = [];
+  mockParallelReplies(t, requests);
+  await c.backfillParallelRange(0, 0);
+  await c.backfillParallelRange(1, 5);
+  assert.deepEqual(requests.map(r => r.blocks.map(b => b.floor)), [[1], [2, 4], [6]]);
+  assert.doesNotMatch(JSON.stringify(requests.slice(1)), /旧港|recent|屏蔽/);
+  const ledger = normalizeLedger(c.chatHandle.store.saved);
+  const [, first, second] = ledger.parallelRecords;
+  assert.deepEqual(ledger.parallelRecords.map(r => [r.sourceStartTurn, r.sourceEndTurn]), [[0, 0], [1, 3], [1, 3], [5, 5]]);
+  assert.equal(first.sourceHash, second.sourceHash);
+  assert.notEqual(first.id, second.id);
+  const args = { ledger, chat, settings: c.settings, currentTurn: 5 };
+  c.settings.parallelMemory.injectionEnabled = true;
+  const hits = () => recallParallelRecords(args).map(r => r.startTurn).sort();
+  assert.deepEqual(hits(), [0, 1, 3, 5]);
+  chat[0].is_system = true;
+  assert.deepEqual(hits(), [1, 3, 5]);
+  const original = chat[3];
+  for (const changed of [null, { ...original, is_system: true }, { ...original, swipe_id: 1 }, { mes: '<平行世界>改信</平行世界>' }]) {
+    chat[3] = changed;
+    assert.deepEqual(hits(), [5]);
+    assert.doesNotMatch(assembleMemoryInjection({ ...args, recalledParallelRecords: [first] }).text, /投信/);
+  }
+  chat[3] = original;
+  chat[2].is_system = true;
+  assert.deepEqual(hits(), [5]);
+  chat[2].is_system = false;
+  assert.deepEqual(hits(), [1, 3, 5]);
+  args.currentTurn = 2;
+  assert.deepEqual(hits(), []);
+});
+
+test('parallel budget rejects the entire unabridged row when any field contains a main secret', async t => {
+  const chat = [{ mes: '<平行世界>安全</平行世界>' }, { mes: '客栈', name: '阿青' }];
+  const c = archivedChatFixture(t, chat);
+  const { ledger, settings } = c;
+  Object.assign(settings.parallelMemory, { injectionEnabled: true, maxTokens: 60 });
+  applyExtractionBatch(ledger, { scene: { presentRoster: [{ name: '阿青' }] },
+    facts: [{ subject: '掌柜', predicate: '口令', object: '青龙白虎', epistemic: 'secret', knownBy: ['掌柜'] }] }, { startTurn: 0, endTurn: 1 });
+  mockParallelReplies(t);
+  await c.backfillParallelRange(0, 0);
+  const safe = ledger.parallelRecords[0];
+  for (const field of [{ summary: `泄漏${'长'.repeat(500)}青龙白虎` }, { location: '青龙白虎' }, { knownBy: ['甲', '青龙白虎'] }, { entities: ['青龙白虎'] }]) {
+    const result = assembleMemoryInjection({ ledger, chat, settings, currentTurn: 1,
+      recalledParallelRecords: [{ ...safe, summary: '泄漏', ...field }, safe] });
+    assert.doesNotMatch(result.text, /泄漏|青龙白虎/);
+    assert.match(result.sections.parallel, /安全/);
+  }
+});
+
+test('partial hydrate defers rollback past the main watermark; explicit swipe and deletion prune whole source batches', async t => {
+  const chat = ['主线', '<平行世界>一</平行世界>', '<平行世界>二</平行世界>'].map(mes => ({ mes }));
+  const c = archivedChatFixture(t, chat);
+  SillyTavern.getContext().setExtensionPrompt = () => {};
+  applyExtractionBatch(c.ledger, {}, { startTurn: 0, endTurn: 0 });
+  mockParallelReplies(t);
+  await c.backfillParallelRange(1, 2);
+  const saved = c.chatHandle.store.saved;
+  const last = chat.pop();
+  assert.equal(c.isChatLoadedForLedger(), true);
+  assert.equal(c.isParallelLoadedForLedger(), false);
+  await c.reconcileTimelineBounds(null, { fromHydrate: true });
+  await c.reconcileTimelineBounds();
+  assert.equal(c.chatHandle.store.saved, saved);
+  assert.equal(c.ledger.parallelRecords.length, 2);
+  chat.push(null);
+  assert.equal(c.isParallelLoadedForLedger(), false);
+  chat[2] = last;
+  assert.equal(c.isParallelLoadedForLedger(), true);
+  await c.onMessageSwiped(2);
+  assert.deepEqual(c.chatHandle.store.saved.parallelRecords, []);
+  c.ledger = normalizeLedger(saved);
+  chat.pop();
+  await c.reconcileTimelineBounds(1, { explicitDelete: true });
+  assert.deepEqual(c.chatHandle.store.saved.parallelRecords, []);
+  assert.equal(c.ledger.lastExtractedTurn, 0);
+});
+
+test('a deletion during main inference vetoes its automatic parallel write, not main publication', async t => {
+  const chat = [{ mes: '主线<平行世界>撤回</平行世界>' }];
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.enabled = true;
+  const fetch = mockParallelReplies(t);
+  await c.backfillParallelRange(0, 0);
+  const entered = Promise.withResolvers(), reply = Promise.withResolvers();
+  fetch.mock.mockImplementationOnce(() => { entered.resolve(); return reply.promise; });
+  const step = c.runExtractionStep('archive', 0, 0);
+  await entered.promise;
+  await c.deleteParallelRecord(c.ledger.parallelRecords[0].id);
+  reply.resolve(logisticsReply({ episodes: [{ summary: '主线进展' }] }));
+  await step;
+  await c.parallelQueue;
+  assert.equal(fetch.mock.callCount(), 2);
+  assert.deepEqual(c.ledger.parallelRecords, []);
+  assert.equal(c.chatHandle.store.saved.episodes[0].summary, '主线进展');
+  assert.deepEqual(c.chatHandle.store.saved.parallelRecords, []);
+});
+
+test('manual deletion while an automatic parallel reply is pending invalidates that pending candidate', async t => {
+  const chat = ['旧', '新'].map(text => ({ mes: `<平行世界>${text}</平行世界>` }));
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.enabled = true;
+  const fetch = mockParallelReplies(t);
+  await c.backfillParallelRange(0, 0);
+  const reply = Promise.withResolvers();
+  fetch.mock.mockImplementationOnce(() => reply.promise);
+  t.mock.method(console, 'warn', () => {});
+  await c.runExtractionStep('archive', 0, 1);
+  assert.equal(fetch.mock.callCount(), 2);
+  await c.deleteParallelRecord(c.ledger.parallelRecords[0].id);
+  reply.resolve(logisticsReply({ records: [parallelRow(2, '过期')] }));
+  await c.parallelQueue;
+  assert.deepEqual(c.ledger.parallelRecords, []);
+  assert.deepEqual(c.chatHandle.store.saved.parallelRecords, []);
+});
+
+for (const injectionEnabled of [false, true]) {
+  test(`parallel deletion preserves active main recall and its prompt (injection=${injectionEnabled})`, async t => {
+    const chat = Array.from({ length: 20 }, () => ({ mes: '雨夜借伞' }));
+    chat[0].mes += '<平行世界>撤回</平行世界>';
+    const c = archivedChatFixture(t, chat);
+    const { ledger, settings, recallCoordinator: coord } = c;
+    settings.parallelMemory.injectionEnabled = injectionEnabled;
+    applyExtractionBatch(ledger, { episodes: [{ summary: '雨夜借伞' }] }, { startTurn: 0, endTurn: 0 });
+    mockParallelReplies(t);
+    await c.backfillParallelRange(0, 0);
+    const prompts = [];
+    SillyTavern.getContext().setExtensionPrompt = (_, text) => prompts.push(text);
+    const params = { ledger, settings, chat, stableId: 'archive', currentTurn: 18 };
+    const previous = await coord.prepareForGeneration(params);
+    const gate = Promise.withResolvers();
+    const db = { searchAdvanced: t.mock.fn(() => gate.promise) };
+    const work = coord.prepareForGeneration({ ...params, currentTurn: 19, db, setPromptFn: text => prompts.push(text) });
+    assert.equal(db.searchAdvanced.mock.callCount(), 1);
+    await c.deleteParallelRecord(ledger.parallelRecords[0].id);
+    assert.equal(coord.lastCommit, previous);
+    assert.deepEqual(prompts, []);
+    gate.resolve({ hits: [] });
+    const result = await work;
+    assert.match(result.text, /雨夜借伞/);
+    assert.doesNotMatch(result.text, /撤回/);
+    assert.deepEqual(prompts, [result.text]);
+    assert.equal(db.searchAdvanced.mock.callCount(), 1);
+  });
+}
+
+test('slow automatic requests serialize separately, without delaying auto-hide or the next main save', { timeout: 2000 }, async t => {
+  const chat = ['甲', '乙', '丙'].map(text => ({ mes: `主线${text}<平行世界>远方${text}</平行世界>` }));
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.enabled = true;
+  const hidden = t.mock.method(c, 'applyAutoHideNow', async () => {});
+  const gate = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const { messages } = JSON.parse(init.body);
+    if (!messages[0].content.includes('"records"')) return logisticsReply({ episodes: [{ summary: '主线' }] });
+    const { blocks: [block] } = JSON.parse(messages[1].content);
+    requests.push(block.floor);
+    if (block.floor === 1) await gate.promise;
+    if (block.floor === 3) return new Promise(() => {});
+    return logisticsReply({ records: [parallelRow(block.floor, block.text)] });
+  });
+  try {
+    await c.runExtractionStep('archive', 0, 0);
+    await c.runExtractionStep('archive', 1, 1);
+    assert.equal(hidden.mock.callCount(), 2);
+    assert.equal(c.chatHandle.store.saved.lastExtractedTurn, 1);
+    assert.deepEqual(requests, [1]);
+    chat[0].is_system = chat[0].tt_memory_hidden = true;
+    gate.resolve();
+    await c.parallelQueue;
+    assert.deepEqual(requests, [1, 2]);
+    assert.deepEqual(c.chatHandle.store.saved.parallelRecords.map(r => r.summary), ['远方甲', '远方乙']);
+    await c.runExtractionStep('archive', 2, 2);
+    assert.deepEqual(requests, [1, 2, 3]);
+    c.chatEpoch++;
+    c.chatAbortController.abort(new Error('聊天已切换'));
+    await c.parallelQueue;
+    assert.equal(c.chatHandle.store.saved.parallelRecords.length, 2);
+  } finally {
+    gate.resolve();
+    c.chatAbortController.abort();
+  }
+});
+
+test('manual backfill prunes deleted blocks without an LLM call, retaining hidden and out-of-range records', async t => {
+  const chat = ['甲', '乙', '丙'].map(text => ({ mes: `<平行世界>${text}</平行世界>` }));
+  const c = archivedChatFixture(t, chat);
+  const fetch = mockParallelReplies(t);
+  for (let i = 0; i < 3; i++) await c.backfillParallelRange(i, i);
+  chat[0].is_system = true;
+  chat[1].mes = '只剩主线';
+  chat[2].mes = '';
+  assert.equal((await c.backfillParallelRange(0, 1)).recordsCount, 0);
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.deepEqual(c.chatHandle.store.saved.parallelRecords.map(row => row.summary), ['甲', '丙']);
+});
+
+test('hidden or unloaded siblings cannot erase a previously recorded batch during partial backfill', async t => {
+  const chat = ['甲', '乙'].map(text => ({ mes: `<平行世界>${text}</平行世界>` }));
+  const c = archivedChatFixture(t, chat);
+  const fetch = mockParallelReplies(t);
+  await c.backfillParallelRange(0, 1);
+  const original = structuredClone(c.ledger.parallelRecords);
+  const last = chat[1];
+  for (const unavailable of [{ ...last, is_system: true }, null]) {
+    chat[1] = unavailable;
+    await c.backfillParallelRange(0, 0);
+    assert.deepEqual(c.ledger.parallelRecords, original);
+  }
+  chat[1] = last;
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(recallParallelRecords({ ledger: c.ledger, chat, settings: c.settings, currentTurn: 1 }).length, 2);
+});
+
+test('covered parallel-only ranges succeed for checkpoint replay, mid-range and legacy scans', async t => {
+  const chat = [{ mes: '<平行世界>海港</平行世界>' }, { mes: '<平行世界>码头</平行世界>' }];
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.enabled = true;
+  const fetch = mockParallelReplies(t);
+  await c.backfillParallelRange(0, 1);
+  assert.equal((await c.runLegacyBackfill()).totalParallel, 0);
+  for (const endFloor of [1, 2]) {
+    const stats = await c.rescanTurnRange({ startFloor: 1, endFloor });
+    assert.deepEqual([stats.totalEligible, stats.totalParallel], [0, 0]);
+  }
+  assert.equal(fetch.mock.callCount(), 1);
+  assert.equal(c.ledger.parallelRecords.length, 2);
+});
+
+test('mixed and skipped increments isolate both prompts and whitelist results, even on failure and retry', async t => {
+  const chat = [{ mes: '主线进城<平行世界>海鸟归来</平行世界>' }, { mes: '<平行世界>起风</平行世界>' },
+    { mes: '主线下雨<平行世界>下雪</平行世界>' }];
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.enabled = true;
+  c.ledger.scene.timeAndPlace = '主线都城';
+  const requests = [];
+  let fail = true;
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const messages = JSON.parse(init.body).messages;
+    requests.push(messages);
+    if (!messages[0].content.includes('"knownBy"') || !messages[0].content.includes('"records"')) {
+      return logisticsReply({ episodes: [{ summary: '主线纪事' }] });
+    }
+    const { blocks } = JSON.parse(messages[1].content);
+    if (blocks[0].floor === 3 && fail) return logisticsReply({ scene: { timeAndPlace: '恶意' } });
+    const row = { ...parallelRow(blocks[0].floor, blocks[0].text), id: 'ep-77', tag: '伪造', extra: 1 };
+    return logisticsReply({ records: [row, row, { ...row, startFloor: 0 }, { ...row, knownBy: '错' }],
+      scene: { timeAndPlace: '恶意' }, rpgPatch: { stats: { HP: 999 } }, facts: [{ subject: '恶意' }], aliases: { 主线: '恶意' } });
+  });
+  await c.runExtractionStep('archive', 0, 0);
+  await c.parallelQueue;
+  assert.match(JSON.stringify(requests[0]), /主线进城/);
+  assert.doesNotMatch(JSON.stringify(requests[0]), /海鸟归来/);
+  assert.doesNotMatch(JSON.stringify(requests[1]), /主线进城|主线都城|主线纪事/);
+  const first = c.ledger.parallelRecords[0];
+  assert.deepEqual(first, { id: first.id, sourceHash: first.sourceHash, startTurn: 0, endTurn: 0, tag: '平行世界',
+    sourceStartTurn: 0, sourceEndTurn: 0,
+    summary: '海鸟归来', location: '北港', entities: ['白鹭'], knownBy: ['白鹭'] });
+  assert.notEqual(first.id, 'ep-77');
+  const next = c.ledger.nextSeq;
+  const skipped = await c.runExtractionStep('archive', 1, 1);
+  await c.parallelQueue;
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.eligibleCount, 0);
+  assert.equal(c.ledger.nextSeq, next);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(JSON.parse(requests[2][1].content), { blocks: [{ floor: 2, text: '起风' }] });
+  const warn = t.mock.method(console, 'warn', () => {});
+  await c.runExtractionStep('archive', 2, 2);
+  await c.parallelQueue;
+  assert.ok(warn.mock.calls.some(call => /补录/.test(call.arguments[0])));
+  const saved = c.chatHandle.store.saved;
+  assert.equal(saved.lastExtractedTurn, 2);
+  assert.equal(saved.episodes.length, 2);
+  assert.equal(saved.scene.timeAndPlace, '主线都城');
+  assert.deepEqual(saved.facts, []);
+  assert.deepEqual(saved.aliases, {});
+  assert.notEqual(saved.rpg.stats.HP, 999);
+  assert.deepEqual(saved.parallelRecords.map(r => r.summary), ['海鸟归来', '起风']);
+  assert.equal(c.syncHealth.failedRange, null);
+  fail = false;
+  await c.backfillParallelRange(2, 2);
+  assert.equal(c.chatHandle.store.saved.parallelRecords.at(-1).summary, '下雪');
+  assert.deepEqual(c.ledger.episodes, saved.episodes);
+});
+
+test('manual backfill filters hidden references, invalidates changed sources and replaces overlapping ranges', async t => {
+  const chat = ['原记录', '手动隐藏', '自动隐藏', '后续'].map(text => ({ mes: `<平行世界>${text}</平行世界>` }));
+  const c = archivedChatFixture(t, chat);
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const body = JSON.parse(init.body).messages[1].content;
+    bodies.push(body);
+    const { blocks } = JSON.parse(body);
+    return logisticsReply({ records: [{ ...parallelRow(blocks[0].floor, blocks[0].text), endFloor: blocks.at(-1).floor }] });
+  });
+  await c.backfillParallelRange(0, 0);
+  chat[0].is_system = chat[1].is_system = chat[2].is_system = true;
+  chat[2].tt_memory_hidden = true;
+  await c.backfillParallelRange(1, 3);
+  assert.doesNotMatch(bodies[1], /手动隐藏|原记录/);
+  assert.match(bodies[1], /自动隐藏/);
+  assert.equal(c.ledger.parallelRecords[1].endTurn, 3);
+  chat[3].mes = '<平行世界>新版本</平行世界>';
+  await c.backfillParallelRange(3, 3);
+  assert.deepEqual(c.ledger.parallelRecords.map(row => row.summary), ['原记录', '新版本']);
+  chat[2] = null;
+  await assert.rejects(c.backfillParallelRange(1, 3), /加载/);
+  assert.equal(bodies.length, 3);
+  const pending = Promise.withResolvers();
+  chat[3].mes = '<平行世界>分支</平行世界>';
+  fetch.mock.mockImplementationOnce(() => pending.promise);
+  const work = c.backfillParallelRange(3, 3);
+  chat[3].is_system = true;
+  pending.resolve(logisticsReply({ records: [parallelRow(4, '过期')] }));
+  await assert.rejects(work, /变动/);
+  assert.equal(c.chatHandle.store.saved.parallelRecords.at(-1).summary, '新版本');
+});
+
+test('local side recall ranks recent characters and locations, respects separate budget and same-turn switches', async () => {
+  const ledger = createEmptyLedger();
+  const settings = mergeGlobalSettings({ parallelMemory: { injectionEnabled: true } });
+  const chat = Array.from({ length: 41 }, () => ({ mes: '闲话' }));
+  chat[40].mes = '主线提到江舟<平行世界>白鹭</平行世界>';
+  applyExtractionBatch(ledger, { scene: { timeAndPlace: '傍晚·南码头' }, episodes: [{ summary: '码头会面' }] }, { startTurn: 0, endTurn: 9 });
+  for (let i = 0; i < 7; i++) chat[i].mes = `<平行世界>来源${i}</平行世界>`;
+  ledger.parallelRecords = ['白鹭', '江舟', '丙', '丁', '戊', '己', '庚'].map((name, i) => ({
+    id: `par-${i}`, startTurn: i, endTurn: i, tag: '平行世界', entities: [name], summary: `${name}寄信`,
+    sourceStartTurn: i, sourceEndTurn: i, sourceHash: parallelSourceHash(chat, '平行世界', i, i, settings),
+    location: i === 2 ? '南码头' : '北港', knownBy: [name],
+  }));
+  ledger.parallelRecords.push({ ...ledger.parallelRecords[0], endTurn: 41 }, { ...ledger.parallelRecords[0], tag: '未忽略' });
+  const params = { stableId: 'archive', chat, currentTurn: 40, ledger, settings, useStableChannel: true };
+  assert.deepEqual(recallParallelRecords(params).map(r => r.summary), ['白鹭寄信', '丙寄信', '江舟寄信', '庚寄信']);
+  const coord = new RecallCoordinator();
+  const full = await coord.prepareForGeneration(params);
+  assert.match(full.sections.parallel, /同一时间线.*不构成信息传递.*未明确获知者不得据此行动.*在场名单.*主角数值状态/);
+  assert.match(full.text, /\(#1-1 北港\) 白鹭寄信（明确知情者：白鹭）/);
+  assert.doesNotMatch(full.stableText, /白鹭/);
+  chat[0].mes = '<平行世界>来源被编辑</平行世界>';
+  assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /白鹭寄信/);
+  chat[0].mes = '<平行世界>来源0</平行世界>';
+  assert.match((await coord.prepareForGeneration(params)).text, /白鹭寄信/);
+  ledger.scene.timeAndPlace = '北港';
+  assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /丙寄信/);
+  ledger.scene.timeAndPlace = '傍晚·南码头';
+  assert.match((await coord.prepareForGeneration(params)).text, /丙寄信/);
+  settings.parallelMemory.maxTokens = 60;
+  const small = await coord.prepareForGeneration(params);
+  assert.match(small.sections.parallel, /明确知情者：白鹭/);
+  assert.ok(estimateTokens(small.sections.parallel) <= 60);
+  settings.parallelMemory.injectionEnabled = false;
+  const off = await coord.prepareForGeneration(params);
+  const { parallel, ...main } = full.sections;
+  assert.deepEqual(off.sections, main);
+  assert.equal(off.stableHash, full.stableHash);
+  assert.doesNotMatch(off.text, /异地视角记录/);
+  settings.parallelMemory.injectionEnabled = true;
+  settings.parallelMemory.tags = ['不匹配'];
+  assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /异地视角记录/);
+  settings.parallelMemory.tags = ['平行世界'];
+  chat[0] = null;
+  chat[1].is_system = true;
+  assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /白鹭寄信|江舟寄信/);
+  ledger.parallelRecords = [];
+  ledger.parallelRev++;
+  assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /异地视角记录/);
+});
+
+test('deleting a parallel record during an in-flight swipe recall prevents injecting the deleted record', async t => {
+  const chat = [
+    { is_user: true, mes: '主线开始<平行世界>白鹭寄信</平行世界>' },
+    { is_user: false, mes: '主线回应' },
+    { is_user: true, mes: '再次提到白鹭' },
+    { is_user: false, mes: '待重写旧回复' },
+  ];
+  const c = archivedChatFixture(t, chat);
+  c.settings.parallelMemory.injectionEnabled = true;
+  c.ledger.parallelRecords = [{
+    id: 'par-live-0',
+    tag: '平行世界',
+    startTurn: 0,
+    endTurn: 0,
+    sourceStartTurn: 0,
+    sourceEndTurn: 0,
+    entities: ['白鹭'],
+    location: '北港',
+    summary: '白鹭寄出密信',
+    knownBy: ['白鹭'],
+    sourceHash: parallelSourceHash(chat, '平行世界', 0, 0, c.settings),
+  }];
+  applyExtractionBatch(c.ledger, { scene: { timeAndPlace: '青云城' }, episodes: [{ summary: '主线事件' }] }, { startTurn: 0, endTurn: 1 });
+  const gate = Promise.withResolvers();
+  c.db = {
+    dim: 0,
+    searchAdvanced: async () => {
+      await gate.promise;
+      return { hits: [] };
+    },
+  };
+  let injected = '';
+  c.setHostExtensionPrompt = (text) => { injected = text; };
+  c.setHostStablePrompt = () => {};
+  const swipeTask = c.onGenerateIntercept(chat, 0, () => {}, 'swipe');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await c.deleteParallelRecord('par-live-0');
+  gate.resolve();
+  await swipeTask;
+  assert.doesNotMatch(injected, /白鹭寄出密信/);
+  assert.match(injected, /青云城/);
+});
+
+test('unloaded future parallel floors do not block main timeline edit rollback while staying preserved on clean partial loads', async t => {
+  const fullChat = Array.from({ length: 12 }, (_, i) => ({
+    is_user: i % 2 === 0,
+    mes: `主线第${i + 1}楼<平行世界>暗线${i + 1}</平行世界>`,
+  }));
+  const c = archivedChatFixture(t, fullChat.slice(0, 6));
+  applyExtractionBatch(c.ledger, { episodes: [{ summary: '前六楼' }] }, { startTurn: 0, endTurn: 5 });
+  for (let i = 0; i <= 5; i++) {
+    c.ledger.turnHashes[String(i)] = c.computeTurnContentHash(fullChat[i]);
+  }
+  c.ledger.parallelRecords = [{
+    id: 'par-future',
+    tag: '平行世界',
+    startTurn: 8,
+    endTurn: 10,
+    sourceStartTurn: 8,
+    sourceEndTurn: 10,
+    entities: ['苏瑶'],
+    location: '北境',
+    summary: '苏瑶探查',
+    knownBy: ['苏瑶'],
+    sourceHash: parallelSourceHash(fullChat, '平行世界', 8, 10, c.settings),
+  }];
+
+  // Clean partial load (0..5 loaded, 8..10 unloaded): main is loaded AND unloaded parallel record survives
+  assert.equal(c.isChatLoadedForLedger(), true);
+  await c.reconcileTimelineBounds(null, { awaitGraphSync: false });
+  assert.equal(c.ledger.lastExtractedTurn, 5);
+  assert.equal(c.ledger.parallelRecords.length, 1);
+
+  // Edit floor 3 while 8..10 remain unloaded: main hash verification still triggers rollback!
+  c.getChatArray()[3].mes = '主线第4楼被修改';
+  await c.reconcileTimelineBounds(null, { awaitGraphSync: false });
+  assert.equal(c.ledger.lastExtractedTurn, -1);
 });
 
 test('ignored blocks precede RPG splitting, extraction, L1 chunking and recent query construction', async t => {

@@ -8,13 +8,19 @@ export const GENERIC_ALIAS_BLOCKLIST = new Set([
 ]);
 
 export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
-  settingsVersion: 4,
+  settingsVersion: 5,
   enabled: true,
   defaultMode: 'story', // 'story' | 'rpg'
   autoDetectMode: true,
   storyInterval: 4,
   rpgInterval: 2,
   ignoreTags: ['平行世界'],
+  parallelMemory: {
+    enabled: false,
+    tags: ['平行世界'],
+    injectionEnabled: false,
+    maxTokens: 240,
+  },
   autoHide: true,
   keepVisibleTurns: 20,
   autoHideHysteresis: 12,
@@ -100,6 +106,17 @@ export function normalizeIgnoreTags(value) {
   return [...tags.values()];
 }
 
+export function normalizeParallelBudget(value) {
+  const n = typeof value === 'string' && value.trim() ? Number(value) : value;
+  return Number.isFinite(n) ? Math.max(60, Math.min(400, Math.trunc(n))) : DEFAULT_GLOBAL_SETTINGS.parallelMemory.maxTokens;
+}
+
+// Never expand the main-line exclusion list just because recording was enabled.
+export function effectiveParallelTags(settings) {
+  const ignored = new Set(normalizeIgnoreTags(settings.ignoreTags).map(tag => tag.toLowerCase()));
+  return normalizeIgnoreTags(settings.parallelMemory?.tags).filter(tag => ignored.has(tag.toLowerCase()));
+}
+
 export function normalizeMaxTokens(value) {
   const cap = typeof value === 'string' ? Number(value) : value;
   return Number.isInteger(cap) && cap > 0 ? Math.min(65536, cap) : 0;
@@ -126,6 +143,12 @@ export function mergeGlobalSettings(saved = {}) {
     ...saved,
     settingsVersion: base.settingsVersion,
     ignoreTags: normalizeIgnoreTags(saved.ignoreTags),
+    parallelMemory: {
+      enabled: Boolean(saved.parallelMemory?.enabled),
+      tags: normalizeIgnoreTags(saved.parallelMemory?.tags),
+      injectionEnabled: Boolean(saved.parallelMemory?.injectionEnabled),
+      maxTokens: normalizeParallelBudget(saved.parallelMemory?.maxTokens),
+    },
     tokenBudget: isUntouchedV1Budget
       ? cloneJson(base.tokenBudget)
       : { ...base.tokenBudget, ...savedBudget },
@@ -321,6 +344,8 @@ export function createEmptyLedger(mode = 'story') {
     dossiers: {}, // { canonicalName: { name, summary, tags, updatedAtTurn } }
     facts: [], // bi-temporal facts & relations
     episodes: [], // atomic episode cards with quotes & turn ranges
+    parallelRecords: [],
+    parallelRev: 0,
     chapters: [], // L3 derived chapter summaries (never replace L2 episodes)
     chapterBuild: { scannedThrough: -1, dirtyFrom: null },
     consolidationLog: [], // bounded reversible background consolidation audit records
@@ -341,6 +366,50 @@ export function createEmptyLedger(mode = 'story') {
     },
   };
 }
+
+export function normalizeParallelRecord(row) {
+  if (!isRecord(row)) return null;
+  const { startTurn, endTurn } = row;
+  const id = safeName(row.id), tag = normalizeIgnoreTags([row.tag])[0], sourceHash = safeName(row.sourceHash);
+  if (!id || !tag || !sourceHash || !Number.isSafeInteger(startTurn) || startTurn < 0
+    || !Number.isSafeInteger(endTurn) || endTurn < startTurn || typeof row.summary !== 'string' || !row.summary.trim()) return null;
+  const { sourceStartTurn, sourceEndTurn } = row;
+  const hasSource = sourceStartTurn !== undefined || sourceEndTurn !== undefined;
+  if (hasSource && (!Number.isSafeInteger(sourceStartTurn) || sourceStartTurn < 0 || sourceStartTurn > startTurn
+    || !Number.isSafeInteger(sourceEndTurn) || sourceEndTurn < endTurn)) return null;
+  return { id, tag, startTurn, endTurn, ...(hasSource && { sourceStartTurn, sourceEndTurn }),
+    entities: names(row.entities), location: safeName(row.location),
+    summary: cleanName(row.summary), knownBy: names(row.knownBy), sourceHash };
+}
+
+function normalizeParallelRecords(rows) {
+  const records = new Map();
+  for (const raw of Array.isArray(rows) ? rows : []) {
+    const record = normalizeParallelRecord(raw);
+    if (record) records.set(record.id, record);
+  }
+  return [...records.values()];
+}
+
+export function removeParallelRecords(ledger, matches) {
+  if (!ledger.parallelRecords?.some(matches)) return false;
+  ledger.parallelRecords = ledger.parallelRecords.filter(row => !matches(row));
+  ledger.parallelRev++;
+  return true;
+}
+
+export function deleteParallelRecord(ledger, id) {
+  return removeParallelRecords(ledger, row => row.id === id);
+}
+
+export function replaceParallelRecords(ledger, records) {
+  if (!records.length) return;
+  const retained = ledger.parallelRecords.filter(old => !records.some(row => old.tag.toLowerCase() === row.tag.toLowerCase()
+    && old.startTurn <= row.endTurn && old.endTurn >= row.startTurn));
+  ledger.parallelRecords = retained.concat(records);
+  ledger.parallelRev++;
+}
+
 export function normalizeLedger(raw, fallbackMode = 'story') {
   const base = createEmptyLedger(fallbackMode);
   if (!raw || typeof raw !== 'object') return base;
@@ -645,6 +714,8 @@ export function normalizeLedger(raw, fallbackMode = 'story') {
     dossiers: normalizeDossiers(raw.dossiers),
     facts,
     episodes,
+    parallelRecords: normalizeParallelRecords(raw.parallelRecords),
+    parallelRev: Number.isSafeInteger(raw.parallelRev) && raw.parallelRev >= 0 ? raw.parallelRev : 0,
     chapters: safeChapters,
     chapterBuild: {
       scannedThrough: Number.isInteger(rawChBuild.scannedThrough) ? Math.min(rawChBuild.scannedThrough, normalizedLastTurn) : -1,
@@ -1544,7 +1615,7 @@ function restoreRpgLocks(rpg, current) {
   }
 }
 
-export function needsLedgerRollback(ledger, turn, preservePinned = false) {
+function needsMainRollback(ledger, turn, preservePinned) {
   return ledger.lastExtractedTurn > turn || ledger.undoLog.some(frame => frame.endTurn > turn)
     || ledger.episodes.some(ep => ep.trigger?.firedAtTurn > turn
       || (ep.hookResolved && ep.hookResolvedAtTurn > turn && !(preservePinned && ep.userLocked))
@@ -1553,17 +1624,27 @@ export function needsLedgerRollback(ledger, turn, preservePinned = false) {
     || ledger.chapters?.some(ch => ch.endTurn > turn) || ledger.consolidationLog?.some(r => r.atTurn > turn);
 }
 
+export function needsLedgerRollback(ledger, turn, preservePinned = false, { ignoreParallel = false } = {}) {
+  return needsMainRollback(ledger, turn, preservePinned)
+    || (!ignoreParallel && Boolean(ledger.parallelRecords?.some(row => (row.sourceEndTurn ?? row.endTurn) > turn)));
+}
+
 /**
  * Rolls ledger back to targetTurn (0-based floor index; -1 clears back to initial state).
  * Used automatically when messages are deleted or swiped above lastExtractedTurn.
  * Pass `{ preservePinned: true }` during rescan tail-replay to keep pinned and user-locked entries.
  */
-export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = false } = {}) {
+export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = false, preserveParallel = false } = {}) {
   const shouldKeepEp = (ep, cut) => ep.endTurn <= cut || (preservePinned && isMemoryProtected(ep));
   const shouldKeepFact = (fact, cut) => fact.validFromTurn <= cut || (preservePinned && isMemoryProtected(fact));
 
-  if (!needsLedgerRollback(ledger, targetTurn, preservePinned)) {
-    return { rolledBack: false, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
+  if (!needsMainRollback(ledger, targetTurn, preservePinned)) {
+    if (preserveParallel) {
+      return { rolledBack: false, parallelOnly: false, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
+    }
+    // Manual parallel backfill may extend beyond the main archive watermark.
+    const rolledBack = removeParallelRecords(ledger, row => (row.sourceEndTurn ?? row.endTurn) > targetTurn);
+    return { rolledBack, parallelOnly: rolledBack, removedEpisodeIds: [], removedFactIds: [], reopenedFactIds: [] };
   }
 
   const currentRpg = ledger.rpg;
@@ -1666,6 +1747,9 @@ export function rollbackLedgerToTurn(ledger, targetTurn, { preservePinned = fals
 
   // Prune turnHashes & sparse checkpoints beyond effective cut (after all branches determine newLastTurn)
   const effectiveCut = newLastTurn;
+  if (!preserveParallel) {
+    removeParallelRecords(ledger, row => (row.sourceEndTurn ?? row.endTurn) > effectiveCut);
+  }
   if (Array.isArray(ledger.sparseCheckpoints)) {
     ledger.sparseCheckpoints = ledger.sparseCheckpoints.filter((cp) => cp && Number.isInteger(cp.endTurn) && cp.endTurn <= effectiveCut);
   }

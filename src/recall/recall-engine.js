@@ -1,14 +1,15 @@
 // Hybrid associative recall engine (TriviumDB cognitive pipeline + alias-aware entity/CJK RRF),
 // speculative prefetch, same-turn swipe cache, and cache-friendly boundary IN_CHAT injection.
 
-import { cleanSourceMessageText, extractJsonObjectString, sanitizeJsonStringLiterals } from '../ai/extractor.js';
+import { cleanSourceMessageText, extractJsonObjectString, extractParallelTagBlocks, isVisibleParallelRecord, sanitizeJsonStringLiterals } from '../ai/extractor.js';
 import { callLogisticsLlm, embedTexts, rerankDocuments, resolveEffectiveSubApi } from '../ai/llm-client.js';
 import { getEffectiveChapters } from '../core/chapters.js';
 import { buildArchivedRawChunks } from '../core/chunker.js';
 import { buildManualHideFingerprint, factAudience, hasUnloadedFloorInRange, isEligibleForMemory, isEpisodeManuallyHidden, isRecallableFact, memoryPrivacy, visibleModelState } from '../core/hide-manager.js';
 import { assembleMemoryInjection, assembleStablePrefix } from '../core/prompt-assembler.js';
-import { turnContentHash } from '../host/tt-host.js';
+import { fnv1aHex, turnContentHash } from '../host/tt-host.js';
 import {
+  effectiveParallelTags,
   getActiveFactsAtTurn,
   getEffectiveHookStatus,
   getEffectiveKeepVisible,
@@ -370,6 +371,38 @@ export function buildRecallQuery(chat, ledger, currentTurn, userName = '', model
     dialogueTokens: new Set(tokenizeForRecall(rawQueryText)),
     queryTokens: new Set(tokenizeForRecall(augmentedQueryText)),
   };
+}
+
+// This signal flows only from the main scene to the local side channel, never back into search.
+export function recallParallelRecords({ ledger, parallelRecords = ledger.parallelRecords, chat, currentTurn, settings, focusEntities = [], userName = '' }) {
+  if (!parallelRecords?.length || !chat?.length) return [];
+  const tags = effectiveParallelTags(settings);
+  if (!tags.length) return [];
+  const allowed = new Set(tags.map(tag => tag.toLowerCase()));
+  const { scene } = visibleModelState(ledger, chat, currentTurn);
+  const people = new Set(focusEntities);
+  for (const person of scene.presentRoster || []) people.add(person.name);
+  let side = '', main = '';
+  for (let i = Math.min(currentTurn, chat.length - 1); i >= Math.max(0, currentTurn - 5); i--) {
+    if (!isEligibleForMemory(chat[i])) continue;
+    for (const block of extractParallelTagBlocks(chat[i].mes, tags, settings.ignoreTags)) side += `\n${block.text}`;
+    main += `\n${cleanSourceMessageText(chat[i].mes, settings)}`;
+  }
+  const ranked = [];
+  for (const row of parallelRecords) {
+    if (row.endTurn > currentTurn || !allowed.has(row.tag.toLowerCase())) continue;
+    let score = 1 / (1 + (currentTurn - row.endTurn) / 20);
+    if (row.entities.some(name => side.includes(name))) score += 5;
+    if (row.entities.some(name => name !== userName && (people.has(name) || main.includes(name)))) score += 2;
+    if (row.location && (side.includes(row.location) || main.includes(row.location) || scene.timeAndPlace?.includes(row.location))) score += 3;
+    ranked.push({ row, score });
+  }
+  const hits = [], hashes = new Map();
+  for (const { row } of ranked.sort((a, b) => b.score - a.score)) {
+    if (isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)) hits.push(row);
+    if (hits.length === 4) break;
+  }
+  return hits;
 }
 
 function referenceText(text) {
@@ -1503,7 +1536,7 @@ export class RecallCoordinator {
     this.requestId = 0;
   }
 
-  buildTurnSignature(stableId, currentTurn, ledger, settings = null, chat = null, userName = '') {
+  buildMainSignature(stableId, currentTurn, ledger, settings, chat, userName) {
     const rawFlag = settings?.enableRawChunkFallback !== false ? 'raw1' : 'raw0';
     const rrFlag = settings?.rerankApi?.enabled && settings?.rerankApi?.model
       ? `rr:${settings.rerankApi.model}`
@@ -1518,10 +1551,29 @@ export class RecallCoordinator {
       const msg = chat[i];
       window.push(msg && !msg.is_system && isEligibleForMemory(msg) ? turnContentHash(msg) : '');
     }
-    const audience = JSON.stringify([userName, chat?.[currentTurn]?.name, ledger.scene?.presentRoster, window, settings?.ignoreTags]);
+    const { scene } = visibleModelState(ledger, chat, currentTurn);
+    const audience = JSON.stringify([userName, chat?.[currentTurn]?.name, scene.presentRoster, scene.timeAndPlace, window, settings?.ignoreTags]);
     // A checkpoint-free swipe can keep the same watermark but has no trusted scene, aliases or RPG state.
     const checkpoint = ledger.undoLog?.at(-1)?.endTurn ?? ledger.sparseCheckpoints?.at(-1)?.endTurn ?? -1;
     return `${stableId}::${currentTurn}::${ledger.mode}::${ledger.lastExtractedTurn}::${ledger.nextSeq}::${checkpoint}::${rawFlag}::${rrFlag}::${scaleFlag}::${rwFlag}::${chFlag}::${mhFlag}::${audience}`;
+  }
+
+  parallelSignature(currentTurn, ledger, settings, chat) {
+    if (!settings?.parallelMemory?.injectionEnabled || !ledger.parallelRecords?.length) return '';
+    const tags = new Set(effectiveParallelTags(settings).map(tag => tag.toLowerCase()));
+    const hashes = new Map(), visible = [], recent = [];
+    for (const row of ledger.parallelRecords) {
+      if (tags.has(row.tag.toLowerCase()) && isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)) visible.push(row.id);
+    }
+    for (let i = Math.max(0, currentTurn - 5); i <= currentTurn && i < chat?.length; i++) {
+      if (chat[i]?.is_system && isEligibleForMemory(chat[i])) recent.push(turnContentHash(chat[i]));
+    }
+    return `::par:${ledger.parallelRev}:${fnv1aHex(JSON.stringify([settings.parallelMemory, recent, [...hashes], visible]))}`;
+  }
+
+  buildTurnSignature(stableId, currentTurn, ledger, settings = null, chat = null, userName = '', parallelLedger = ledger) {
+    return this.buildMainSignature(stableId, currentTurn, ledger, settings, chat, userName)
+      + this.parallelSignature(currentTurn, parallelLedger || ledger, settings, chat);
   }
 
   invalidate() {
@@ -1533,7 +1585,7 @@ export class RecallCoordinator {
   }
 
   startPrefetch(params) {
-    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings, params.chat, params.userName);
+    const sig = this.buildTurnSignature(params.stableId, params.currentTurn, params.ledger, params.settings, params.chat, params.userName, params.parallelLedger);
     if ((this.lastCommit?.signature === sig && !this.lastCommit.dbInvalid) || this.inflightPrefetch?.signature === sig) return;
     const pending = { signature: sig, promise: null };
     pending.promise = this.executeRecall(params)
@@ -1551,6 +1603,7 @@ export class RecallCoordinator {
     db,
     stableId,
     ledger,
+    parallelLedger = ledger,
     chat,
     currentTurn,
     settings,
@@ -1564,7 +1617,7 @@ export class RecallCoordinator {
     const revision = this.revision;
     const requestId = isPreview ? this.requestId : ++this.requestId;
     const startedAt = Date.now();
-    const startSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, chat, userName);
+    const mainSignature = this.buildMainSignature(stableId, currentTurn, ledger, settings, chat, userName);
     let effectiveUserName = userName;
     if (!effectiveUserName && Array.isArray(chat)) {
       for (let i = Math.min(chat.length - 1, currentTurn); i >= 0; i--) {
@@ -1597,6 +1650,9 @@ export class RecallCoordinator {
       ? Math.max(0, (stable.budgetTokens || 0) - (stable.tokens || 0))
       : 0;
 
+    const liveParallel = parallelLedger || ledger;
+    const parallelRecords = settings.parallelMemory?.injectionEnabled
+      ? recallParallelRecords({ ledger, parallelRecords: liveParallel.parallelRecords, chat, currentTurn, settings, focusEntities: recalled.focusEntities, userName: effectiveUserName }) : [];
     const assembled = assembleMemoryInjection({
       ledger,
       recalledEpisodes: recalled.episodePool,
@@ -1606,6 +1662,7 @@ export class RecallCoordinator {
       triggeredHooks: recalled.triggeredHooks,
       recalledRawChunks: recalled.rawChunkPool || recalled.rawChunks,
       recalledFactIds: recalled.recalledFactIds || [],
+      recalledParallelRecords: parallelRecords,
       stablePinnedEpisodeIds: stable.pinnedEpisodeIds,
       stablePinnedFactIds: stable.pinnedFactIds,
       stableText: stable.text,
@@ -1622,7 +1679,8 @@ export class RecallCoordinator {
     const emittedRawChunks = assembled.emittedRawChunks || [];
     const depth = computeInjectionDepth(chat, ledger, settings);
     const result = {
-      signature: startSig,
+      // Parallel edits during main retrieval are already reflected in the synchronous selection above.
+      signature: mainSignature + this.parallelSignature(currentTurn, liveParallel, settings, chat),
       dbInvalid: recalled.dbInvalid,
       text: assembled.text,
       tokens: assembled.tokens,
@@ -1636,6 +1694,7 @@ export class RecallCoordinator {
       },
       depth,
       episodes: emittedEpisodes,
+      parallelRecords,
       triggeredHookIds: assembled.triggeredHookIds || [],
       rawChunks: emittedRawChunks,
       rerankReport: recalled.rerankReport
@@ -1670,7 +1729,7 @@ export class RecallCoordinator {
       ...params,
       useStableChannel: Boolean(setStablePromptFn || params.useStableChannel),
     };
-    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
+    const sig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName, params.parallelLedger);
     const revision = this.revision;
 
     let result = null;
@@ -1686,7 +1745,7 @@ export class RecallCoordinator {
       if (!this.lastCommit) clearBoth();
       return null;
     }
-    const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
+    const postSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName, params.parallelLedger);
     if (result && result.signature !== postSig) {
       this.startPrefetch(effectiveParams);
       result = await this.inflightPrefetch?.promise;
@@ -1694,7 +1753,7 @@ export class RecallCoordinator {
         if (!this.lastCommit) clearBoth();
         return null;
       }
-      const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName);
+      const finalSig = this.buildTurnSignature(stableId, currentTurn, ledger, settings, params.chat, params.userName, params.parallelLedger);
       if (result && result.signature !== finalSig) {
         clearBoth();
         return null;

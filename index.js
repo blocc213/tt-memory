@@ -2,6 +2,7 @@
 
 import {
   collectEligibleTurnsInRange,
+  extractParallelRangeIntoLedger,
   extractRangeIntoLedger,
   stripIgnoredTagBlocks,
 } from './src/ai/extractor.js';
@@ -36,8 +37,10 @@ import {
   DEFAULT_GLOBAL_SETTINGS,
   cloneJson,
   createEmptyLedger,
+  deleteParallelRecord,
   detectRecommendedModeFromCard,
   editAuthority,
+  effectiveParallelTags,
   getActiveFactsAtTurn,
   getEffectiveAutoHide,
   getEffectiveInterval,
@@ -73,13 +76,17 @@ import {
 } from './src/recall/recall-engine.js';
 import { MemoryWorkbenchUI } from './src/ui/workbench.js';
 
-function captureChatRange(chat, start, end) {
+function mainArchiveJson({ parallelRecords, parallelRev, ...main }) {
+  return JSON.stringify(main);
+}
+
+function captureChatRange(chat, start, end, { parallel = false } = {}) {
   const { chatId } = getStContext();
   const refs = chat.slice(start, end + 1);
   const fingerprint = () => JSON.stringify(refs.map(m => m && [
     m.mes, m.name, m.is_user, m.role, m.swipe_id, m.tool_call_id, m.extra?.type,
-    m.is_system, m.tt_memory_hidden, m.tt_memory_adopted, m.tt_memory_user_visible,
-    Object.hasOwn(m, 'tt_memory_hidden'), Object.hasOwn(m, 'tt_memory_adopted'),
+    ...(parallel ? [isUserManuallyHidden(m)] : [m.is_system, m.tt_memory_hidden, m.tt_memory_adopted, m.tt_memory_user_visible,
+      Object.hasOwn(m, 'tt_memory_hidden'), Object.hasOwn(m, 'tt_memory_adopted')]),
   ]));
   const original = fingerprint();
   return () => {
@@ -87,6 +94,16 @@ function captureChatRange(chat, start, end) {
     return ctx?.chat === chat && ctx.chatId === chatId && refs.every((msg, i) => msg === chat[start + i])
       && fingerprint() === original;
   };
+}
+
+function parallelTagKey(settings) {
+  return JSON.stringify([settings.ignoreTags, effectiveParallelTags(settings)]);
+}
+
+async function parallelScanStats(tasks) {
+  const results = await Promise.all(tasks);
+  if (!results.some(result => result?.hasBlocks)) return {};
+  return { totalParallel: results.reduce((n, result) => n + (result?.recordsCount || 0), 0) };
 }
 
 class TtMemoryController {
@@ -105,6 +122,8 @@ class TtMemoryController {
     this.pendingHookDelivery = null;
     this.ui = new MemoryWorkbenchUI(this);
     this.extractQueue = Promise.resolve();
+    this.parallelQueue = Promise.resolve();
+    this.parallelGuard = null;
     this.backfillAbort = null;
     this.savingChat = null;
     this.adopting = null;
@@ -350,6 +369,14 @@ class TtMemoryController {
     return chatState.chat.length > (ledger?.lastExtractedTurn ?? -1);
   }
 
+  isParallelLoadedForLedger(chatState = this.getChatState(), ledger = this.ledger) {
+    if (!chatState.ready) return false;
+    const rows = ledger?.parallelRecords;
+    if (!rows?.length) return true;
+    return chatState.chat.length > 0 && !rows.some(row =>
+      hasUnloadedFloorInRange(chatState.chat, row.sourceStartTurn ?? row.startTurn, row.sourceEndTurn ?? row.endTurn));
+  }
+
   getCurrentTurnIndex() {
     return this.getChatArray().length - 1;
   }
@@ -463,6 +490,7 @@ class TtMemoryController {
     if (this.chatAbortController && !this.chatAbortController.signal.aborted) {
       this.chatAbortController.abort(new Error('聊天已切换'));
     }
+    this.parallelGuard = null;
     this.chatAbortController = new AbortController();
     this.stopLegacyBackfill();
     this.rescanning = false;
@@ -566,20 +594,27 @@ class TtMemoryController {
         }
       }
     }
-    // Avoid bumping the mutation revision on every unchanged generation.
-    if (!explicitDelete && !needsLedgerRollback(live, maxTurn)) return;
-    await this.rollbackTimeline(maxTurn, awaitGraphSync);
+    // Avoid wiping unloaded future parallel records on partial loads while still checking main turn hashes.
+    const preserveParallel = !explicitDelete && maxTurn === liveMax && !this.isParallelLoadedForLedger(chatState, live);
+    if (!explicitDelete && !needsLedgerRollback(live, maxTurn, false, { ignoreParallel: preserveParallel })) return;
+    await this.rollbackTimeline(maxTurn, awaitGraphSync, { preserveParallel });
   }
 
-  async rollbackTimeline(maxTurn, awaitGraphSync) {
+  async rollbackTimeline(maxTurn, awaitGraphSync, { preserveParallel = false } = {}) {
     const live = this.ledger;
     const result = await this.mutateAndPersistLedger(candidate => {
       const depth = candidate.lastExtractedTurn - maxTurn;
-      if (!rollbackLedgerToTurn(candidate, maxTurn).rolledBack) return false;
+      const rollback = rollbackLedgerToTurn(candidate, maxTurn, { preserveParallel });
+      if (!rollback.rolledBack) return false;
+      if (rollback.parallelOnly) return 'parallel';
       if (depth >= 100) candidate.deepRollbackPaused = true;
       return depth;
     }, { timeline: true });
     if (!result.changed || this.ledger !== live) return;
+    if (result.value === 'parallel') {
+      this.ui.refreshIfOpen();
+      return;
+    }
     if (result.value >= 100) {
       this.setSyncHealth({
         state: 'error', scope: 'rollback',
@@ -671,6 +706,7 @@ class TtMemoryController {
     onStale = null,
     invalidateRecall = true,
     timeline = false,
+    parallelOnly = false,
   } = {}) {
     const originalHandle = this.chatHandle;
     return this.queueChatMutation(expectedStableId, async () => {
@@ -690,9 +726,9 @@ class TtMemoryController {
         return { committed: false, reason: 'stale' };
       }
       const liveHandle = this.chatHandle;
-      this.ledgerMutationSeq++;
+      if (!parallelOnly) this.ledgerMutationSeq++;
       const res = await fn({ handle: liveHandle, ledger: this.ledger });
-      if (this.chatEpoch === expectedEpoch) this.ledgerMutationSeq++;
+      if (!parallelOnly && this.chatEpoch === expectedEpoch) this.ledgerMutationSeq++;
       if (invalidateRecall && this.chatEpoch === expectedEpoch && this.chatHandle === liveHandle) {
         this.recallCoordinator.invalidate();
       }
@@ -772,7 +808,7 @@ class TtMemoryController {
       let prevNamespace = '';
       try {
         if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.savingChat === ledger) return null;
-        const original = JSON.stringify(ledger);
+        const original = mainArchiveJson(ledger);
         const prevIndexMetaJson = JSON.stringify(ledger.indexMeta || {});
         wasRebuildBefore = Boolean(ledger.indexMeta?.rebuild);
         prevNamespace = ledger.indexMeta?.namespace || '';
@@ -829,7 +865,7 @@ class TtMemoryController {
           return null;
         }
         const indexMetaChanged = JSON.stringify(snapshot.indexMeta || {}) !== prevIndexMetaJson;
-        if (JSON.stringify(ledger) !== original) {
+        if (mainArchiveJson(ledger) !== original) {
           // New turns or harmless dirty flag changed while syncing; preserve completed vectors so next sync only embeds delta!
           // Merge ONLY indexMeta inside the single write funnel, re-checking rebuild/namespace/cancel INSIDE the lock!
           const nextMeta = { ...snapshot.indexMeta, dirty: true, rebuild: false };
@@ -980,6 +1016,9 @@ class TtMemoryController {
     try {
       const commit = await this.commitChatMutation(async ({ handle }) => {
         verify();
+        // A main rescan is not a timeline change. Preserve parallel edits made during inference.
+        candidate.parallelRecords = ledger.parallelRecords;
+        candidate.parallelRev = ledger.parallelRev;
         await saveChatLedger(handle, candidate);
         let adopted = 0;
         try {
@@ -1102,6 +1141,105 @@ class TtMemoryController {
     return work;
   }
 
+  async saveParallelChange(candidate, verify, guard = null) {
+    const commit = await this.commitChatMutation(async ({ ledger, handle }) => {
+      if (!verify()) throw new Error('平行记忆来源已变动，请重新补录');
+      await saveChatLedger(handle, { ...ledger, ...candidate });
+      if (!verify()) {
+        await saveChatLedger(handle, ledger);
+        throw new Error('平行记忆来源已变动，请重新补录');
+      }
+      Object.assign(ledger, candidate);
+      // Only a successful automatic predecessor can advance the base revision of queued batches.
+      if (guard) guard.baseParallelRev = ledger.parallelRev;
+    }, { parallelOnly: true, invalidateRecall: false });
+    if (!commit.committed) throw new Error('聊天已切换，已取消保存');
+  }
+
+  async deleteParallelRecord(id) {
+    const live = this.ledger;
+    const candidate = { parallelRecords: live.parallelRecords, parallelRev: live.parallelRev };
+    if (!deleteParallelRecord(candidate, id)) return false;
+    await this.saveParallelChange(candidate, () => this.ledger === live && live.parallelRev === candidate.parallelRev - 1);
+    return true;
+  }
+
+  async backfillParallelRange(startTurn, endTurn, { signal, onProgress } = {}) {
+    if (this.backfillAbort || this.rescanning) throw new Error('已有扫描任务正在进行');
+    const controller = new AbortController();
+    this.backfillAbort = controller;
+    try {
+      const signals = [controller.signal, this.chatAbortController.signal];
+      if (signal) signals.push(signal);
+      return await this.scanParallelRange(startTurn, endTurn, { signal: AbortSignal.any(signals), onProgress });
+    } finally {
+      if (this.backfillAbort === controller) this.backfillAbort = null;
+    }
+  }
+
+  async scanParallelRange(startTurn, endTurn, { signal, excluded, guard, onProgress }) {
+    const { ledger, settings, chatEpoch } = this;
+    if (!ledger || !this.chatHandle) throw new Error('当前没有打开的聊天');
+    const chat = this.getChatArray();
+    if (!Number.isInteger(startTurn) || !Number.isInteger(endTurn) || startTurn < 0 || startTurn > endTurn || endTurn >= chat.length
+      || hasUnloadedFloorInRange(chat, startTurn, endTurn)) throw new Error('请检查补录区间并加载全部所选楼层');
+    const tags = effectiveParallelTags(settings);
+    if (!tags.length) throw new Error('平行视角标签须同时在「忽略标签」中');
+    const { parallelRecords, parallelRev } = ledger;
+    const candidate = { parallelRecords, parallelRev };
+    const matches = captureChatRange(chat, startTurn, endTurn, { parallel: true });
+    const tagKey = parallelTagKey(settings);
+    const verify = () => !signal.aborted && this.chatEpoch === chatEpoch && this.ledger === ledger && ledger.parallelRev === parallelRev
+      && (!guard || (this.settings.parallelMemory.enabled && ledger.parallelRev === guard.baseParallelRev))
+      && parallelTagKey(this.settings) === tagKey;
+    let hasBlocks = false;
+    let recordsCount = 0;
+    for (let start = startTurn; start <= endTurn; start += 12) {
+      const end = Math.min(start + 11, endTurn);
+      signal.throwIfAborted();
+      if (!verify()) throw new Error('平行记忆来源已变动，请重新补录');
+      onProgress?.(`正在补录平行记忆 #${start + 1}–#${end + 1} / #${endTurn + 1} 楼...`);
+      const batchMatches = captureChatRange(chat, start, end, { parallel: true });
+      const result = await extractParallelRangeIntoLedger({ ledger: candidate, chat, startTurn: start, endTurn: end,
+        settings, signal, excluded, pruneStale: !guard, verifyStillCurrent: () => verify() && batchMatches() });
+      hasBlocks ||= result.hasBlocks;
+      recordsCount += result.recordsCount;
+    }
+    signal.throwIfAborted();
+    if (candidate.parallelRev !== parallelRev) await this.saveParallelChange(candidate, () => verify() && matches(), guard);
+    return { recordsCount, hasBlocks };
+  }
+
+  captureParallelGuard() {
+    const { ledger, settings, chatEpoch } = this;
+    if (!settings.parallelMemory?.enabled || !effectiveParallelTags(settings).length) return null;
+    const tagKey = parallelTagKey(settings);
+    const guard = this.parallelGuard;
+    if (!guard || guard.ledger !== ledger || guard.chatEpoch !== chatEpoch || guard.baseParallelRev !== ledger.parallelRev || guard.tagKey !== tagKey) {
+      this.parallelGuard = { ledger, chatEpoch, baseParallelRev: ledger.parallelRev, tagKey };
+    }
+    return this.parallelGuard;
+  }
+
+  queueParallelBatch(guard, startTurn, endTurn, signal, excluded, matches) {
+    if (!guard) return null;
+    const chatSignal = this.chatAbortController.signal;
+    const combined = signal ? AbortSignal.any([chatSignal, signal]) : chatSignal;
+    const work = this.parallelQueue.then(async () => {
+      if (combined.aborted || this.chatEpoch !== guard.chatEpoch || this.ledger !== guard.ledger
+        || guard.baseParallelRev !== this.ledger.parallelRev || !this.settings.parallelMemory?.enabled
+        || parallelTagKey(this.settings) !== guard.tagKey || !matches()) return null;
+      const result = await this.scanParallelRange(startTurn, endTurn, { signal: combined, excluded, guard });
+      if (result.recordsCount && this.ledger === guard.ledger) this.ui.refreshIfOpen();
+      return result;
+    }).catch(err => {
+      if (!combined.aborted) console.warn(`[TT-Memory] 平行记忆 #${startTurn + 1}–#${endTurn + 1} 未保存，可按区间补录：`, err.message);
+      return null;
+    });
+    this.parallelQueue = work;
+    return work;
+  }
+
   stampBatchTurnHashes(targetLedger, chat, startTurn, endTurn, preBatchHashes, { includeHidden = false, skipped = false } = {}) {
     targetLedger.turnHashes ||= {};
     for (let t = startTurn; t <= endTurn; t++) {
@@ -1163,7 +1301,8 @@ class TtMemoryController {
     const sourceMatches = () => this.ignoreTagsRevision === filterRevision && chatMatches();
     if (!sourceMatches()) return { abortedStale: true };
     const revision = this.ledgerMutationSeq;
-    const ledger = cloneJson(live);
+    const parallelGuard = this.captureParallelGuard();
+    const ledger = JSON.parse(mainArchiveJson(live));
     const verifyStillCurrent = () => (
       !stepSignal.aborted && this.chatEpoch === epoch && this.ledger === live
       && this.ledgerMutationSeq === revision && live.lastExtractedTurn === ledger.lastExtractedTurn
@@ -1273,15 +1412,18 @@ class TtMemoryController {
     syncLocalChapters(ledger, this.getChatArray());
     const newlySealedLocalChapters = (ledger.chapters || []).filter((c) => c.status === 'local' && !prevChapterIds.has(c.id));
 
+    const excluded = includeHidden ? new Set(chat.filter(isUserManuallyHidden)) : null;
     const adoptedCount = await this.commitExtraction(ledger, sourceMatches, revision, {
       ...failedRangeMeta, includeHidden: includeHidden && !res.skipped,
     });
     if (this.ledger !== live || this.chatEpoch !== epoch) return { abortedStale: true };
+    const parallelMatches = parallelGuard && captureChatRange(chat, startTurn, endTurn, { parallel: true });
     await this.syncGraphQuietly();
     if (this.ledger !== live || this.chatEpoch !== epoch) return { abortedStale: true };
     if (this.syncHealth.scope === 'extract') {
       this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch, stableId: expectedStableId });
     }
+    if (parallelGuard) res.parallelTask = this.queueParallelBatch(parallelGuard, startTurn, endTurn, signal, excluded, parallelMatches);
     if (!skipAutoHide) {
       await this.applyAutoHideNow();
       this.ui.refreshIfOpen();
@@ -1503,6 +1645,7 @@ class TtMemoryController {
     let totalEpisodes = 0;
     let totalFacts = 0;
     let totalEligible = 0;
+    const parallelTasks = [];
     let cur = initialStart;
     while (cur <= maxTurn) {
       if (this.chatEpoch !== expectedEpoch || this.stableId !== expectedId || !this.ledger) {
@@ -1511,6 +1654,7 @@ class TtMemoryController {
       const hi = Math.min(maxTurn, cur + maxStep - 1);
       const res = await this.runExtractionStep(expectedId, cur, hi);
       if (res.abortedStale) throw new Error('聊天已切换或发生变动，未归档过期内容');
+      if (res.parallelTask) parallelTasks.push(res.parallelTask);
       if (!res.skipped) {
         totalEligible += res.eligibleCount || 0;
         totalEpisodes += res.episodesCount || 0;
@@ -1519,6 +1663,8 @@ class TtMemoryController {
       cur = Math.max((res.endTurn ?? hi) + 1, (this.ledger?.lastExtractedTurn ?? hi) + 1);
     }
     if (totalEligible === 0) {
+      const { totalParallel } = await parallelScanStats(parallelTasks);
+      if (totalParallel !== undefined) return { message: totalParallel ? `已记录 ${totalParallel} 条平行视角，区间内无主线正文。` : '区间内仅有平行视角，无新增记录。' };
       return { message: `#${initialStart + 1}~#${maxTurn + 1} 楼无可提炼的可见对话（若楼层被其他插件隐藏，请用「旧存档扫描补建」勾选包含已隐藏楼层）` };
     }
     return { message: `成功归档 #${initialStart + 1}~#${maxTurn + 1} 楼（新增 ${totalEpisodes} 条事件、${totalFacts} 条关系/事实）！` };
@@ -1563,6 +1709,7 @@ class TtMemoryController {
 
     let totalBatches = 0;
     let totalEligible = 0;
+    const parallelTasks = [];
     let totalEpisodes = 0;
     let totalFacts = 0;
 
@@ -1583,6 +1730,7 @@ class TtMemoryController {
           skipAutoHide: true,
         });
         if (res.abortedStale) throw new Error('聊天已切换或发生变动');
+        if (res.parallelTask) parallelTasks.push(res.parallelTask);
         if (!res.skipped) {
           totalBatches++;
           totalEligible += res.eligibleCount || 0;
@@ -1590,11 +1738,12 @@ class TtMemoryController {
           totalFacts += res.factsCount || 0;
         }
       }
+      const parallel = await parallelScanStats(parallelTasks);
       if (controller.signal.aborted) throw controller.signal.reason;
-      if (totalEligible === 0) {
+      if (totalEligible === 0 && parallel.totalParallel === undefined) {
         throw new Error('扫描范围内未找到任何可提炼对话（若旧楼层是灰色隐藏状态，请勾选「包含已隐藏的灰色楼层」后再试）');
       }
-      return { totalBatches, totalEligible, totalEpisodes, totalFacts };
+      return { totalBatches, totalEligible, totalEpisodes, totalFacts, ...parallel };
     } finally {
       if (this.backfillAbort === controller) this.backfillAbort = null;
       if (this.chatEpoch === expectedEpoch) this.rescanning = false;
@@ -1672,8 +1821,17 @@ class TtMemoryController {
       const retireEpisodeIdsOnSuccess = new Set();
       let totalBatches = 0;
       let totalEligible = 0;
+      const parallelTasks = [];
       let totalEpisodes = 0;
       let totalFacts = 0;
+      const finishScan = async () => {
+        const parallel = await parallelScanStats(parallelTasks);
+        if (controller.signal.aborted) throw controller.signal.reason;
+        if (totalEligible === 0 && parallel.totalParallel === undefined) {
+          throw new Error(`#${sFloor}~#${rangeEnd + 1} 楼内没有可提炼的有效对话`);
+        }
+        return { totalBatches, totalEligible, totalEpisodes, totalFacts, ...parallel };
+      };
 
       try {
         if (retryRange) this.checkRetryRange(retryRange, rangeStart, rangeEnd);
@@ -1681,6 +1839,7 @@ class TtMemoryController {
           // Replay tail onto a PRIVATE candidate ledger so live `this.ledger`, disk, and DB stay untouched if any batch fails or concurrent edits/imports occur!
           const replayStart = rangeStart;
           const chatSignal = this.chatAbortController?.signal || null;
+          const parallelGuard = this.captureParallelGuard();
           const runReplay = this.extractQueue.then(async () => {
             const replayAbort = new AbortController();
             const fwd = (src) => { if (!replayAbort.signal.aborted) replayAbort.abort(src.reason || new Error('已取消')); };
@@ -1754,9 +1913,7 @@ class TtMemoryController {
                 }
               }
               if (controller.signal.aborted) throw controller.signal.reason;
-              if (totalEligible === 0) {
-                throw new Error(`#${sFloor}~#${rangeEnd + 1} 楼内没有可提炼的有效对话`);
-              }
+              if (totalEligible === 0) return { matches: sourceMatches };
               if (
                 this.chatEpoch !== epoch
                 || this.stableId !== expectedId
@@ -1768,20 +1925,25 @@ class TtMemoryController {
               }
               if (workingLedger.chapterBuild) workingLedger.chapterBuild.dirtyFrom = null;
               syncLocalChapters(workingLedger, chat);
+              const excluded = includeHidden ? new Set(chat.filter(isUserManuallyHidden)) : null;
               await this.commitExtraction(workingLedger, sourceMatches, initialLedgerSeq, {
                 startTurn: replayStart, endTurn: rangeEnd, includeHidden, allowReextract: true, batchSize,
               });
               if (this.chatEpoch !== epoch || this.ledger !== targetLedger) throw new Error('聊天已切换');
+              const matches = parallelGuard && captureChatRange(chat, replayStart, rangeEnd, { parallel: true });
               if (this.syncHealth.scope === 'extract') this.setSyncHealth(this.createIdleHealth(), { epoch, stableId: expectedId });
               await this.syncGraphQuietly();
-              return { totalBatches, totalEligible, totalEpisodes, totalFacts };
+              return { excluded, matches };
             } finally {
               controller.signal.removeEventListener('abort', onCtrl);
               chatSignal?.removeEventListener('abort', onChat);
             }
           });
           this.extractQueue = runReplay.catch(() => {});
-          return await runReplay;
+          const { excluded, matches } = await runReplay;
+          if (this.ledger !== targetLedger || this.chatEpoch !== epoch) throw new Error('聊天已切换');
+          parallelTasks.push(this.queueParallelBatch(parallelGuard, replayStart, rangeEnd, controller.signal, excluded, matches));
+          return await finishScan();
         }
 
         for (const ep of targetLedger.episodes) {
@@ -1811,6 +1973,7 @@ class TtMemoryController {
           });
           if (res.abortedStale) throw new Error('聊天已切换或发生变动');
           cur = res.endTurn + 1;
+          if (res.parallelTask) parallelTasks.push(res.parallelTask);
           if (!res.skipped) {
             totalBatches++;
             totalEligible += res.eligibleCount || 0;
@@ -1818,11 +1981,7 @@ class TtMemoryController {
             totalFacts += res.factsCount || 0;
           }
         }
-        if (controller.signal.aborted) throw controller.signal.reason;
-        if (totalEligible === 0) {
-          throw new Error(`#${sFloor}~#${rangeEnd + 1} 楼内没有可提炼的有效对话`);
-        }
-        return { totalBatches, totalEligible, totalEpisodes, totalFacts };
+        return await finishScan();
       } finally {
         if (this.backfillAbort === controller) this.backfillAbort = null;
         if (this.chatEpoch === epoch && this.stableId === expectedId && this.ledger === targetLedger && this.syncHealth.scope !== 'extract') {
@@ -1862,6 +2021,9 @@ class TtMemoryController {
     this.activeRecallToken = 0;
     this.generateInterceptSeq++;
     const resetEpoch = ++this.chatEpoch;
+    this.chatAbortController.abort(new Error('存档已重置'));
+    this.chatAbortController = new AbortController();
+    this.parallelGuard = null;
     this.ui.resetChatStatus();
     this.ui.clearResetConfirm();
     this.recallCoordinator.invalidate();
@@ -1966,6 +2128,13 @@ class TtMemoryController {
 
   async updateSettings(nextSettings, { awaitGraphSync = false } = {}) {
     const saved = await saveGlobalSettings(nextSettings);
+    const parallelChanged = JSON.stringify(this.settings.parallelMemory) !== JSON.stringify(saved.parallelMemory);
+    const parallelOnly = parallelChanged && JSON.stringify({ ...this.settings, parallelMemory: saved.parallelMemory }) === JSON.stringify(saved);
+    if (parallelOnly) {
+      // In-flight main recall reads this same object at parallel selection time.
+      this.settings.parallelMemory = saved.parallelMemory;
+      return;
+    }
     const tagsChanged = JSON.stringify(this.settings.ignoreTags) !== JSON.stringify(saved.ignoreTags);
     const prevEmbKey = JSON.stringify(this.getEffectiveEmbeddingConfig());
     this.settings = saved;
@@ -2181,6 +2350,7 @@ class TtMemoryController {
         candidate.lastExtractedTurn > liveMaxTurn
         || candidate.episodes.some((ep) => (ep.endTurn ?? ep.startTurn) > liveMaxTurn)
         || candidate.facts.some((f) => f.validFromTurn > liveMaxTurn)
+        || candidate.parallelRecords.some(row => (row.sourceEndTurn ?? row.endTurn) > liveMaxTurn)
       ) {
         rollbackLedgerToTurn(candidate, liveMaxTurn);
       }
@@ -2201,6 +2371,7 @@ class TtMemoryController {
           return { staleAfterSave: true };
         }
         this.ledger = candidate;
+        this.parallelGuard = null;
         return { staleAfterSave: false };
       }, { expectedEpoch: initialEpoch, expectedStableId: initialSid, expectedLedger: null });
       if (!importCommit.committed || importCommit.result?.staleAfterSave) {
@@ -2429,6 +2600,7 @@ class TtMemoryController {
           db: this.db,
           stableId: this.stableId,
           ledger: recallLedger,
+          parallelLedger: ledger,
           chat: recallChat,
           currentTurn: recallTurn,
           settings: this.settings,

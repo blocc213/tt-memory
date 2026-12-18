@@ -113,9 +113,13 @@ export function hasUnloadedFloorInRange(chat, startTurn, endTurn = startTurn) {
 }
 
 export function isEpisodeManuallyHidden(ep, chat) {
-  if (!ep || !Array.isArray(chat)) return false;
-  const lo = Math.max(0, ep.startTurn ?? 0);
-  const hi = Math.min(chat.length - 1, ep.endTurn ?? lo);
+  return Boolean(ep && hasManualHideInRange(chat, ep.startTurn ?? 0, ep.endTurn ?? ep.startTurn ?? 0));
+}
+
+export function hasManualHideInRange(chat, startTurn, endTurn = startTurn) {
+  if (!Array.isArray(chat)) return false;
+  const lo = Math.max(0, startTurn);
+  const hi = Math.min(chat.length - 1, endTurn);
   for (let i = lo; i <= hi; i++) {
     if (isUserManuallyHidden(chat[i])) return true;
   }
@@ -233,7 +237,7 @@ export function buildManualHideFingerprint(chat, currentTurn = Infinity) {
 // Both model prompts must see the same state, including after a manual hide or partial history load.
 export function visibleModelState(ledger, chat, turn = Infinity) {
   const visible = (start, end) => end == null || (end <= turn && (!Array.isArray(chat) || (chat.length > 0
-    && !hasUnloadedFloorInRange(chat, start, end) && !isEpisodeManuallyHidden({ startTurn: start, endTurn: end }, chat))));
+    && !hasUnloadedFloorInRange(chat, start, end) && !hasManualHideInRange(chat, start, end))));
   const authority = (ledger.authority || []).filter(e => visible(e.sourceStartTurn ?? e.sourceTurn, e.sourceTurn));
   const rpg = { ...ledger.rpg };
   const allowed = range => !Array.isArray(range) || visible(...range);

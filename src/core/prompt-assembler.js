@@ -2,6 +2,7 @@
 // Story mode emits pure narrative memory cues (zero RPG/table jargon).
 // RPG mode additionally emits the world-adapted RPG status/inventory/quest panel.
 
+import { isVisibleParallelRecord } from '../ai/extractor.js';
 import {
   OWNED_HIDE_FLAG,
   factAudience,
@@ -18,6 +19,7 @@ import {
 import {
   getActiveFactsAtTurn,
   getEffectiveHookStatus,
+  normalizeParallelBudget,
   normalizePredicate,
   perspectiveKey,
   perspectiveLabel,
@@ -780,6 +782,24 @@ export function assembleStablePrefix({
   };
 }
 
+function formatParallelBlock(rows, maxTokens) {
+  const header = '【异地视角记录｜仅供叙事连续性参考】';
+  const boundary = maxTokens < 110
+    ? '同线异地，不传讯；未知者勿据此行动，勿改现场、名单及主角数值。'
+    : '同一时间线，发生在其他地点。仅供异地视角续写与相关人物行为参考，不构成信息传递。未明确获知者不得据此行动，不得据此改变主线现场、在场名单或主角数值状态。';
+  let block = `${header}\n${boundary}`;
+  let count = 0;
+  for (const row of rows) {
+    const prefix = `\n(#${row.startTurn + 1}-${row.endTurn + 1} ${row.location || '地点未明'}) `;
+    const suffix = `（明确知情者：${row.knownBy.join('、') || '未明确'}）`;
+    const summary = truncateLineToBudget(row.summary, maxTokens - estimateTokens(block + prefix + suffix));
+    if (!summary) continue;
+    block += prefix + summary + suffix;
+    if (++count === 4) break;
+  }
+  return count ? block : '';
+}
+
 /**
  * Assembles the final dynamic memory prompt block (`tt_memory_context`) to inject into generation.
  */
@@ -792,6 +812,7 @@ export function assembleMemoryInjection({
   triggeredHooks = [],
   recalledRawChunks = [],
   recalledFactIds = [],
+  recalledParallelRecords = [],
   stablePinnedEpisodeIds = [],
   stablePinnedFactIds = [],
   stableText = '',
@@ -904,6 +925,13 @@ export function assembleMemoryInjection({
     authority: clean(authorityBlock), scene: clean(sceneBlock), rpg: clean(rpgBlock),
     relations: clean(relationsBlock), episodes: episodesBlock, rawChunks: rawChunksBlock,
   };
+  if (settings.parallelMemory?.injectionEnabled && chat?.length && recalledParallelRecords.length) {
+    const hashes = new Map();
+    const visible = recalledParallelRecords.filter(row => isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)
+      && safeText(row.summary) && safeText(row.location) && row.knownBy.every(safeText) && row.entities.every(safeText));
+    const parallel = formatParallelBlock(visible, normalizeParallelBudget(settings.parallelMemory.maxTokens));
+    if (parallel) sections.parallel = parallel;
+  }
   const blocks = Object.values(sections)
     .filter(Boolean)
     .map((b) => b.replace(/<\/?memory_context>/gi, '').replace(/\{\{/g, '{\u200b{'));

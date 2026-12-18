@@ -7,6 +7,7 @@ import {
   applyFactUpdate,
   cleanName,
   dossierSources,
+  effectiveParallelTags,
   getEffectiveHookStatus,
   getEffectiveAutoHide,
   getEffectiveInterval,
@@ -14,6 +15,7 @@ import {
   inventoryKey,
   normalizeIgnoreTags,
   normalizeMaxTokens,
+  normalizeParallelBudget,
   perspectiveLabel,
   planRescan,
   registerAlias,
@@ -325,7 +327,7 @@ export class MemoryWorkbenchUI {
     this.settingsDraft = null;
     this.pendingBackgroundRefresh = false;
     this.apiActionBusy = false;
-    this.openDisclosures = { emb: null, rerank: null, preview: null, db: null, relMaint: false };
+    this.openDisclosures = { emb: null, rerank: null, parallel: false, preview: null, db: null, relMaint: false };
     this.lastRenderedTab = null;
     this.invokerEl = null;
     this.isDraggingGraph = false;
@@ -2272,6 +2274,7 @@ export class MemoryWorkbenchUI {
     const integrity = this.ctrl.getVectorIndexIntegrity?.() || null;
     const excludedHidden = integrity?.excludedHiddenTotal > 0;
     const { chatEpoch, ledger } = this.ctrl;
+    const parallel = settings.parallelMemory;
     const vecSync = this.ctrl.vectorSyncState || { running: false, done: 0, total: 0, pct: 0, text: '' };
     const embError = this.ctrl.syncHealth?.scope === 'embedding' && this.ctrl.syncHealth?.state === 'error'
       ? this.ctrl.syncHealth.message
@@ -2381,8 +2384,18 @@ export class MemoryWorkbenchUI {
         <label class="ttm-field">
           <span>忽略的自定义标签（逗号分隔）</span>
           <input type="text" id="ttm-ignore-tags" placeholder="平行世界, 幕后剧场, 小剧场" value="${esc(Array.isArray(settings.ignoreTags) ? settings.ignoreTags.join(', ') : settings.ignoreTags)}">
-          <small>匹配 &lt;标签&gt;...&lt;/标签&gt; 整块过滤，不进纪事、状态栏、L1 原文或召回；留空即关闭。</small>
+          <small>匹配 &lt;标签&gt;...&lt;/标签&gt; 整块过滤，不进主线纪事、状态栏、L1 原文或主线召回；留空即关闭。</small>
         </label>
+        <div class="ttm-setting-strip" style="margin-top:12px;gap:10px;">
+          <strong style="width:100%;">异地平行视角记忆</strong>
+          <label class="ttm-field-inline"><input type="checkbox" class="ttm-switch" id="ttm-par-enabled" ${parallel.enabled ? 'checked' : ''}>记录平行视角内容</label>
+          <label class="ttm-field-inline"><input type="checkbox" class="ttm-switch" id="ttm-par-inject" ${parallel.injectionEnabled ? 'checked' : ''}>注入给主模型续写参考</label>
+          <div style="display:flex;gap:12px;width:100%;flex-wrap:wrap;">
+            <label class="ttm-field" style="flex:1 1 160px;">平行视角标签<input type="text" id="ttm-par-tags" value="${esc(parallel.tags.join(', '))}"></label>
+            <label class="ttm-field">独立预算 Token<input type="number" id="ttm-par-budget" min="60" max="400" value="${esc(parallel.maxTokens)}" style="width:110px;"></label>
+          </div>
+          <small class="ttm-muted">只有同时列入上方「忽略标签」的标签才生效。记录时另调后勤模型，不做向量化。<span id="ttm-par-warning" class="ttm-vec-warn-text" aria-live="polite"></span></small>
+        </div>
         <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;">
           <button type="button" class="ttm-btn" id="ttm-logi-test">测试连接</button>
           <button type="button" class="ttm-btn ttm-btn-primary" id="ttm-save-api">保存全部接口设置</button>
@@ -2639,8 +2652,13 @@ export class MemoryWorkbenchUI {
             <span class="ttm-muted">–</span>
             <input type="number" id="ttm-bf-range-end" min="1" placeholder="结束楼" value="${esc(this.backfillState.rangeEnd || Math.max(1, this.ctrl.getCurrentTurnIndex() + 1))}" style="width:80px;">
             <button type="button" class="ttm-btn" id="ttm-bf-rescan-range" ${this.backfillState.running ? 'disabled' : ''}>重新提炼该区间</button>
+            <button type="button" class="ttm-btn" id="ttm-bf-parallel" ${this.backfillState.running ? 'disabled' : ''} title="只补录所选区间，跳过手动隐藏楼层，不重扫主线或向量">补录区间平行记忆</button>
           </div>
           <div id="ttm-bf-progress" class="ttm-muted" style="margin-top:8px;">${esc(this.backfillState.text)}</div>
+          <details class="ttm-disclosure" id="ttm-disc-parallel" ${this.openDisclosures.parallel ? 'open' : ''}>
+            <summary>已记录平行视角<span class="ttm-disclosure-meta" id="ttm-par-count">${ledger.parallelRecords?.length || 0} 条</span></summary>
+            <div class="ttm-disclosure-body" id="ttm-par-list" style="max-height:320px;overflow:auto;"></div>
+          </details>
         </section>
 
         <section class="ttm-section" style="padding-top:8px;">
@@ -2737,6 +2755,17 @@ export class MemoryWorkbenchUI {
     bindDisclosure('#ttm-disc-rerank', 'rerank');
     bindDisclosure('#ttm-disc-preview', 'preview');
     bindDisclosure('#ttm-disc-db', 'db');
+    const ignoreInput = container.querySelector('#ttm-ignore-tags');
+    const tagsInput = container.querySelector('#ttm-par-tags');
+    const showTagWarning = () => {
+      const tags = normalizeIgnoreTags(tagsInput.value);
+      const active = effectiveParallelTags({ ignoreTags: ignoreInput.value, parallelMemory: { tags } });
+      const missing = tags.filter(tag => !active.includes(tag));
+      container.querySelector('#ttm-par-warning').textContent = missing.length ? ` ${missing.join('、')} 尚未列入忽略标签，暂不生效。` : '';
+    };
+    ignoreInput.addEventListener('input', showTagWarning);
+    tagsInput.addEventListener('input', showTagWarning);
+    showTagWarning();
 
     const collectDraftSettings = () => {
       const useProxy = container.querySelector('#ttm-logi-proxy').checked;
@@ -2752,6 +2781,12 @@ export class MemoryWorkbenchUI {
         ...settings,
         enabled: container.querySelector('#ttm-global-enabled').checked,
         ignoreTags: normalizeIgnoreTags(container.querySelector('#ttm-ignore-tags').value),
+        parallelMemory: {
+          enabled: container.querySelector('#ttm-par-enabled').checked,
+          tags: normalizeIgnoreTags(tagsInput.value),
+          injectionEnabled: container.querySelector('#ttm-par-inject').checked,
+          maxTokens: normalizeParallelBudget(container.querySelector('#ttm-par-budget').value),
+        },
         memoryScale: container.querySelector('#ttm-memory-scale')?.value || settings.memoryScale || 'standard',
         autoChapterLlm: container.querySelector('#ttm-auto-chapter-llm')
           ? container.querySelector('#ttm-auto-chapter-llm').checked
@@ -2961,7 +2996,7 @@ export class MemoryWorkbenchUI {
         const prevEffective = resolveEffectiveSubApi(this.ctrl.settings.embeddingApi, this.ctrl.settings.logisticsApi);
         const nextEffective = resolveDraftEmb(draft);
         const profileChanged = ['baseUrl', 'model', 'format'].some((key) => prevEffective[key] !== nextEffective[key]);
-        if (draft.embeddingApi.enabled && (!draft.embeddingApi.dims || profileChanged)) {
+        if (draft.embeddingApi.enabled && (profileChanged || (!draft.embeddingApi.dims && this.vectorSettingsChanged(draft)))) {
           this.setStatus('正在校验向量维度...');
           const res = await this.ctrl.testEmbeddingDraft(nextEffective);
           draft.embeddingApi.dims = res.dims;
@@ -3185,6 +3220,8 @@ export class MemoryWorkbenchUI {
         if (!current()) return;
         task.text = rescan ? `区间 #${rangeStart}–#${rangeEnd} 重扫完成，新增或更新 ${stats.totalEpisodes} 条纪事。`
           : `补齐完成：共处理 ${stats.totalBatches} 批（${stats.totalEligible} 层对话），新增 ${stats.totalEpisodes} 条纪事、${stats.totalFacts} 条关系或事实。`;
+        if (stats.totalParallel) task.text += ` 已记录 ${stats.totalParallel} 条平行视角。`;
+        else if (stats.totalParallel === 0) task.text += ' 平行视角无新增记录。';
       } catch (err) {
         if (!current()) return;
         task.text = `${rescan ? '区间重扫中止' : '扫描未完成'}：${err?.message || err}`;
@@ -3195,6 +3232,73 @@ export class MemoryWorkbenchUI {
     };
     container.querySelector('#ttm-bf-start')?.addEventListener('click', () => startScan(false));
     container.querySelector('#ttm-bf-rescan-range')?.addEventListener('click', () => startScan(true));
+
+    const disclosure = container.querySelector('#ttm-disc-parallel');
+    const renderParallelList = () => {
+      const rows = ledger.parallelRecords || [];
+      container.querySelector('#ttm-par-count').textContent = `${rows.length} 条`;
+      this.openDisclosures.parallel = disclosure.open;
+      if (!disclosure.open) return;
+      container.querySelector('#ttm-par-list').innerHTML = rows.map(row => `
+        <div style="display:flex;gap:10px;align-items:center;padding:8px 0;border-bottom:1px solid var(--ttm-hair);">
+          <div style="flex:1;min-width:0;overflow-wrap:anywhere;">
+            <span class="ttm-badge">#${esc(row.startTurn + 1)}–${esc(row.endTurn + 1)}</span> ${esc(row.location || '地点未明')} · ${esc(row.summary)}
+            <div class="ttm-muted">明确知情者：${esc(row.knownBy.join('、') || '未明确')}</div>
+          </div>
+          <button type="button" class="ttm-btn ttm-btn-sm ttm-btn-danger" data-del-par="${esc(row.id)}">删除</button>
+        </div>`).join('') || '<div class="ttm-muted">暂无平行记录</div>';
+    };
+    if (ledger && disclosure) {
+      disclosure.addEventListener('toggle', renderParallelList);
+      if (disclosure.open) renderParallelList();
+      disclosure.addEventListener('click', async event => {
+        const button = event.target.closest('[data-del-par]');
+        if (!button || !this.isCurrentChatContext(chatEpoch, ledger) || !window.confirm('删除这条平行视角记录？')) return;
+        try {
+          await this.ctrl.deleteParallelRecord(button.dataset.delPar);
+          if (!this.isCurrentChatContext(chatEpoch, ledger)) return;
+          renderParallelList();
+          this.setStatus('已删除平行视角记录');
+        } catch (err) {
+          if (this.isCurrentChatContext(chatEpoch, ledger)) this.setStatus(`删除失败：${err.message}`);
+        }
+      });
+    }
+    const parallelButton = container.querySelector('#ttm-bf-parallel');
+    parallelButton?.addEventListener('click', () => withBusyButton(parallelButton, '补录中...', async () => {
+      if (!ledger || !this.isCurrentChatContext(chatEpoch, ledger) || this.backfillState.running || this.adoptionBusy) return;
+      const draft = collectDraftSettings();
+      if (['ignoreTags', 'parallelMemory', 'logisticsApi'].some(key => JSON.stringify(draft[key]) !== JSON.stringify(this.ctrl.settings[key]))) {
+        this.setStatus('标签、平行记忆或后勤接口尚未保存，请先点击「保存全部接口设置」。');
+        return;
+      }
+      const start = Number(container.querySelector('#ttm-bf-range-start').value);
+      const end = Number(container.querySelector('#ttm-bf-range-end').value);
+      const task = { ...this.backfillState, rangeStart: start, rangeEnd: end, running: true, text: '准备补录平行记忆...' };
+      this.backfillState = task;
+      const current = () => this.backfillState === task && this.isCurrentChatContext(chatEpoch, ledger);
+      const stop = container.querySelector('#ttm-bf-stop');
+      const otherActions = ['#ttm-bf-start', '#ttm-bf-rescan-range', '#ttm-reset-ledger'].map(id => container.querySelector(id));
+      for (const button of otherActions) button.disabled = true;
+      stop.disabled = false;
+      try {
+        const { recordsCount } = await this.ctrl.backfillParallelRange(start - 1, end - 1, {
+          onProgress: text => { if (current()) updateLiveBackfillDom(text); },
+        });
+        if (!current()) return;
+        disclosure.open = true;
+        renderParallelList();
+        task.text = `区间 #${start}–#${end} 补录完成，新增或更新 ${recordsCount} 条平行视角。`;
+      } catch (err) {
+        task.text = `补录未完成：${err.message}`;
+      } finally {
+        task.running = false;
+        stop.disabled = true;
+        for (const button of otherActions) button.disabled = false;
+        if (current() && stop.isConnected === false) this.refreshIfOpen();
+        if (current()) updateLiveBackfillDom(task.text);
+      }
+    }));
 
     container.querySelector('#ttm-reset-ledger')?.addEventListener('click', async () => {
       if (this.adoptionBusy || this.backfillState.running) return;
