@@ -482,15 +482,15 @@ test('v2.3.0: 900 mixed legacy floors retain every L1 slice, paid node and main 
   unchanged();
   await sync(ledger);
   unchanged();
-  assert.match(inject(), /港口密报900/);
+  assert.match(inject(), /港口密报894/);
   await toggle(false);
   assert.doesNotMatch(inject(), /港口密报/);
   unchanged();
   await toggle(true);
-  await c.deleteParallelRecord(ledger.parallelRecords.at(-1).id);
+  await c.deleteParallelRecord(ledger.parallelRecords[893].id);
   const afterDelete = inject();
-  assert.doesNotMatch(afterDelete, /港口密报900/);
-  assert.match(afterDelete, /港口密报897/);
+  assert.doesNotMatch(afterDelete, /港口密报894/);
+  assert.match(afterDelete, /港口密报893/);
   unchanged();
   chat[898].swipe_id = 1;
   chat[897].is_system = true;
@@ -500,7 +500,7 @@ test('v2.3.0: 900 mixed legacy floors retain every L1 slice, paid node and main 
   assert.match(after, /港口密报888/);
   chat[898].swipe_id = 0;
   chat[897].is_system = false;
-  assert.match(inject(), /港口密报897/);
+  assert.match(inject(), /港口密报893/);
   delete chat[897].is_system;
   delete chat[898].swipe_id;
   unchanged();
@@ -590,26 +590,29 @@ test('parallel summaries depend on the whole request, never on older batches or 
   assert.deepEqual(requests.map(r => r.blocks.map(b => b.floor)), [[1], [2, 4], [6]]);
   assert.doesNotMatch(JSON.stringify(requests.slice(1)), /旧港|recent|屏蔽/);
   const ledger = normalizeLedger(c.chatHandle.store.saved);
+  // Give each archived record a distinct actor and advance beyond the 6-turn visible tail to test provenance filtering.
+  ledger.parallelRecords.forEach((row, idx) => { row.entities = [`角色${idx}`]; });
   const [, first, second] = ledger.parallelRecords;
   assert.deepEqual(ledger.parallelRecords.map(r => [r.sourceStartTurn, r.sourceEndTurn]), [[0, 0], [1, 3], [1, 3], [5, 5]]);
   assert.equal(first.sourceHash, second.sourceHash);
   assert.notEqual(first.id, second.id);
-  const args = { ledger, chat, settings: c.settings, currentTurn: 5 };
+  const paddedChat = [...chat, ...Array.from({ length: 6 }, () => ({ mes: '后续主线' }))];
+  const args = { ledger, chat: paddedChat, settings: c.settings, currentTurn: paddedChat.length - 1 };
   c.settings.parallelMemory.injectionEnabled = true;
   const hits = () => recallParallelRecords(args).map(r => r.startTurn).sort();
   assert.deepEqual(hits(), [0, 1, 3, 5]);
-  chat[0].is_system = true;
+  paddedChat[0].is_system = true;
   assert.deepEqual(hits(), [1, 3, 5]);
-  const original = chat[3];
+  const original = paddedChat[3];
   for (const changed of [null, { ...original, is_system: true }, { ...original, swipe_id: 1 }, { mes: '<平行世界>改信</平行世界>' }]) {
-    chat[3] = changed;
+    paddedChat[3] = changed;
     assert.deepEqual(hits(), [5]);
     assert.doesNotMatch(assembleMemoryInjection({ ...args, recalledParallelRecords: [first] }).text, /投信/);
   }
-  chat[3] = original;
-  chat[2].is_system = true;
+  paddedChat[3] = original;
+  paddedChat[2].is_system = true;
   assert.deepEqual(hits(), [5]);
-  chat[2].is_system = false;
+  paddedChat[2].is_system = false;
   assert.deepEqual(hits(), [1, 3, 5]);
   args.currentTurn = 2;
   assert.deepEqual(hits(), []);
@@ -795,7 +798,9 @@ test('hidden or unloaded siblings cannot erase a previously recorded batch durin
   }
   chat[1] = last;
   assert.equal(fetch.mock.callCount(), 1);
-  assert.equal(recallParallelRecords({ ledger: c.ledger, chat, settings: c.settings, currentTurn: 1 }).length, 2);
+  c.ledger.parallelRecords.forEach((row, idx) => { row.entities = [`角色${idx}`]; });
+  const extendedChat = [...chat, ...Array.from({ length: 6 }, () => ({ mes: '后续' }))];
+  assert.equal(recallParallelRecords({ ledger: c.ledger, chat: extendedChat, settings: c.settings, currentTurn: extendedChat.length - 1 }).length, 2);
 });
 
 test('covered parallel-only ranges succeed for checkpoint replay, mid-range and legacy scans', async t => {
@@ -917,10 +922,10 @@ test('local side recall ranks recent characters and locations, respects separate
   }));
   ledger.parallelRecords.push({ ...ledger.parallelRecords[0], endTurn: 41 }, { ...ledger.parallelRecords[0], tag: '未忽略' });
   const params = { stableId: 'archive', chat, currentTurn: 40, ledger, settings, useStableChannel: true };
-  assert.deepEqual(recallParallelRecords(params).map(r => r.summary), ['白鹭寄信', '丙寄信', '江舟寄信', '庚寄信']);
+  assert.deepEqual(recallParallelRecords(params).map(r => r.summary), ['江舟寄信', '丙寄信', '白鹭寄信', '庚寄信']);
   const coord = new RecallCoordinator();
   const full = await coord.prepareForGeneration(params);
-  assert.match(full.sections.parallel, /同一时间线.*不构成信息传递.*未明确获知者不得据此行动.*在场名单.*主角数值状态/);
+  assert.match(full.sections.parallel, /同一时间线.*不构成信息传递.*由预设决定.*未明确获知者不得据此行动.*在场名单.*主角数值状态/);
   assert.match(full.text, /\(#1-1 北港\) 白鹭寄信（明确知情者：白鹭）/);
   assert.doesNotMatch(full.stableText, /白鹭/);
   chat[0].mes = '<平行世界>来源被编辑</平行世界>';
@@ -933,7 +938,7 @@ test('local side recall ranks recent characters and locations, respects separate
   assert.match((await coord.prepareForGeneration(params)).text, /丙寄信/);
   settings.parallelMemory.maxTokens = 60;
   const small = await coord.prepareForGeneration(params);
-  assert.match(small.sections.parallel, /明确知情者：白鹭/);
+  assert.match(small.sections.parallel, /明确知情者：江舟/);
   assert.ok(estimateTokens(small.sections.parallel) <= 60);
   settings.parallelMemory.injectionEnabled = false;
   const off = await coord.prepareForGeneration(params);
@@ -951,6 +956,51 @@ test('local side recall ranks recent characters and locations, respects separate
   ledger.parallelRecords = [];
   ledger.parallelRev++;
   assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /异地视角记录/);
+});
+
+test('parallel recall caps one record per character and skips unhidden recent tail to break single-character lock-in', () => {
+  const ledger = createEmptyLedger();
+  const settings = mergeGlobalSettings({ parallelMemory: { injectionEnabled: true } });
+  const chat = Array.from({ length: 20 }, (_, i) => ({
+    mes: i >= 14 ? `主线日常<平行世界>白鹭在北港继续巡查${i}</平行世界>` : `主线日常<平行世界>支线事件${i}</平行世界>`,
+  }));
+  const makeRow = (id, turn, entities, summary, location = '北港') => ({
+    id,
+    tag: '平行世界',
+    startTurn: turn,
+    endTurn: turn,
+    sourceStartTurn: turn,
+    sourceEndTurn: turn,
+    entities,
+    location,
+    summary,
+    knownBy: entities,
+    sourceHash: parallelSourceHash(chat, '平行世界', turn, turn, settings),
+  });
+  ledger.parallelRecords = [
+    makeRow('p-bailu-old1', 2, ['白鹭'], '白鹭旧事1'),
+    makeRow('p-bailu-old2', 4, ['白鹭', '黑衣人'], '白鹭旧事2'),
+    makeRow('p-bailu-old3', 6, ['白鹭', '店小二'], '白鹭旧事3'),
+    makeRow('p-bailu-tail', 18, ['白鹭'], '白鹭刚发生的事（可见近端）'),
+    makeRow('p-suyao', 5, ['苏瑶'], '苏瑶赴南境', '南境'),
+    makeRow('p-jiangzhou', 7, ['江舟'], '江舟查密信', '东市'),
+    makeRow('p-shenqing', 9, ['沈青'], '沈青寻古剑', '西山'),
+  ];
+  const hits = recallParallelRecords({ ledger, chat, currentTurn: 19, settings });
+  // Unhidden turn 18 is skipped; 白鹭 gets at most 1 slot (latest archived turn 6), leaving 3 slots for other characters!
+  assert.equal(hits.length, 4);
+  assert.equal(hits.filter(r => r.entities.includes('白鹭')).length, 1);
+  assert.equal(hits.find(r => r.entities.includes('白鹭')).id, 'p-bailu-old3');
+  assert.deepEqual(
+    hits.map(r => r.id).sort(),
+    ['p-bailu-old3', 'p-jiangzhou', 'p-shenqing', 'p-suyao'],
+  );
+  // Once turn 18 is auto-hidden by tt-memory, it becomes eligible again (still capped at 1 slot for 白鹭).
+  chat[18].is_system = true;
+  chat[18].tt_memory_hidden = true;
+  const hiddenHits = recallParallelRecords({ ledger, chat, currentTurn: 19, settings });
+  assert.equal(hiddenHits.filter(r => r.entities.includes('白鹭')).length, 1);
+  assert.equal(hiddenHits.find(r => r.entities.includes('白鹭')).id, 'p-bailu-tail');
 });
 
 test('deleting a parallel record during an in-flight swipe recall prevents injecting the deleted record', async t => {

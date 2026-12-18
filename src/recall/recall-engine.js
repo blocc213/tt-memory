@@ -379,6 +379,8 @@ export function recallParallelRecords({ ledger, parallelRecords = ledger.paralle
   const tags = effectiveParallelTags(settings);
   if (!tags.length) return [];
   const allowed = new Set(tags.map(tag => tag.toLowerCase()));
+  const keepVisible = getEffectiveKeepVisible(ledger, settings);
+  const visibleStartTurn = Math.max(0, currentTurn - Math.min(keepVisible, 6) + 1);
   const { scene } = visibleModelState(ledger, chat, currentTurn);
   const people = new Set(focusEntities);
   for (const person of scene.presentRoster || []) people.add(person.name);
@@ -391,15 +393,22 @@ export function recallParallelRecords({ ledger, parallelRecords = ledger.paralle
   const ranked = [];
   for (const row of parallelRecords) {
     if (row.endTurn > currentTurn || !allowed.has(row.tag.toLowerCase())) continue;
+    if (row.startTurn >= visibleStartTurn && !chat[row.startTurn]?.is_system) continue;
     let score = 1 / (1 + (currentTurn - row.endTurn) / 20);
-    if (row.entities.some(name => side.includes(name))) score += 5;
-    if (row.entities.some(name => name !== userName && (people.has(name) || main.includes(name)))) score += 2;
-    if (row.location && (side.includes(row.location) || main.includes(row.location) || scene.timeAndPlace?.includes(row.location))) score += 3;
+    if (row.entities.some(name => name !== userName && (people.has(name) || main.includes(name)))) score += 3;
+    if (row.location && (main.includes(row.location) || scene.timeAndPlace?.includes(row.location))) score += 2.5;
+    if (row.entities.some(name => side.includes(name))) score += 1;
     ranked.push({ row, score });
   }
+  const userCanon = userName ? resolveCanonicalName(ledger.aliases, userName) : '';
+  const seenActors = new Set();
   const hits = [], hashes = new Map();
-  for (const { row } of ranked.sort((a, b) => b.score - a.score)) {
-    if (isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)) hits.push(row);
+  for (const { row } of ranked.sort((a, b) => b.score - a.score || b.row.endTurn - a.row.endTurn)) {
+    const actors = row.entities.map(n => resolveCanonicalName(ledger.aliases, n)).filter(n => n && n !== userCanon);
+    if (actors.length > 0 && actors.some(a => seenActors.has(a))) continue;
+    if (!isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)) continue;
+    hits.push(row);
+    for (const a of actors) seenActors.add(a);
     if (hits.length === 4) break;
   }
   return hits;

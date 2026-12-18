@@ -785,8 +785,8 @@ export function assembleStablePrefix({
 function formatParallelBlock(rows, maxTokens) {
   const header = '【异地视角记录｜仅供叙事连续性参考】';
   const boundary = maxTokens < 110
-    ? '同线异地，不传讯；未知者勿据此行动，勿改现场、名单及主角数值。'
-    : '同一时间线，发生在其他地点。仅供异地视角续写与相关人物行为参考，不构成信息传递。未明确获知者不得据此行动，不得据此改变主线现场、在场名单或主角数值状态。';
+    ? '同线异地，不传讯；未知者勿据此行动，出场角色由预设决定。'
+    : '同一时间线，发生在其他地点。仅供背景连续性参考，不构成信息传递；本轮写哪位角色、是否切换其他未出场人物完全由预设决定，不必局限于以下记录。未明确获知者不得据此行动，不得据此改变主线现场、在场名单或主角数值状态。';
   let block = `${header}\n${boundary}`;
   let count = 0;
   for (const row of rows) {
