@@ -13,6 +13,7 @@ import {
   getEffectiveKeepVisible,
   inventoryKey,
   normalizeIgnoreTags,
+  normalizeMaxTokens,
   perspectiveLabel,
   planRescan,
   registerAlias,
@@ -2363,6 +2364,19 @@ export class MemoryWorkbenchUI {
             </div>
             ${this.renderModelSelectHtml('ttm-logi-model-select', this.fetchedModels.chat, logi.model)}
           </div>
+          <label class="ttm-field">
+            <span>思考等级</span>
+            <select id="ttm-logi-reasoning">
+              <option value="" ${!logi.reasoningEffort ? 'selected' : ''}>模型默认</option>
+              <option value="low" ${logi.reasoningEffort === 'low' ? 'selected' : ''}>低 · 推荐思考模型</option>
+              <option value="medium" ${logi.reasoningEffort === 'medium' ? 'selected' : ''}>中</option>
+              <option value="high" ${logi.reasoningEffort === 'high' ? 'selected' : ''}>高</option>
+            </select>
+          </label>
+          <label class="ttm-field">
+            <span>最大输出 Token</span>
+            <input type="number" id="ttm-logi-max-tokens" min="0" max="65536" placeholder="0 = 自动不限" value="${esc(logi.maxTokens || '')}">
+          </label>
         </div>
         <label class="ttm-field">
           <span>忽略的自定义标签（逗号分隔）</span>
@@ -2759,6 +2773,8 @@ export class MemoryWorkbenchUI {
           baseUrl: logiUrl,
           apiKey: logiKey,
           model: container.querySelector('#ttm-logi-model').value.trim(),
+          reasoningEffort: container.querySelector('#ttm-logi-reasoning').value,
+          maxTokens: normalizeMaxTokens(container.querySelector('#ttm-logi-max-tokens').value),
         },
         embeddingApi: {
           ...settings.embeddingApi,
@@ -3100,7 +3116,7 @@ export class MemoryWorkbenchUI {
         throw new Error('忽略标签已更改，请先点击「保存全部接口设置」。');
       }
       const savedLogi = this.ctrl.settings.logisticsApi;
-      const logiDirty = ['source', 'format', 'useTtProxy', 'baseUrl', 'apiKey', 'model']
+      const logiDirty = ['source', 'format', 'useTtProxy', 'baseUrl', 'apiKey', 'model', 'reasoningEffort', 'maxTokens']
         .some((k) => savedLogi[k] !== draft.logisticsApi[k]);
       if (logiDirty) {
         if (draft.logisticsApi.source === 'custom' && !draft.logisticsApi.model) {

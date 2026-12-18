@@ -36,6 +36,26 @@ import { assembleMemoryInjection, assembleStablePrefix, estimateTokens, formatEp
 import { polishChapterWithLlm, syncLocalChapters } from '../src/core/chapters.js';
 import { buildTriviumNamespace, fnv1aHex } from '../src/host/tt-host.js';
 
+test('v4 migrates only legacy logistics caps and preserves explicit v4 limits', () => {
+  const load = (settingsVersion, maxTokens, reasoningEffort) => mergeGlobalSettings({
+    settingsVersion, logisticsApi: { maxTokens, reasoningEffort },
+  });
+  for (const cap of [2800, 8192]) {
+    const migrated = load(3, cap, 'low');
+    assert.equal(migrated.settingsVersion, 4);
+    assert.equal(migrated.logisticsApi.maxTokens, 0);
+    assert.equal(migrated.logisticsApi.reasoningEffort, 'low');
+    assert.equal(load(4, cap).logisticsApi.maxTokens, cap);
+  }
+  assert.equal(load(3, 16384).logisticsApi.maxTokens, 16384);
+  assert.equal(load(4, '70000', 'medium').logisticsApi.maxTokens, 65536);
+  for (const invalid of [-1, 1.5, true, 'auto']) {
+    const api = load(4, invalid, invalid).logisticsApi;
+    assert.equal(api.maxTokens, 0);
+    assert.equal(api.reasoningEffort, '');
+  }
+});
+
 test('ignore tags normalize bounded literal names and distinguish a blank setting from a legacy save', () => {
   const tags = ignoreTags => mergeGlobalSettings({ ignoreTags }).ignoreTags;
   assert.deepEqual(mergeGlobalSettings({ settingsVersion: 3 }).ignoreTags, ['平行世界']);
@@ -564,7 +584,7 @@ test('v2.0 Stage 3: L3 chapters, LLM hallucination guard, /hide & rollback inval
   }
   const fakeSettings = {
     ...DEFAULT_GLOBAL_SETTINGS,
-    logisticsApi: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k' },
+    logisticsApi: { provider: 'openai', baseUrl: 'http://127.0.0.1:9999/v1', model: 'm', apiKey: 'k', maxTokens: 16384 },
   };
   const badHallucination = await polishChapterWithLlm(ch0, ledger, fakeSettings, {
     chat,
@@ -589,7 +609,8 @@ test('v2.0 Stage 3: L3 chapters, LLM hallucination guard, /hide & rollback inval
   let polishInput;
   const goodPolish = await polishChapterWithLlm(ch0, ledger, fakeSettings, {
     chat,
-    llmFn: async messages => {
+    llmFn: async (messages, api) => {
+      assert.equal(api.maxTokens, 16384);
       polishInput = messages[1].content;
       return JSON.stringify({
         title: '青云山风云',

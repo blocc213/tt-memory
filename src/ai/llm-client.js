@@ -4,6 +4,7 @@
 
 import { getStContext } from '../host/tt-host.js';
 import { buildManualHideFingerprint } from '../core/hide-manager.js';
+import { normalizeMaxTokens, normalizeReasoningEffort } from '../core/state.js';
 
 function redactSecrets(message, apiKey) {
   let out = String(message ?? '未知请求错误');
@@ -225,6 +226,21 @@ async function fetchJsonWithTimeout(targetUrl, init, { useTtProxy = true, apiKey
   }
 }
 
+function geminiRequestBody(messages, generationConfig) {
+  const sysText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const contents = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: String(m.content ?? '') }],
+    }));
+  return {
+    ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
+    contents,
+    generationConfig,
+  };
+}
+
 export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs, chat, refreshMessages } = {}) {
   const cfg = apiConfig || {};
   signal?.throwIfAborted();
@@ -279,39 +295,103 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs,
   if (!model) throw new Error('未填写后勤小秘书模型名称');
 
   const temperature = Number.isFinite(Number(cfg.temperature)) ? Number(cfg.temperature) : 0.2;
-  const maxTokens = Number.isInteger(Number(cfg.maxTokens)) && Number(cfg.maxTokens) > 0
-    ? Number(cfg.maxTokens)
-    : 8192;
+  let cap = normalizeMaxTokens(cfg.maxTokens);
 
-  if (format === 'gemini') {
-    const endpoint = `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`;
-    const headers = { 'Content-Type': 'application/json' };
-    if (apiKey) headers['x-goog-api-key'] = apiKey;
-    const sysText = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-    const contents = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: String(m.content ?? '') }],
-      }));
-    const body = {
-      ...(sysText ? { systemInstruction: { parts: [{ text: sysText }] } } : {}),
-      contents,
-      generationConfig: {
-        temperature,
-        maxOutputTokens: maxTokens,
-        responseMimeType: 'application/json',
-      },
-    };
+  if (format === 'claude') {
+    const endpoint = `${baseUrl}/messages`;
+    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+    const nonSystem = messages.filter((m) => m.role !== 'system').map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: String(m.content ?? ''),
+    }));
     const data = await fetchJsonWithTimeout(endpoint, {
       method: 'POST',
-      headers,
-      body: JSON.stringify(body),
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: cap || 8192,
+        temperature,
+        ...(system ? { system } : {}),
+        messages: nonSystem,
+      }),
     }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
 
-    const cand = data?.candidates?.[0];
-    const parts = cand?.content?.parts;
-    const blockReason = data?.promptFeedback?.blockReason || cand?.finishReason || '';
+    if (!Array.isArray(data?.content)) throw new Error('Claude 后勤接口未返回有效内容块');
+    const text = data.content
+      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('');
+    if (!text.trim()) throw new Error('Claude 后勤接口返回了空内容');
+    return text;
+  }
+
+  const gemini = format === 'gemini';
+  const endpoint = gemini
+    ? `${baseUrl}/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`
+    : `${baseUrl}/chat/completions`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    if (gemini) headers['x-goog-api-key'] = apiKey;
+    else headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const visibility = refreshMessages ? null : buildManualHideFingerprint(chat);
+  let reasoningEffort = normalizeReasoningEffort(cfg.reasoningEffort);
+  let tokenParam = gemini ? 'maxOutputTokens' : 'max_tokens';
+  let omitTemperature = false;
+  let expanded = false;
+  let data;
+  let finishReason;
+  for (;;) {
+    const params = {};
+    if (!omitTemperature) params.temperature = temperature;
+    if (cap) params[tokenParam] = cap;
+    if (gemini) {
+      params.responseMimeType = 'application/json';
+      if (reasoningEffort) params.thinkingConfig = { thinkingLevel: reasoningEffort };
+    } else if (reasoningEffort) {
+      params.reasoning_effort = reasoningEffort;
+    }
+    const body = gemini ? geminiRequestBody(messages, params) : { model, messages, stream: false, ...params };
+    try {
+      data = await fetchJsonWithTimeout(endpoint, {
+        method: 'POST', headers, body: JSON.stringify(body),
+      }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
+      finishReason = gemini
+        ? data.promptFeedback?.blockReason || data.candidates?.[0]?.finishReason || ''
+        : data.choices?.[0]?.finish_reason || '';
+      // Thinking can exhaust the budget before or partway through the JSON body.
+      if (expanded || finishReason !== (gemini ? 'MAX_TOKENS' : 'length')) break;
+      cap = Math.min(65536, Math.max((cap || 8192) * 2, 32768));
+      expanded = true;
+    } catch (err) {
+      if (err.httpStatus !== 400) throw err;
+      // Each adjustment is one-way, including when a relay rejects options one at a time.
+      const dropReasoning = reasoningEffort && (gemini ? /thinking/i : /reasoning/i).test(err.message);
+      const tokenError = !gemini && /max_tokens|max_completion_tokens/i.test(err.message);
+      const requireCap = tokenError && !cap;
+      const switchParam = tokenError && tokenParam === 'max_tokens'
+        && (/max_completion_tokens/i.test(err.message) || (cap && !expanded));
+      const dropTemp = !gemini && !omitTemperature && /temperature/i.test(err.message);
+      if (!dropReasoning && !requireCap && !switchParam && !dropTemp) throw err;
+      if (dropReasoning) reasoningEffort = '';
+      if (requireCap) cap = 16384;
+      if (switchParam) tokenParam = 'max_completion_tokens';
+      if (dropTemp || switchParam) omitTemperature = true;
+    }
+
+    signal?.throwIfAborted();
+    if (refreshMessages) messages = refreshMessages();
+    else if (visibility !== buildManualHideFingerprint(chat)) throw new Error('参考来源可见性已变动，取消重试');
+  }
+
+  if (gemini) {
+    const parts = data.candidates?.[0]?.content?.parts;
+    const blockReason = finishReason;
     if (!Array.isArray(parts)) {
       if (blockReason && blockReason !== 'STOP') {
         throw new Error(`Gemini 输出被拦截或中止 (${blockReason})`);
@@ -332,106 +412,9 @@ export async function callLogisticsLlm(messages, apiConfig, { signal, timeoutMs,
     return text;
   }
 
-  if (format === 'claude') {
-    const endpoint = `${baseUrl}/messages`;
-    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-    const nonSystem = messages.filter((m) => m.role !== 'system').map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: String(m.content ?? ''),
-    }));
-    const data = await fetchJsonWithTimeout(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: maxTokens,
-        temperature,
-        ...(system ? { system } : {}),
-        messages: nonSystem,
-      }),
-    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
-
-    if (!Array.isArray(data?.content)) throw new Error('Claude 后勤接口未返回有效内容块');
-    const text = data.content
-      .filter((b) => b?.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text)
-      .join('');
-    if (!text.trim()) throw new Error('Claude 后勤接口返回了空内容');
-    return text;
-  }
-
-  // Default: OpenAI-compatible (/chat/completions)
-  const endpoint = `${baseUrl}/chat/completions`;
-  const headers = { 'Content-Type': 'application/json' };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-  const visibility = refreshMessages ? null : buildManualHideFingerprint(chat);
-  let sent = false;
-  const sendOpenAiRequest = ({ cap = maxTokens, useCompletionTokensParam = false, omitTemperature = false } = {}) => {
-    if (sent) {
-      if (refreshMessages) messages = refreshMessages();
-      else if (visibility !== buildManualHideFingerprint(chat)) throw new Error('参考来源可见性已变动，取消重试');
-    }
-    sent = true;
-    const reqBody = {
-      model,
-      messages,
-      stream: false,
-      ...(!omitTemperature ? { temperature } : {}),
-      ...(cap > 0 ? (useCompletionTokensParam ? { max_completion_tokens: cap } : { max_tokens: cap }) : {}),
-    };
-    return fetchJsonWithTimeout(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(reqBody),
-    }, { useTtProxy: cfg.useTtProxy !== false, apiKey, timeoutMs: httpTimeoutMs, signal });
-  };
-
-  let usedCompletionParam = false;
-  let omittedTemp = false;
-  let data;
-  try {
-    data = await sendOpenAiRequest({ cap: maxTokens });
-  } catch (err) {
-    // OpenAI o1/o3/o4/gpt-5 reasoning models return HTTP 400 on max_tokens or temperature
-    const status = Number(err?.httpStatus) || Number(String(err?.message || '').match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
-    if (status === 400 && /max_tokens|max_completion_tokens|temperature/i.test(String(err?.message || ''))) {
-      usedCompletionParam = /max_tokens|max_completion_tokens/i.test(String(err?.message || ''));
-      omittedTemp = /temperature/i.test(String(err?.message || '')) || usedCompletionParam;
-      data = await sendOpenAiRequest({
-        cap: maxTokens,
-        useCompletionTokensParam: usedCompletionParam,
-        omitTemperature: omittedTemp,
-      });
-    } else {
-      throw err;
-    }
-  }
-
-  let choice = data?.choices?.[0];
-  let content = extractOpenAiContentText(choice?.message?.content).trim();
-  let hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
-  let finishReason = String(choice?.finish_reason || '');
-
-  // Reasoning/thinking models (e.g. DeepSeek 4.1 / R1 / Qwen3 Thinking) share output cap with CoT.
-  // If thinking exhausted the cap leaving empty content, retry once with a 2x bounded cap (up to 32768).
-  if (!content && hasReasoning && finishReason === 'length') {
-    const expandedCap = Math.min(32768, Math.max(maxTokens * 2, 16384));
-    data = await sendOpenAiRequest({
-      cap: expandedCap,
-      useCompletionTokensParam: usedCompletionParam,
-      omitTemperature: omittedTemp,
-    });
-    choice = data?.choices?.[0];
-    content = extractOpenAiContentText(choice?.message?.content).trim();
-    hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
-    finishReason = String(choice?.finish_reason || '');
-  }
-
+  const choice = data.choices?.[0];
+  const content = extractOpenAiContentText(choice?.message?.content).trim();
+  const hasReasoning = Boolean(choice?.message?.reasoning_content || choice?.message?.reasoning);
   if (!content) {
     if (hasReasoning && finishReason === 'length') {
       throw new Error('后勤模型思考过程耗尽了输出上限（仅返回了 reasoning_content，正文为空），建议改用非思考模型（如 deepseek-chat / gemini-2.5-flash）');

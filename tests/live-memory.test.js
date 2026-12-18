@@ -259,7 +259,9 @@ test('sleep ignores reappraise even with a verified milestone and an eligible sp
   const { ledger, chat } = milestone();
   const op = { op: 'reappraise', holder: '阿青', sourceEpisodeId: ledger.episodes[0].id, object: '拒绝分离' };
   const before = structuredClone(ledger);
-  const proposal = await proposeSleepConsolidation(ledger, { logisticsApi: { source: 'st_current' } }, { chat, llmFn: async messages => {
+  const logisticsApi = { baseUrl: 'https://example.test', model: 'chat', maxTokens: 0 };
+  const proposal = await proposeSleepConsolidation(ledger, { logisticsApi }, { chat, llmFn: async (messages, api) => {
+    assert.equal(api.maxTokens, 0);
     assert.match(messages[0].content, /只允许以下 4 种/);
     assert.doesNotMatch(messages[0].content, /reappraise/);
     assert.doesNotMatch(messages[1].content, /仍怕独自等候/);

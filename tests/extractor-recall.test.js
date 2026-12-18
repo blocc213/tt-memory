@@ -2730,12 +2730,113 @@ test('v1.1.1 extraction & alias hardening: strips CoT/OOC/HTML, blocks alias inv
   assert.equal(ledger.episodes.length, 1);
 });
 
-test('v1.1.2 DeepSeek/reasoning compatibility: auto-migrates legacy 2800 maxTokens, retries uncapped on reasoning exhaustion, parses SSE & array content', async () => {
-  // 1. Legacy 2800 default upgrades to 8192 while custom user overrides stay untouched
-  assert.equal(mergeGlobalSettings({ logisticsApi: { maxTokens: 2800 } }).logisticsApi.maxTokens, 8192);
+test('Gemini retries truncated JSON, thoughts alone and missing parts with fresh messages', async t => {
+  const requests = [];
+  const partial = [{ text: '{"ok":' }];
+  const thoughts = [{ thought: true, text: 'thinking' }];
+  let parts;
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ candidates: [requests.length === 1
+      ? { finishReason: 'MAX_TOKENS', content: { parts } }
+      : { finishReason: 'STOP', content: { parts: [{ text: '{"ok":true}' }] } }] });
+  });
+  for (parts of [partial, thoughts, undefined]) {
+    requests.length = 0;
+    const cfg = { format: 'gemini', model: 'chat', maxTokens: 0, reasoningEffort: 'low' };
+    const messages = text => [{ role: 'system', content: text }, { role: 'user', content: text }];
+    const result = await callLogisticsLlm(messages('old'), cfg, { refreshMessages: () => messages('fresh') });
+    assert.equal(result, '{"ok":true}');
+    assert.equal(requests.length, 2);
+    assert.ok(!('maxOutputTokens' in requests[0].generationConfig));
+    assert.equal(requests[1].generationConfig.maxOutputTokens, 32768);
+    assert.equal(requests[1].generationConfig.thinkingConfig.thinkingLevel, 'low');
+    assert.equal(requests[1].systemInstruction.parts[0].text, 'fresh');
+    assert.equal(requests[1].contents[0].parts[0].text, 'fresh');
+  }
+});
+
+test('Gemini retries thoughts alone once, never after a manual hide', async t => {
+  const cfg = { format: 'gemini', model: 'chat', maxTokens: 40000 };
+  const chat = [{ mes: 'private' }];
+  const caps = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    caps.push(JSON.parse(init.body).generationConfig.maxOutputTokens);
+    chat[0].is_system = true;
+    return Response.json({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ thought: true, text: 'thinking' }] } }] });
+  });
+  await assert.rejects(callLogisticsLlm([], cfg, { chat }), /可见性/);
+  assert.deepEqual(caps, [40000]);
+  await assert.rejects(callLogisticsLlm([], cfg), /思考过程耗尽/);
+  assert.deepEqual(caps, [40000, 40000, 65536]);
+});
+
+test('Gemini drops unsupported thinkingConfig without losing the explicit cap', async t => {
+  const configs = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    configs.push(JSON.parse(init.body).generationConfig);
+    if (configs.length === 1) return new Response('Unknown field thinkingLevel', { status: 400 });
+    return Response.json({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] });
+  });
+  assert.equal(await callLogisticsLlm([], { format: 'gemini', model: 'chat', maxTokens: 16000, reasoningEffort: 'medium' }), 'ok');
+  assert.equal(configs[0].thinkingConfig.thinkingLevel, 'medium');
+  assert.ok(!('thinkingConfig' in configs[1]));
+  assert.equal(configs[1].maxOutputTokens, 16000);
+});
+
+test('OpenAI drops unsupported reasoning and temperature, then expands partial JSON once', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    if (requests.length === 1) return new Response('Unsupported: reasoning_effort, temperature', { status: 400 });
+    if (requests.length === 2) return Response.json({ choices: [{ finish_reason: 'length', message: { content: '{"ok":' } }] });
+    return Response.json({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] });
+  });
+  const cfg = { format: 'openai', model: 'chat', maxTokens: 0, reasoningEffort: 'high' };
+  assert.equal(await callLogisticsLlm([], cfg), '{"ok":true}');
+  assert.equal(requests[0].reasoning_effort, 'high');
+  assert.equal(requests.length, 3);
+  for (const body of requests.slice(0, 2)) assert.ok(!('max_tokens' in body || 'max_completion_tokens' in body));
+  for (const body of requests.slice(1)) assert.ok(!('reasoning_effort' in body || 'temperature' in body));
+  assert.equal(requests[2].max_tokens, 32768);
+});
+
+for (const param of ['max_tokens', 'max_completion_tokens']) {
+  test(`OpenAI auto supplies ${param} only when required`, async t => {
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_, init) => {
+      requests.push(JSON.parse(init.body));
+      if (requests.length === 1) return new Response(`${param} is required`, { status: 400 });
+      return Response.json({ choices: [{ message: { content: 'ok' } }] });
+    });
+    assert.equal(await callLogisticsLlm([], { model: 'chat', reasoningEffort: 'invalid' }), 'ok');
+    assert.ok(!('reasoning_effort' in requests[0]));
+    assert.equal(requests[1][param], 16384);
+  });
+}
+
+test('OpenAI exposes a relay cap error without retrying a rejected expansion', async t => {
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    if (JSON.parse(init.body).max_tokens) return new Response('max_tokens exceeds 16384', { status: 400 });
+    return Response.json({ choices: [{ finish_reason: 'length', message: { content: '{' } }] });
+  });
+  await assert.rejects(callLogisticsLlm([], { model: 'chat' }), /HTTP 400: max_tokens exceeds 16384/);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test('Claude auto supplies its mandatory cap without reasoning options', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ content: [{ type: 'text', text: 'ok' }] }));
+  assert.equal(await callLogisticsLlm([], { format: 'claude', model: 'chat', maxTokens: 0, reasoningEffort: 'low' }), 'ok');
+  const body = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+  assert.equal(body.max_tokens, 8192);
+  assert.ok(!('reasoning_effort' in body || 'thinkingConfig' in body));
+});
+
+test('DeepSeek reasoning exhaustion expands the default budget and parses SSE & array content', async () => {
+  assert.equal(mergeGlobalSettings({ logisticsApi: { maxTokens: 2800 } }).logisticsApi.maxTokens, 0);
   assert.equal(mergeGlobalSettings({ logisticsApi: { maxTokens: 4096 } }).logisticsApi.maxTokens, 4096);
 
-  // 2. Reasoning model hitting finish_reason=length with empty content retries once without max_tokens cap
+  // Reasoning model hitting finish_reason=length with empty content retries once.
   const origFetch = globalThis.fetch;
   const sentBodies = [];
   let callNum = 0;
@@ -2764,8 +2865,8 @@ test('v1.1.2 DeepSeek/reasoning compatibility: auto-migrates legacy 2800 maxToke
     );
     assert.equal(out, '{"episodes":[]}');
     assert.equal(sentBodies.length, 2);
-    assert.equal(sentBodies[0].max_tokens, 8192);
-    assert.equal(sentBodies[1].max_tokens, 16384);
+    assert.ok(!('max_tokens' in sentBodies[0]));
+    assert.equal(sentBodies[1].max_tokens, 32768);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -2827,7 +2928,7 @@ test('v1.1.3 cross-audit backend hardening: cross-protocol key isolation, o3 400
   try {
     const out = await callLogisticsLlm(
       [{ role: 'user', content: 'hi' }],
-      { format: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', model: 'o3-mini', useTtProxy: false },
+      { format: 'openai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', model: 'o3-mini', maxTokens: 8192, useTtProxy: false },
     );
     assert.equal(out, '{"ok":true}');
     assert.equal(seen[1].max_completion_tokens, 8192);

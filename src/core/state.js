@@ -8,7 +8,7 @@ export const GENERIC_ALIAS_BLOCKLIST = new Set([
 ]);
 
 export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
-  settingsVersion: 3,
+  settingsVersion: 4,
   enabled: true,
   defaultMode: 'story', // 'story' | 'rpg'
   autoDetectMode: true,
@@ -42,7 +42,8 @@ export const DEFAULT_GLOBAL_SETTINGS = Object.freeze({
     apiKey: '',
     model: '',
     temperature: 0.2,
-    maxTokens: 8192,
+    maxTokens: 0,
+    reasoningEffort: '',
   },
   embeddingApi: {
     enabled: false,
@@ -99,6 +100,15 @@ export function normalizeIgnoreTags(value) {
   return [...tags.values()];
 }
 
+export function normalizeMaxTokens(value) {
+  const cap = typeof value === 'string' ? Number(value) : value;
+  return Number.isInteger(cap) && cap > 0 ? Math.min(65536, cap) : 0;
+}
+
+export function normalizeReasoningEffort(value) {
+  return ['low', 'medium', 'high'].includes(value) ? value : '';
+}
+
 export function mergeGlobalSettings(saved = {}) {
   const base = cloneJson(DEFAULT_GLOBAL_SETTINGS);
   if (!saved || typeof saved !== 'object') return base;
@@ -114,7 +124,7 @@ export function mergeGlobalSettings(saved = {}) {
   const merged = {
     ...base,
     ...saved,
-    settingsVersion: 3,
+    settingsVersion: base.settingsVersion,
     ignoreTags: normalizeIgnoreTags(saved.ignoreTags),
     tokenBudget: isUntouchedV1Budget
       ? cloneJson(base.tokenBudget)
@@ -123,10 +133,10 @@ export function mergeGlobalSettings(saved = {}) {
     embeddingApi: { ...base.embeddingApi, ...(saved.embeddingApi || {}) },
     rerankApi: { ...base.rerankApi, ...(saved.rerankApi || {}) },
   };
-  // Migrate legacy pre-v2 default 2800 up to 8192 once without overriding explicit choices
-  if (savedVer < 2 && merged.logisticsApi.maxTokens === 2800) {
-    merged.logisticsApi.maxTokens = 8192;
-  }
+  const api = merged.logisticsApi;
+  api.maxTokens = normalizeMaxTokens(api.maxTokens);
+  if (savedVer < 4 && (api.maxTokens === 8192 || api.maxTokens === 2800)) api.maxTokens = 0;
+  api.reasoningEffort = normalizeReasoningEffort(api.reasoningEffort);
   if (!['compact', 'standard', 'rich'].includes(merged.memoryScale)) {
     merged.memoryScale = 'standard';
   }

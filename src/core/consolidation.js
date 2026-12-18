@@ -367,7 +367,7 @@ export async function proposeSleepConsolidation(ledger, settings, {
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      { ...api, maxTokens: Math.min(Number(api.maxTokens) || 1200, 1200) },
+      api,
       { signal, timeoutMs: 25000, chat },
     );
     const jsonStr = sanitizeJsonStringLiterals(extractJsonObjectString(raw));

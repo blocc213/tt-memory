@@ -26,6 +26,7 @@ function toolsFixture(overrides = {}, savedForm = false) {
     '#ttm-logi-model': settings.logisticsApi.model, '#ttm-logi-url': settings.logisticsApi.baseUrl,
     '#ttm-logi-key': settings.logisticsApi.apiKey, '#ttm-logi-format': settings.logisticsApi.format,
     '#ttm-logi-source': settings.logisticsApi.source, '#ttm-emb-format': settings.embeddingApi.format,
+    '#ttm-logi-reasoning': settings.logisticsApi.reasoningEffort, '#ttm-logi-max-tokens': String(settings.logisticsApi.maxTokens),
     '#ttm-emb-model': settings.embeddingApi.model,
   } : {
     '#ttm-logi-model': 'draft-model', '#ttm-logi-url': 'https://example.test/v1',
@@ -355,6 +356,45 @@ for (const action of ['#ttm-bf-start', '#ttm-bf-rescan-range']) {
     assert.equal(ui.backfillState.running, false);
   });
 }
+
+test('logistics test uses draft reasoning and cap; save restores them and blank resets to auto', async () => {
+  let tested;
+  const { ctrl, container, click } = toolsFixture({
+    testLogisticsDraft: async api => { tested = api; return { preview: 'ok' }; },
+    updateSettings: async draft => { ctrl.settings = mergeGlobalSettings(draft); },
+  }, true);
+  const effort = container.querySelector('#ttm-logi-reasoning');
+  const cap = container.querySelector('#ttm-logi-max-tokens');
+  effort.value = 'low';
+  cap.value = '8192';
+  await click('#ttm-logi-test');
+  assert.equal(tested.reasoningEffort, 'low');
+  assert.equal(tested.maxTokens, 8192);
+  assert.equal(ctrl.settings.logisticsApi.maxTokens, 0);
+  await click('#ttm-save-api');
+  assert.equal(ctrl.settings.logisticsApi.reasoningEffort, 'low');
+  assert.equal(ctrl.settings.logisticsApi.maxTokens, 8192);
+  assert.match(container.innerHTML, /id="ttm-logi-reasoning"[^>]*>[^]*?value="low" selected/);
+  assert.match(container.innerHTML, /id="ttm-logi-max-tokens"[^>]*value="8192"/);
+  effort.value = cap.value = '';
+  await click('#ttm-save-api');
+  assert.equal(ctrl.settings.logisticsApi.maxTokens, 0);
+  assert.equal(ctrl.settings.logisticsApi.reasoningEffort, '');
+});
+
+test('backfill picks up edits to either logistics output setting on its own', async () => {
+  const { ctrl, container, click } = toolsFixture({
+    chatEpoch: 1, ledger: createEmptyLedger(), getCurrentTurnIndex: () => 2,
+    updateSettings: async draft => { ctrl.settings = draft; },
+    runLegacyBackfill: async () => ({ totalBatches: 1 }),
+  }, true);
+  container.querySelector('#ttm-logi-reasoning').value = 'medium';
+  await click('#ttm-bf-start');
+  assert.equal(ctrl.settings.logisticsApi.reasoningEffort, 'medium');
+  container.querySelector('#ttm-logi-max-tokens').value = '16384';
+  await click('#ttm-bf-start');
+  assert.equal(ctrl.settings.logisticsApi.maxTokens, 16384);
+});
 
 test('fetching workbench models preserves drafts without changing the active connection', async () => {
   const { ui, ctrl, settings, click } = toolsFixture({ fetchModelsForDraft: async () => ['available'] });
