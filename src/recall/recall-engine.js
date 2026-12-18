@@ -401,15 +401,30 @@ export function recallParallelRecords({ ledger, parallelRecords = ledger.paralle
     ranked.push({ row, score });
   }
   const userCanon = userName ? resolveCanonicalName(ledger.aliases, userName) : '';
-  const seenActors = new Set();
+  const pool = ranked
+    .sort((a, b) => b.score - a.score || b.row.endTurn - a.row.endTurn)
+    .map(item => ({
+      ...item,
+      actors: item.row.entities.map(n => resolveCanonicalName(ledger.aliases, n)).filter(n => n && n !== userCanon),
+    }));
+  const actorCounts = new Map();
   const hits = [], hashes = new Map();
-  for (const { row } of ranked.sort((a, b) => b.score - a.score || b.row.endTurn - a.row.endTurn)) {
-    const actors = row.entities.map(n => resolveCanonicalName(ledger.aliases, n)).filter(n => n && n !== userCanon);
-    if (actors.length > 0 && actors.some(a => seenActors.has(a))) continue;
-    if (!isVisibleParallelRecord(row, chat, currentTurn, settings, hashes)) continue;
-    hits.push(row);
-    for (const a of actors) seenActors.add(a);
-    if (hits.length === 4) break;
+  while (hits.length < 4 && pool.length > 0) {
+    let bestIdx = 0;
+    let bestEff = -Infinity;
+    for (let i = 0; i < pool.length; i++) {
+      const { score, actors, row } = pool[i];
+      const maxSeen = actors.reduce((m, a) => Math.max(m, actorCounts.get(a) || 0), 0);
+      const eff = score * Math.pow(0.35, maxSeen);
+      if (eff > bestEff || (eff === bestEff && row.endTurn > pool[bestIdx].row.endTurn)) {
+        bestEff = eff;
+        bestIdx = i;
+      }
+    }
+    const [picked] = pool.splice(bestIdx, 1);
+    if (!isVisibleParallelRecord(picked.row, chat, currentTurn, settings, hashes)) continue;
+    hits.push(picked.row);
+    for (const a of picked.actors) actorCounts.set(a, (actorCounts.get(a) || 0) + 1);
   }
   return hits;
 }

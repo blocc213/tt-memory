@@ -958,7 +958,7 @@ test('local side recall ranks recent characters and locations, respects separate
   assert.doesNotMatch((await coord.prepareForGeneration(params)).text, /异地视角记录/);
 });
 
-test('parallel recall caps one record per character and skips unhidden recent tail to break single-character lock-in', () => {
+test('parallel recall uses soft per-character decay and skips unhidden recent tail while keeping multi-step causality when main-relevant', () => {
   const ledger = createEmptyLedger();
   const settings = mergeGlobalSettings({ parallelMemory: { injectionEnabled: true } });
   const chat = Array.from({ length: 20 }, (_, i) => ({
@@ -982,20 +982,30 @@ test('parallel recall caps one record per character and skips unhidden recent ta
     makeRow('p-bailu-old2', 4, ['白鹭', '黑衣人'], '白鹭旧事2'),
     makeRow('p-bailu-old3', 6, ['白鹭', '店小二'], '白鹭旧事3'),
     makeRow('p-bailu-tail', 18, ['白鹭'], '白鹭刚发生的事（可见近端）'),
-    makeRow('p-suyao', 5, ['苏瑶'], '苏瑶赴南境', '南境'),
+    makeRow('p-suyao-1', 5, ['苏瑶'], '苏瑶接密令', '南境'),
+    makeRow('p-suyao-2', 8, ['苏瑶'], '苏瑶遭伏击', '南境'),
     makeRow('p-jiangzhou', 7, ['江舟'], '江舟查密信', '东市'),
     makeRow('p-shenqing', 9, ['沈青'], '沈青寻古剑', '西山'),
   ];
   const hits = recallParallelRecords({ ledger, chat, currentTurn: 19, settings });
-  // Unhidden turn 18 is skipped; 白鹭 gets at most 1 slot (latest archived turn 6), leaving 3 slots for other characters!
+  // Idle turn: unhidden turn 18 is skipped; soft decay spreads the 4 slots across 4 distinct characters.
   assert.equal(hits.length, 4);
   assert.equal(hits.filter(r => r.entities.includes('白鹭')).length, 1);
   assert.equal(hits.find(r => r.entities.includes('白鹭')).id, 'p-bailu-old3');
   assert.deepEqual(
     hits.map(r => r.id).sort(),
-    ['p-bailu-old3', 'p-jiangzhou', 'p-shenqing', 'p-suyao'],
+    ['p-bailu-old3', 'p-jiangzhou', 'p-shenqing', 'p-suyao-2'],
   );
-  // Once turn 18 is auto-hidden by tt-memory, it becomes eligible again (still capped at 1 slot for 白鹭).
+  // Main story mentions 苏瑶: soft decay still admits BOTH causal archived steps for 苏瑶 while keeping other slots diverse!
+  chat[19].mes = '主线打听苏瑶在南境的下落<平行世界>白鹭在北港巡查</平行世界>';
+  const focusedHits = recallParallelRecords({ ledger, chat, currentTurn: 19, settings });
+  assert.equal(focusedHits.length, 4);
+  assert.deepEqual(
+    focusedHits.filter(r => r.entities.includes('苏瑶')).map(r => r.id).sort(),
+    ['p-suyao-1', 'p-suyao-2'],
+  );
+  // Once turn 18 is auto-hidden by tt-memory, it becomes eligible again.
+  chat[19].mes = '主线日常<平行世界>白鹭在北港继续巡查19</平行世界>';
   chat[18].is_system = true;
   chat[18].tt_memory_hidden = true;
   const hiddenHits = recallParallelRecords({ ledger, chat, currentTurn: 19, settings });
