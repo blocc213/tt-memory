@@ -67,7 +67,7 @@ function createMockGraphDbApi() {
         if (!nodes) databases.set(namespace, nodes = new Map());
         return {
           namespace,
-          dim: options.dim || 1,
+          dim: options?.dim || 1,
           async insert(vector, payload) {
             const id = nextId++;
             nodes.set(id, { id, vector, payload, edges: [], text: '' });
@@ -2917,6 +2917,295 @@ test('testEmbeddingConnection & testRerankConnection fail fast on blank endpoint
   await assert.rejects(pending, /请求超时/);
 });
 
+async function batchGraph(dim = 2) {
+  const fixture = createMockGraphDbApi();
+  const db = await fixture.api.open('batch', { dim });
+  const batches = [];
+  db.batchInsert = async (vs, ps) => {
+    batches.push(ps.length);
+    assert.ok(Buffer.byteLength(JSON.stringify({ vectors: vs, payloads: ps })) <= 4 * 1024 * 1024);
+    return Promise.all(ps.map((p, i) => db.insert(vs[i], p)));
+  };
+  db.batchIndexAndLink = async ({ texts, keywords, links }) => {
+    for (const { id, text } of texts) await db.indexText(id, text);
+    for (const { id, keyword } of keywords) await db.indexKeyword(id, keyword);
+    for (const { src, dst, label, weight } of links) await db.link(src, dst, label, weight);
+  };
+  return { db, batches, nodes: fixture.databases.get('batch'), graph: new TriviumMemoryGraph({ open: async () => db }) };
+}
+
+test('dual batch host caps local L1 at 128 and 4 MiB, paid L1 at 32', async () => {
+  const chat = Array.from({ length: 129 }, (_, i) => ({ name: '青衣', mes: `入城${i}` }));
+  for (const [dims, embedRawChunks] of [[3072, false], [20000, false], [2, true]]) {
+    const { graph, batches, nodes } = await batchGraph(dims);
+    const ledger = createEmptyLedger();
+    ledger.lastExtractedTurn = chat.length - 1;
+    const charges = [];
+    await graph.syncLedgerToDb('local', ledger, { ...archiveVectors, dims, embedRawChunks }, async texts => {
+      charges.push(texts.length);
+      return texts.map(() => [0, 1]);
+    }, { chat });
+    assert.deepEqual(charges, embedRawChunks ? [32, 32, 32, 32, 1] : []);
+    if (dims === 20000) assert.ok(batches.every(n => n < 128));
+    else assert.deepEqual(batches, embedRawChunks ? charges : [128, 1]);
+    for (const [i, row] of chat.entries()) {
+      const node = nodes.get(ledger.indexMeta.nodeMap[`chk:${i}:0`]);
+      assert.equal(node.payload.text, row.mes);
+      assert.equal(node.vector.length, dims);
+      assert.equal(node.vector[0], embedRawChunks ? 0 : 1);
+    }
+  }
+});
+
+test('checkpoints flush complete postings at 256 records and preserve commit, parallel edits and later batches', async t => {
+  const chat = Array.from({ length: 514 }, (_, i) => ({ name: '甲', mes: `过桥${i}` }));
+  const c = archivedChatFixture(t, chat);
+  const { graph, db, nodes, batches } = await batchGraph(1);
+  c.graph = graph;
+  c.ledger.lastExtractedTurn = 0;
+  assert.ok(await c.syncGraphQuietly());
+  const first = structuredClone(c.ledger.indexMeta);
+  c.ledger.lastExtractedTurn = chat.length - 1;
+  c.ledger.parallelRecords = [{ id: 'remove' }];
+  batches.length = 0;
+  const saves = [], flushes = [];
+  db.flush = async () => {
+    flushes.push(batches.length);
+    if (flushes.length === 1) await c.deleteParallelRecord('remove');
+  };
+  c.chatHandle.store.setJson = async ({ value }) => {
+    const { nodeMap, fingerprints } = value.indexMeta;
+    saves.push({ value, flush: flushes.length, text: nodes.get(nodeMap['chk:256:0'])?.text,
+      count: Object.keys(fingerprints).length });
+  };
+  assert.ok(await c.syncGraphQuietly());
+  assert.deepEqual(flushes, [2, 4, 5]);
+  assert.deepEqual(saves.map(s => [s.flush, s.count]), [[1, 1], [1, 257], [2, 513], [3, 514]]);
+  assert.match(saves[1].text, /过桥256/);
+  for (const { value, count } of saves.slice(1, 3)) {
+    assert.deepEqual(value.parallelRecords, []);
+    assert.equal(value.parallelRev, 1);
+    assert.equal(value.indexMeta.dirty, true);
+    assert.equal(value.indexMeta.commitId, first.commitId);
+    assert.equal(value.indexMeta.nodeMap._ttm_meta, undefined);
+    assert.equal(Object.keys(value.indexMeta.fingerprints).length, count);
+    assert.equal(value.indexMeta.nodeMap['chk:0:0'], first.nodeMap['chk:0:0']);
+  }
+  assert.equal(c.ledger.indexMeta.dirty, false);
+  assert.equal(c.getVectorIndexIntegrity().complete, true);
+});
+
+test('slow profile switch checkpoints survive reload without replacing the original profile or replaying postings', async t => {
+  const chat = [{ name: '甲', mes: '过桥' }, { name: '甲', mes: '渡河' }];
+  const c = archivedChatFixture(t, chat);
+  const { graph, db, nodes } = await batchGraph();
+  c.graph = graph;
+  c.settings.embeddingApi = { ...archiveVectors, embedRawChunks: false };
+  c.ledger.lastExtractedTurn = 1;
+  let now = 100, saved;
+  t.mock.method(Date, 'now', () => now);
+  const post = db.batchIndexAndLink;
+  db.batchIndexAndLink = async ops => { await post(ops); now += 10001; };
+  c.chatHandle.store.setJson = async ({ value }) => { saved ??= structuredClone(value); };
+  assert.ok(await c.syncGraphQuietly());
+  const { namespace, nodeMap } = c.ledger.indexMeta;
+  assert.equal(saved.indexMeta.commitId, '');
+  assert.equal(saved.indexMeta.namespace, '');
+  assert.deepEqual(saved.indexMeta.profileMeta[namespace].fingerprints, c.ledger.indexMeta.fingerprints);
+  c.ledger = normalizeLedger(saved);
+  assert.ok((await c.repairVectorIndexNow()).complete);
+  for (const key of ['entity:甲', 'chk:0:0', 'chk:1:0']) {
+    assert.equal(c.ledger.indexMeta.nodeMap[key], nodeMap[key]);
+    assert.ok(nodes.has(nodeMap[key]));
+  }
+});
+
+for (const action of ['edit', 'switch', 'cancel']) {
+  test(`queued checkpoint and failure cannot overwrite a concurrent ${action}`, async t => {
+    const c = archivedChatFixture(t, [{ mes: '旧' }]);
+    c.ledger.episodes.push({ id: 'old', summary: '旧' });
+    const original = c.ledger, store = c.chatHandle.store;
+    const saves = t.mock.method(store, 'setJson');
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const partialIndexMeta = { nodeMap: { 'ep:old': 77 }, fingerprints: { 'ep:old': 'old' }, dirty: true };
+    c.graph = { async syncLedgerToDb(_id, _snap, _cfg, _embed, { onCheckpoint }) {
+      const wait = async () => { entered.resolve(); await release.promise; };
+      const edit = action === 'edit' ? c.mutateAndPersistLedger(async live => {
+        await wait();
+        live.episodes = [];
+        live.mode = 'rpg';
+      }) : c.queueChatMutation(c.stableId, wait);
+      await onCheckpoint(partialIndexMeta);
+      await edit;
+      throw Object.assign(new Error('Failed to fetch'), { partialIndexMeta, errorSource: 'database' });
+    } };
+    const work = c.syncGraphQuietly();
+    await entered.promise;
+    assert.equal(saves.mock.callCount(), 0);
+    if (action === 'cancel') c.cancelVectorSync();
+    release.resolve();
+    if (action === 'switch') {
+      c.chatEpoch++;
+      c.ledger = createEmptyLedger();
+      c.chatHandle = { store: { setJson: t.mock.fn() } };
+    }
+    assert.equal(await work, null);
+    assert.equal(saves.mock.callCount(), action === 'edit' ? 1 : 0);
+    assert.deepEqual(original.indexMeta.nodeMap, {});
+    if (action === 'switch') {
+      assert.equal(c.chatHandle.store.setJson.mock.callCount(), 0);
+      assert.deepEqual(c.ledger, createEmptyLedger());
+    } else if (action === 'edit') {
+      assert.equal(original.mode, 'rpg');
+      assert.deepEqual(original.episodes, []);
+      assert.deepEqual(store.saved, original);
+    }
+  });
+}
+
+test('switch during checkpoint I/O publishes neither receipts nor errors to the next chat', async t => {
+  const c = archivedChatFixture(t, [{ mes: '渡河' }]);
+  const old = c.ledger;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  c.chatHandle.store.setJson = async () => { entered.resolve(); await release.promise; };
+  c.graph = { async syncLedgerToDb(_id, _snap, _cfg, _embed, { onCheckpoint }) {
+    await onCheckpoint({ nodeMap: { 'chk:0:0': 1 }, fingerprints: { 'chk:0:0': 'paid' } });
+    throw new Error('失效任务');
+  } };
+  const sync = c.syncGraphQuietly();
+  await entered.promise;
+  c.chatEpoch++;
+  c.ledger = createEmptyLedger();
+  c.chatHandle = { store: { setJson: t.mock.fn() } };
+  release.resolve();
+  assert.equal(await sync, null);
+  assert.deepEqual(old.indexMeta.nodeMap, {});
+  assert.deepEqual(c.ledger.indexMeta.nodeMap, {});
+  assert.equal(c.chatHandle.store.setJson.mock.callCount(), 0);
+  assert.equal(c.syncHealth.state, 'idle');
+});
+
+test('failed auxiliary batch never checkpoints unconfirmed records; failed final store never suggests the embedding proxy', async t => {
+  const chat = [{ name: '甲', mes: '城门' }];
+  const c = archivedChatFixture(t, chat);
+  const { graph, db } = await batchGraph(1);
+  c.graph = graph;
+  c.ledger.lastExtractedTurn = 0;
+  let now = 1;
+  t.mock.method(Date, 'now', () => now);
+  const post = t.mock.method(db, 'batchIndexAndLink', async () => { now += 11000; throw new Error('Failed to fetch'); });
+  const checkpoint = t.mock.fn();
+  await assert.rejects(graph.syncLedgerToDb(c.stableId, c.ledger, { enabled: false }, null, { chat, onCheckpoint: checkpoint }),
+    { errorSource: 'database' });
+  assert.equal(post.mock.callCount(), 1);
+  assert.equal(checkpoint.mock.callCount(), 0);
+  assert.deepEqual(c.ledger.indexMeta.fingerprints, {});
+  post.mock.restore();
+  const save = t.mock.method(c.chatHandle.store, 'setJson', async () => { throw new Error('Failed to fetch'); });
+  await assert.rejects(c.repairVectorIndexNow(), /索引进度保存失败.*自动核验复用/);
+  assert.doesNotMatch(c.syncHealth.message, /走 tt-server 后端代理|数据库连接中断/);
+  const id = c.ledger.indexMeta.nodeMap['chk:0:0'];
+  assert.ok(Number.isSafeInteger(id));
+  assert.equal(c.ledger.indexMeta.dirty, true);
+  assert.equal(save.mock.callCount(), 1);
+  save.mock.restore();
+  await c.retryFailedExtraction();
+  assert.equal(c.chatHandle.store.saved.indexMeta.nodeMap['chk:0:0'], id);
+  assert.equal(c.chatHandle.store.saved.indexMeta.dirty, false);
+});
+
+test('network loss on the third local insert and both store saves preserves confirmed IDs and reports both sources', async t => {
+  const chat = Array.from({ length: 257 }, (_, i) => ({ name: '甲', mes: `过桥${i}` }));
+  const c = archivedChatFixture(t, chat);
+  const { graph, db, nodes } = await batchGraph(1);
+  c.graph = graph;
+  c.ledger.lastExtractedTurn = 256;
+  const insert = db.batchInsert;
+  let attempts = 0;
+  db.batchInsert = async (...args) => {
+    if (++attempts === 3) throw new Error('database_handle: Failed to fetch');
+    return insert(...args);
+  };
+  const warn = t.mock.method(console, 'warn', () => {});
+  const save = t.mock.method(c.chatHandle.store, 'setJson', async () => { throw new Error('Failed to fetch'); });
+  await assert.rejects(c.repairVectorIndexNow(), /数据库连接中断/);
+  assert.equal(attempts, 3);
+  assert.equal(save.mock.callCount(), 2);
+  assert.match(warn.mock.calls[0].arguments.join(' '), /索引进度保存失败/);
+  assert.match(c.syncHealth.message, /无需修改向量接口设置.*补齐缺漏.*断点续传/);
+  assert.match(c.syncHealth.message, /索引进度保存失败（网络已中断）.*自动核验复用.*勿刷新/);
+  assert.doesNotMatch(c.syncHealth.message, /走 tt-server 后端代理/);
+  const { nodeMap, fingerprints } = structuredClone(c.ledger.indexMeta);
+  assert.equal(Object.keys(fingerprints).length, 256);
+  save.mock.restore();
+  await c.retryFailedExtraction();
+  assert.equal(attempts, 4);
+  assert.equal(c.getVectorIndexIntegrity().complete, true);
+  for (const [key, id] of Object.entries(nodeMap)) {
+    assert.ok(nodes.has(id));
+    assert.equal(c.ledger.indexMeta.nodeMap[key], id);
+    assert.equal(c.ledger.indexMeta.fingerprints[key], fingerprints[key]);
+  }
+});
+
+test('read RPCs back off twice, reject permanent failures immediately and never retry paid requests', async t => {
+  const { db, graph } = await batchGraph();
+  const ledger = createEmptyLedger();
+  const delays = [];
+  const schedule = setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => {
+    if (ms !== 400 && ms !== 800) return schedule(fn, ms);
+    delays.push(ms);
+    queueMicrotask(fn);
+  });
+  const { query, get } = db;
+  let reads = 0, gets = 0, stats = 0;
+  db.query = async q => {
+    assert.match(q, /^MATCH /);
+    if (++reads === 1) throw new Error('NetworkError');
+    if (reads === 2) throw new Error('HTTP 502');
+    return query(q);
+  };
+  db.get = async id => {
+    if (++gets === 1) throw Object.assign(new Error('gateway'), { status: 503 });
+    return get(id);
+  };
+  db.stats = async () => {
+    if (++stats === 1) throw new Error('timeout');
+    return { nodeCount: 1 };
+  };
+  const sync = () => graph.syncLedgerToDb('retry', ledger, archiveVectors);
+  await sync();
+  await sync();
+  assert.deepEqual((await graph.inspectDatabase('retry', ledger, archiveVectors)).stats, { nodeCount: 1 });
+  assert.deepEqual(delays, [400, 800, 400, 400]);
+  db.get = async () => { throw new Error('HTTP 504'); };
+  await assert.rejects(sync(), { errorSource: 'database', message: 'HTTP 504' });
+  assert.deepEqual(delays.splice(4), [400, 800]);
+  db.get = async () => { throw new Error('HTTP 403: timeout'); };
+  await assert.rejects(sync(), /403/);
+  assert.equal(delays.length, 4);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Failed to fetch'); });
+  await assert.rejects(embedTexts(['付费'], archiveVectors), err => {
+    assert.equal(err.errorSource, 'embedding');
+    assert.match(explainApiError(err), /走 tt-server 后端代理/);
+    return true;
+  });
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test('cancelling during read backoff stops the next RPC', async t => {
+  const { graph, db } = await batchGraph();
+  const ac = new AbortController(), waiting = Promise.withResolvers();
+  const query = t.mock.method(db, 'query', async () => { throw new Error('ERR_NETWORK'); });
+  t.mock.method(globalThis, 'setTimeout', () => { waiting.resolve(); });
+  const work = graph.syncLedgerToDb('stop', createEmptyLedger(), archiveVectors, null, { signal: ac.signal });
+  await waiting.promise;
+  ac.abort(new Error('已取消'));
+  await assert.rejects(work, /已取消/);
+  assert.equal(query.mock.callCount(), 1);
+});
+
 for (const batched of [true, false]) {
   test(`L1 ${batched ? 'batchInsert' : 'insert fallback'} preserves ID order, shared speakers and staged progress`, async () => {
     const fixture = createMockGraphDbApi();
@@ -3109,6 +3398,66 @@ test('batchInsert failure caches paid embedding batch and reuses it on retry wit
   await graph.syncLedgerToDb('local', ledger, cfg, embed, { chat });
   assert.equal(embedCalls, 1, 'cached paid vector must be reused on retry');
   assert.equal(graph.getIntegritySummary('local', ledger, cfg, { chat }).complete, true);
+});
+
+test('cancelling a rebuild after a checkpoint leaves the next paid sync incremental, even after reload', async t => {
+  const chat = Array.from({ length: 257 }, (_, i) => ({ name: '甲', mes: `入城${i}` }));
+  const c = archivedChatFixture(t, chat);
+  const { graph, db, nodes } = await batchGraph();
+  c.graph = graph;
+  c.settings.embeddingApi = { ...archiveVectors };
+  c.ledger.lastExtractedTurn = 256;
+  const paid = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const { input } = JSON.parse(body);
+    paid.push(input.length);
+    return Response.json({ data: input.map(() => ({ embedding: [0, 1] })) });
+  });
+  const insert = db.batchInsert;
+  db.batchInsert = async (...args) => {
+    if (paid.length === 9) c.cancelVectorSync();
+    return insert(...args);
+  };
+  await assert.rejects(c.rebuildVectorIndexNow(), /取消/);
+  assert.equal(c.ledger.indexMeta.rebuild, false);
+  c.ledger = normalizeLedger(c.chatHandle.store.saved);
+  const { namespace } = graph.resolveProfileInfo(c.stableId, c.settings.embeddingApi);
+  const receipts = c.ledger.indexMeta.profileMeta[namespace];
+  assert.equal(Object.keys(receipts.fingerprints).length, 256);
+  assert.ok((await c.repairVectorIndexNow()).complete);
+  assert.deepEqual(paid, [...Array(8).fill(32), 1]);
+  for (const [key, id] of Object.entries(receipts.nodeMap)) {
+    assert.equal(c.ledger.indexMeta.nodeMap[key], id);
+    assert.ok(nodes.has(id));
+  }
+});
+
+test('banner retry after an embedding disconnect only requests missing paid chunks and keeps confirmed IDs', async t => {
+  const chat = Array.from({ length: 33 }, (_, i) => ({ name: '甲', mes: `入城${i}` }));
+  const c = archivedChatFixture(t, chat);
+  const { graph } = await batchGraph();
+  c.graph = graph;
+  c.settings.embeddingApi = { ...archiveVectors };
+  c.ledger.lastExtractedTurn = 32;
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const { input } = JSON.parse(body);
+    requests.push(input);
+    if (requests.length === 2) throw new Error('Failed to fetch');
+    return Response.json({ data: input.map(() => ({ embedding: [0, 1] })) });
+  });
+  await assert.rejects(c.repairVectorIndexNow(), /走 tt-server 后端代理/);
+  assert.deepEqual(requests.map(batch => batch.length), [32, 1]);
+  const { nodeMap, fingerprints } = c.chatHandle.store.saved.indexMeta;
+  assert.equal(Object.keys(fingerprints).length, 32);
+  await c.retryFailedExtraction();
+  assert.equal(c.getVectorIndexIntegrity().complete, true);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2], requests[1]);
+  for (const key of Object.keys(fingerprints)) {
+    assert.equal(c.ledger.indexMeta.nodeMap[key], nodeMap[key]);
+    assert.equal(c.ledger.indexMeta.fingerprints[key], fingerprints[key]);
+  }
 });
 
 test('late cancel during final flush on rebuild still commits completed indexMeta without re-wiping paid vectors', async (t) => {
@@ -4433,10 +4782,15 @@ test('returning profile does not append keywords; explicit sidecar repair and re
   t.mock.method(globalThis, 'fetch', async () => assert.fail('unexpected re-embedding'));
   assert.ok(await c.syncGraphQuietly());
   assert.equal(posted.size, before);
-  for (const action of ['repairVectorIndexNow', 'rebuildVectorIndexNow']) {
+  const receipts = structuredClone(c.ledger.indexMeta);
+  assert.ok((await c.repairVectorIndexNow()).complete);
+  assert.deepEqual(c.ledger.indexMeta, receipts);
+  assert.equal(posted.size, before);
+  for (const repair of [() => c.syncGraphQuietly({ repairTextIndex: true }), () => c.rebuildVectorIndexNow()]) {
     const ids = [...nodes.keys()];
     for (const node of nodes.values()) node.text = '';
-    assert.ok((await c[action]()).complete);
+    assert.ok(await repair());
+    assert.ok(c.getVectorIndexIntegrity().complete);
     assert.ok(ids.every(id => !nodes.has(id)));
     const active = [...nodes.values()].filter(n => n.payload.kind !== 'meta');
     assert.equal(active.length, 4);
@@ -4497,4 +4851,63 @@ test('only all-closed searches detach the DB; next generation reopens even on th
   assert.notEqual(c.db, stale);
   assert.equal(opens, 2);
   assert.equal(fresh, 2);
+});
+
+test('v2.3.3 P1 closure: extraction preserves newer checkpoint receipts, reset purges profileMeta namespaces, and cancel blocks final commit', async t => {
+  // 1) Concurrent extraction must merge newer checkpoint receipts rather than overwriting them with stale snapshot indexMeta
+  const chat = [{ mes: '第一楼进城' }, { mes: '第二楼遇旧友' }];
+  const c = archivedChatFixture(t, chat);
+  const gate = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => {
+    await gate.promise;
+    return Response.json({ choices: [{ message: { content: '{"episodes":[{"summary":"进城"}]}' } }] });
+  });
+  const extractTask = c.runExtractionStep('archive', 0, 0);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  c.ledger.indexMeta.nodeMap['ep:preexisting'] = 42;
+  c.ledger.indexMeta.fingerprints['ep:preexisting'] = 'fp-42';
+  gate.resolve();
+  await extractTask;
+  assert.equal(c.ledger.indexMeta.nodeMap['ep:preexisting'], 42);
+  assert.equal(c.ledger.indexMeta.fingerprints['ep:preexisting'], 'fp-42');
+  assert.equal(c.ledger.indexMeta.dirty, true);
+
+  // 2) Reset purges secondary namespaces recorded only in profileMeta (e.g. from a cancelled cross-profile checkpoint)
+  const fixture = createMockGraphDbApi();
+  const c2 = archivedChatFixture(t, [{ mes: '密信' }], async () => {});
+  globalThis.SillyTavern.getContext().setExtensionPrompt = () => {};
+  c2.graph = new TriviumMemoryGraph(fixture.api);
+  const secNs = c2.graph.resolveProfileInfo(c2.stableId, { enabled: true, format: 'openai', baseUrl: 'https://b.test/v1', model: 'emb-b', dims: 2 }).namespace;
+  const secDb = await fixture.api.open(secNs, { dim: 2 });
+  await secDb.insert([1, 0], { kind: 'episode', epId: 'ep-old' });
+  c2.ledger.indexMeta.profileMeta = { [secNs]: { nodeMap: { 'ep:old': 1 }, fingerprints: { 'ep:old': 'fp' } } };
+  c2.ledger.indexMeta.knownNamespaces = [];
+  const resetRes = await c2.resetCurrentChatMemory();
+  assert.equal(resetRes.indexCleared, true);
+  assert.equal(fixture.databases.get(secNs).size, 0);
+
+  // 3) Cancelling sync before commit marker (during buildTextIndex) prevents publishing dirty=false or attaching db
+  const fixture3 = createMockGraphDbApi();
+  const c3 = archivedChatFixture(t, [{ mes: '测试取消' }]);
+  applyExtractionBatch(c3.ledger, { episodes: [{ summary: '测试取消' }] }, { startTurn: 0, endTurn: 0 });
+  const textGate = Promise.withResolvers();
+  c3.graph = new TriviumMemoryGraph({
+    async open(ns, opts) {
+      const db = await fixture3.api.open(ns, opts);
+      const origBuild = db.buildTextIndex.bind(db);
+      db.buildTextIndex = async () => {
+        await textGate.promise;
+        return origBuild();
+      };
+      return db;
+    },
+  });
+  const syncTask = c3.syncGraphQuietly();
+  await new Promise(resolve => setTimeout(resolve, 15));
+  c3.cancelVectorSync();
+  textGate.resolve();
+  const res = await syncTask;
+  assert.equal(res, null);
+  assert.equal(c3.db, null);
+  assert.equal(c3.ledger.indexMeta.dirty, true);
 });

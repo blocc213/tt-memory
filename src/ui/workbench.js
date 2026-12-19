@@ -2557,7 +2557,7 @@ export class MemoryWorkbenchUI {
                   ` : ''}
                   <div class="ttm-vec-actions">
                     <button type="button" class="ttm-btn ${integrity.missingTotal > 0 ? 'ttm-btn-primary' : ''}" id="ttm-vec-repair" ${this.adoptionBusy || vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>
-                      ${integrity.missingTotal > 0 ? `补齐缺漏 (${integrity.missingTotal})` : '修复全文索引'}
+                      ${integrity.missingTotal > 0 ? `补齐缺漏 (${integrity.missingTotal})` : '核验并同步'}
                     </button>
                     ${integrity.adoptableFloorCount > 0 ? `<button type="button" class="ttm-btn" id="ttm-vec-adopt" ${this.adoptionBusy || vecSync.running || embDraftDirty ? 'disabled' : ''}>接管隐藏楼并补建索引 (${integrity.adoptableFloorCount})</button>` : ''}
                     <button type="button" class="ttm-btn" id="ttm-emb-rebuild" ${this.adoptionBusy || vecSync.running || embDraftDirty || (savedEmb.enabled && !integrity.validDims) ? 'disabled' : ''}>完整重建</button>

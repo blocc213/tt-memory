@@ -62,6 +62,7 @@ import {
   fnv1aHex,
   getCurrentChatHandle,
   getStContext,
+  indexError,
   loadChatLedger,
   loadGlobalSettings,
   saveChatLedger,
@@ -794,7 +795,7 @@ class TtMemoryController {
     return resolveEffectiveSubApi(settings?.rerankApi, emb, settings?.logisticsApi);
   }
 
-  syncGraphQuietly({ forceWhenDisabled = false, repairTextIndex = false } = {}) {
+  syncGraphQuietly({ forceWhenDisabled = false, repairTextIndex = false, rebuild = false } = {}) {
     const { graph, stableId, ledger, chatHandle, settings, chatEpoch } = this;
     if (!graph || !stableId || !ledger || (!settings?.enabled && !forceWhenDisabled)) return Promise.resolve(null);
     if (this.savingChat === ledger) return Promise.resolve(null);
@@ -804,15 +805,48 @@ class TtMemoryController {
       if (this.vectorSyncCancelGen !== queuedCancelGen) return null;
       const abortCtrl = new AbortController();
       this.vectorSyncAbort = abortCtrl;
-      let wasRebuildBefore = false;
-      let prevNamespace = '';
+      const current = () => this.chatEpoch === chatEpoch && this.stableId === stableId
+        && this.chatHandle === chatHandle && this.ledger === ledger;
+      const cancelled = () => abortCtrl.signal.aborted || this.vectorSyncCancelGen !== queuedCancelGen;
+      let original;
+      const canSaveProgress = () => current() && !cancelled() && mainArchiveJson(ledger) === original;
+      const saveIndex = async (handle, live, indexMeta) => {
+        try {
+          await saveChatLedger(handle, { ...live, indexMeta });
+        } catch (err) {
+          throw indexError(err, 'ledger-store');
+        }
+      };
+      const onCheckpoint = async ({ namespace, nodeMap, fingerprints }) => {
+        // Receipt-only writes share the chat lock without advancing the extraction revision.
+        try {
+          await this.queueChatMutation(stableId, async () => {
+            if (!canSaveProgress()) return;
+            const meta = ledger.indexMeta;
+            const receipts = { nodeMap, fingerprints };
+            // Until the final commit, never attach another profile's IDs to the live namespace.
+            const next = { ...meta, dirty: true };
+            if (namespace && namespace !== meta.namespace) {
+              next.profileMeta = { ...meta.profileMeta, [namespace]: { ...meta.profileMeta?.[namespace], ...receipts } };
+              next.knownNamespaces = Array.from(new Set([...(meta.knownNamespaces || []), namespace]));
+            } else Object.assign(next, receipts);
+            await saveIndex(chatHandle, ledger, next);
+            if (!canSaveProgress()) return;
+            ledger.indexMeta = next;
+            original = mainArchiveJson(ledger);
+          });
+        } catch (err) {
+          console.warn('[TT-Memory]', explainApiError(err, '保存索引断点'));
+        }
+      };
+      const mutation = { expectedEpoch: chatEpoch, expectedStableId: stableId, expectedLedger: ledger, invalidateRecall: false };
       try {
-        if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.savingChat === ledger) return null;
-        const original = mainArchiveJson(ledger);
-        const prevIndexMetaJson = JSON.stringify(ledger.indexMeta || {});
-        wasRebuildBefore = Boolean(ledger.indexMeta?.rebuild);
-        prevNamespace = ledger.indexMeta?.namespace || '';
+        if (!current() || this.savingChat === ledger) return null;
+        original = mainArchiveJson(ledger);
         const snapshot = JSON.parse(original);
+        // A manual rebuild belongs to this run, not to a later retry or saved checkpoint.
+        if (rebuild) snapshot.indexMeta.rebuild = true;
+        const { namespace: prevNamespace, rebuild: wasRebuild } = ledger.indexMeta;
         const chatState = this.getChatState();
         // Never prune nodes against a transiently truncated history.
         if (!this.isChatLoadedForLedger(chatState, ledger)) {
@@ -834,6 +868,7 @@ class TtMemoryController {
             ignoreTags: settings.ignoreTags,
             repairTextIndex,
             signal: abortCtrl.signal,
+            onCheckpoint,
             onProgress: ({ done, total, stage = '正在生成向量' }) => {
               if (this.ledger !== ledger || this.chatEpoch !== chatEpoch || this.vectorSyncCancelGen !== queuedCancelGen) return;
               const pct = total > 0 ? Math.min(done < total ? 99 : 100, Math.round((done / total) * 100)) : 0;
@@ -855,93 +890,63 @@ class TtMemoryController {
             },
           },
         );
-        if (this.ledger !== ledger || this.chatEpoch !== chatEpoch) return null;
-        const structuralReset = (Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)
-          || (ledger.indexMeta?.namespace || '') !== prevNamespace;
-        if (structuralReset) {
-          // Explicit rollback/full-rebuild invalidated indexMeta mid-flight; let next queued sync rebuild cleanly
-          ledger.indexMeta.rebuild = true;
-          if (this.ledger === ledger) this.db = null;
-          return null;
-        }
-        const indexMetaChanged = JSON.stringify(snapshot.indexMeta || {}) !== prevIndexMetaJson;
-        if (mainArchiveJson(ledger) !== original) {
-          // New turns or harmless dirty flag changed while syncing; preserve completed vectors so next sync only embeds delta!
-          // Merge ONLY indexMeta inside the single write funnel, re-checking rebuild/namespace/cancel INSIDE the lock!
-          const nextMeta = { ...snapshot.indexMeta, dirty: true, rebuild: false };
-          if (indexMetaChanged) {
-            await this.commitChatMutation(async ({ handle, ledger: live }) => {
-              if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace) {
-                return false;
-              }
-              const cand = JSON.parse(JSON.stringify(live));
-              cand.indexMeta = nextMeta;
-              await saveChatLedger(handle, cand);
-              if (this.chatEpoch === chatEpoch && this.ledger === live && !(Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore)) {
-                live.indexMeta = nextMeta;
-              }
-              return true;
-            }, { expectedEpoch: chatEpoch, expectedStableId: stableId, expectedLedger: ledger, invalidateRecall: false });
-          } else if (!(Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)) {
-            ledger.indexMeta = nextMeta;
-          }
-          if (this.ledger === ledger && this.settings === settings) this.db = db;
-          return db;
-        }
-        // Skip disk write completely on verified warm no-op syncs (zero write amplification & no stale-device clobber!)
-        if (indexMetaChanged) {
-          await this.commitChatMutation(async ({ handle, ledger: live }) => {
-            if ((Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore) || (live.indexMeta?.namespace || '') !== prevNamespace) {
-              return false;
+        if (!current() || !db) return null;
+        const reset = () => ledger.indexMeta.namespace !== prevNamespace || (!wasRebuild && ledger.indexMeta.rebuild);
+        if (reset()) return null;
+        // No disk write on a verified warm sync. Merge only metadata, never stale archive or parallel rows.
+        if (JSON.stringify(snapshot.indexMeta) !== JSON.stringify(ledger.indexMeta)) {
+          const saved = await this.commitChatMutation(async ({ handle, ledger: live }) => {
+            if (!current() || reset()) return false;
+            const before = mainArchiveJson(live);
+            const next = before === original ? snapshot.indexMeta : { ...snapshot.indexMeta, dirty: true };
+            try {
+              await saveIndex(handle, live, next);
+            } catch (err) {
+              // Keep the completed IDs in memory, but require verification and a fresh store save.
+              if (canSaveProgress()) live.indexMeta = { ...next, dirty: true, commitId: '' };
+              throw err;
             }
-            const cand = JSON.parse(JSON.stringify(live));
-            cand.indexMeta = snapshot.indexMeta;
-            await saveChatLedger(handle, cand);
-            if (this.chatEpoch === chatEpoch && this.ledger === live && !(Boolean(live.indexMeta?.rebuild) && !wasRebuildBefore)) {
-              live.indexMeta = snapshot.indexMeta;
-            }
+            if (!current() || mainArchiveJson(live) !== before) return false;
+            live.indexMeta = next;
             return true;
-          }, { expectedEpoch: chatEpoch, expectedStableId: stableId, expectedLedger: ledger, invalidateRecall: false });
-        } else if (!(Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)) {
-          ledger.indexMeta = snapshot.indexMeta;
+          }, mutation);
+          if (!saved.result || !current()) return null;
         }
-        if (this.ledger === ledger && this.settings === settings) this.db = db;
+        if (this.settings === settings) this.db = db;
         if (this.syncHealth.scope === 'embedding') {
           this.setSyncHealth({ state: 'ok', scope: '', message: '', rawError: '', failedRange: null }, { epoch: chatEpoch, stableId });
         }
         return db;
       } catch (err) {
-        const isCancelled = Boolean(
-          abortCtrl.signal.aborted
-          || this.vectorSyncCancelGen !== queuedCancelGen
-          || err?.isUserAbort
-          || /已取消/.test(String(err?.message || err)),
-        );
-        if (this.ledger === ledger && this.chatEpoch === chatEpoch) {
-          const structuralReset = (Boolean(ledger.indexMeta?.rebuild) && !wasRebuildBefore)
-            || (ledger.indexMeta?.namespace || '') !== prevNamespace;
-          if (err?.partialIndexMeta && !structuralReset) {
-            if (isCancelled) err.partialIndexMeta.rebuild = false;
+        const isCancelled = cancelled() || err?.isUserAbort || /已取消/.test(String(err?.message || err));
+        if (current()) {
+          let saveWarning = '';
+          if (err?.partialIndexMeta && !isCancelled) {
             if (this.settings === settings) this.db = err.partialDb || null;
             try {
               await this.commitChatMutation(async ({ handle, ledger: live }) => {
-                live.indexMeta = err.partialIndexMeta;
-                await saveChatLedger(handle, live);
-              }, { expectedEpoch: chatEpoch, expectedStableId: stableId, expectedLedger: ledger, invalidateRecall: false });
-            } catch { /* ignore */ }
+                if (!canSaveProgress()) return;
+                try {
+                  await saveIndex(handle, live, err.partialIndexMeta);
+                } finally {
+                  // Keep confirmed receipts in RAM even if the network also lost the store write.
+                  if (canSaveProgress()) live.indexMeta = err.partialIndexMeta;
+                }
+              }, mutation);
+            } catch (saveErr) {
+              saveWarning = explainApiError(saveErr, '保存索引断点');
+              console.warn('[TT-Memory]', saveWarning);
+            }
           } else if (!isCancelled) {
-            // Avoid escalating ordinary sync errors to nuclear full-delete rebuild; clear commitId so next sync runs scan-and-reuse
-            ledger.indexMeta.commitId = '';
-            ledger.indexMeta.dirty = true;
             this.db = null;
           }
-          if (!isCancelled) {
+          if (current() && !isCancelled && !cancelled()) {
             console.warn('[TT-Memory] Graph sync warning:', err?.message || err);
             const label = settings.embeddingApi?.enabled ? '语义向量索引同步' : '本地检索库同步';
             this.setSyncHealth({
               state: 'error',
               scope: 'embedding',
-              message: explainApiError(err, label),
+              message: [explainApiError(err, label), saveWarning].filter(Boolean).join('；'),
               rawError: String(err?.message || err),
               failedRange: null,
             }, { epoch: chatEpoch, stableId, toastLevel: 'warning' });
@@ -1016,9 +1021,14 @@ class TtMemoryController {
     try {
       const commit = await this.commitChatMutation(async ({ handle }) => {
         verify();
-        // A main rescan is not a timeline change. Preserve parallel edits made during inference.
+        // A main rescan is not a timeline change. Preserve parallel edits and newer index receipts made during inference.
         candidate.parallelRecords = ledger.parallelRecords;
         candidate.parallelRev = ledger.parallelRev;
+        candidate.indexMeta = {
+          ...ledger.indexMeta,
+          dirty: Boolean(ledger.indexMeta?.dirty || candidate.indexMeta?.dirty),
+          rebuild: Boolean(ledger.indexMeta?.rebuild || candidate.indexMeta?.rebuild),
+        };
         await saveChatLedger(handle, candidate);
         let adopted = 0;
         try {
@@ -2011,6 +2021,7 @@ class TtMemoryController {
     const usedNamespaces = Array.from(new Set([
       prev.indexMeta?.namespace,
       ...(Array.isArray(prev.indexMeta?.knownNamespaces) ? prev.indexMeta.knownNamespaces : []),
+      ...Object.keys(prev.indexMeta?.profileMeta || {}),
     ].filter((ns) => typeof ns === 'string' && ns.startsWith(ownerPrefix))));
 
     this.stopLegacyBackfill();
@@ -2202,7 +2213,7 @@ class TtMemoryController {
   async repairVectorIndexNow() {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     const startCancelGen = this.vectorSyncCancelGen;
-    const db = await this.syncGraphQuietly({ repairTextIndex: true });
+    const db = await this.syncGraphQuietly();
     const integrity = this.getVectorIndexIntegrity();
     if (!db) {
       if (this.vectorSyncCancelGen !== startCancelGen) throw new Error('用户已取消向量同步');
@@ -2218,8 +2229,7 @@ class TtMemoryController {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
     if (this.savingChat === this.ledger || !this.isChatLoadedForLedger()) throw new Error('正在保存或聊天尚未加载完整，不能重建索引');
     const startCancelGen = this.vectorSyncCancelGen;
-    this.ledger.indexMeta.rebuild = true;
-    const db = await this.syncGraphQuietly();
+    const db = await this.syncGraphQuietly({ rebuild: true });
     if (!db) {
       if (this.vectorSyncCancelGen !== startCancelGen) throw new Error('用户已取消向量同步');
       throw new Error(this.syncHealth.message || '索引重建失败，请检查向量 API 配置');
@@ -2510,7 +2520,9 @@ class TtMemoryController {
 
   async inspectDatabaseNow(sampleLimit = 25) {
     if (!this.ledger || !this.stableId || !this.graph) throw new Error('当前未打开聊天存档');
-    return this.graph.inspectDatabase(this.stableId, this.ledger, this.getEffectiveEmbeddingConfig(), { sampleLimit });
+    return this.graph.inspectDatabase(this.stableId, this.ledger, this.getEffectiveEmbeddingConfig(), {
+      sampleLimit, signal: this.chatAbortController.signal,
+    });
   }
 
   async fetchModelsForDraft(apiCfg, preferKind = 'chat') {

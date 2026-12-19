@@ -134,6 +134,45 @@ export async function saveChatLedger(handle, ledger) {
   });
 }
 
+export function indexError(reason, source) {
+  const err = reason instanceof Error && Object.isExtensible(reason) ? reason
+    : Object.assign(new Error(String(reason?.message || reason)), { httpStatus: reason?.httpStatus ?? reason?.status ?? reason?.statusCode });
+  err.errorSource ??= source;
+  return err;
+}
+
+export function isTransientRpcError(err) {
+  const message = String(err?.message || err);
+  const status = Number(err?.httpStatus || err?.status || err?.statusCode || message.match(/\bHTTP\s+(\d{3})\b/i)?.[1]);
+  if (status) return [502, 503, 504].includes(status);
+  return /Failed to fetch|NetworkError|ERR_NETWORK|timeout|timed out|请求超时/i.test(message) || err?.code === 'ERR_NETWORK';
+}
+
+async function retryReadOnlyRpc(fn, { signal, retries = 2, baseDelayMs = 400 } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    try {
+      return await fn();
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (attempt >= retries || err?.name === 'AbortError' || err?.isUserAbort || err?.noAutoRetry || !isTransientRpcError(err)) {
+        throw indexError(err, 'database');
+      }
+      await new Promise((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, baseDelayMs * 2 ** attempt);
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
+}
+
 // The bridge serializes the three arrays as one JSON object. Count separators as well as UTF-8 data.
 async function submitAux(db, ops, signal, runBounded, advance) {
   if (typeof db.batchIndexAndLink !== 'function') {
@@ -626,7 +665,8 @@ export class TriviumMemoryGraph {
 
   // Serialize writes: keyword postings are append-only, including on interrupted syncs.
   syncLedgerToDb(stableId, ledger, embeddingConfig, embedTextsFn = null, options = {}) {
-    const work = this.syncQueue.then(() => this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options));
+    const work = this.syncQueue.then(() => this.syncLedger(stableId, ledger, embeddingConfig, embedTextsFn, options))
+      .catch(err => { throw indexError(err, 'database'); });
     this.syncQueue = work.catch(() => {});
     return work;
   }
@@ -642,6 +682,7 @@ export class TriviumMemoryGraph {
       ledger,
       embeddingConfig,
     );
+    const getNode = id => retryReadOnlyRpc(() => db.get(id), { signal: options.signal });
     const checkVisibility = () => {
       if (hasChat && (options.chat !== chat || buildManualHideFingerprint(chat, through) !== visibility)) {
         throw new Error('来源楼层隐藏或加载状态已变化，已中止索引同步');
@@ -706,7 +747,7 @@ export class TriviumMemoryGraph {
     if (!needsFullRebuild && ledger.indexMeta.commitId) {
       const existingMetaId = ledger.indexMeta.nodeMap[META_KEY];
       if (Number.isSafeInteger(existingMetaId)) {
-        const metaNode = await db.get(existingMetaId);
+        const metaNode = await getNode(existingMetaId);
         if (metaNode?.payload?.kind === 'meta' && metaNode.payload.commitId === ledger.indexMeta.commitId) {
           trustMarker = true;
           verifiedMetaId = existingMetaId;
@@ -765,7 +806,7 @@ export class TriviumMemoryGraph {
     const ensureEntity = async name => {
       const key = `entity:${name}`;
       if (Number.isSafeInteger(nodeMap[key])) {
-        const node = await db.get(nodeMap[key]);
+        const node = await getNode(nodeMap[key]);
         if (node?.payload?.kind === 'entity' && node.payload.name === name) return nodeMap[key];
         delete nodeMap[key];
       }
@@ -805,16 +846,33 @@ export class TriviumMemoryGraph {
       options.signal?.throwIfAborted();
     };
 
+    let checkpointCount = 0, checkpointAt = Date.now();
     const commitAux = async () => {
       if (!ops.texts.length) return;
       await submitAux(db, ops, options.signal, runBounded);
       // Entity IDs themselves are receipts: never publish them before both postings succeed.
       for (const [key, id] of pendingEntities) nodeMap[key] = id;
       for (const [key, fp] of pendingFps) fingerprints[key] = fp;
+      checkpointCount += pendingFps.size;
       pendingEntities.clear();
       pendingFps.clear();
       ops = { texts: [], keywords: [], links: [] };
       indexedAnyText = true;
+      if (!options.onCheckpoint || (checkpointCount < 256 && Date.now() - checkpointAt < 10000)) return;
+      options.signal?.throwIfAborted();
+      checkVisibility();
+      try {
+        await db.flush();
+        if (!options.signal?.aborted) {
+          // Detach receipts: later batches must not mutate an already saved checkpoint.
+          await options.onCheckpoint({ namespace: ledger.indexMeta.namespace, dirty: true,
+            nodeMap: { ...nodeMap }, fingerprints: { ...fingerprints } });
+        }
+      } catch (err) {
+        console.warn('[TT-Memory] 索引断点未保存，继续同步：', err?.message || err);
+      }
+      checkpointCount = 0;
+      checkpointAt = Date.now();
     };
 
     const reindexEpisodeAux = async (id, ep) => {
@@ -864,7 +922,7 @@ export class TriviumMemoryGraph {
 
     const scanSnapshot = async () => {
       options.signal?.throwIfAborted();
-      const result = await db.query('MATCH (n) RETURN n');
+      const result = await retryReadOnlyRpc(() => db.query('MATCH (n) RETURN n'), { signal: options.signal });
       if (result?.type !== 'query' || !Array.isArray(result.rows)) throw new Error('Unexpected database scan response');
       const stale = [];
       for (const row of result.rows) {
@@ -956,7 +1014,7 @@ export class TriviumMemoryGraph {
           return;
         }
         if (trustMarker && fingerprints[key] === fp) return;
-        const old = trustMarker ? await db.get(id) : scanned.get(key);
+        const old = trustMarker ? await getNode(id) : scanned.get(key);
         if (!current(old, record)) {
           await removeNode(key);
           if (!unloaded) missing.push(record);
@@ -981,7 +1039,7 @@ export class TriviumMemoryGraph {
         }
 
         // Unknown postings cannot be replayed. Copy the paid vector before removing the old ID.
-        const vector = old.vector ?? (await db.get(id))?.vector;
+        const vector = old.vector ?? (await getNode(id))?.vector;
         if (!Array.isArray(vector) || vector.length !== dim) throw new Error('无法读取已有节点向量');
         const newId = await db.insert(vector, payload);
         await removeNode(key);
@@ -1006,15 +1064,18 @@ export class TriviumMemoryGraph {
       }
     };
 
-    const batchSize = Math.min(32, Math.max(1, Math.floor(Number(options.batchSize) || 32)));
-
     const embedBatchChecked = async (texts) => {
       options.signal?.throwIfAborted();
       checkVisibility();
-      const vectors = await embedTextsFn(texts, { signal: options.signal });
+      let vectors;
+      try {
+        vectors = await embedTextsFn(texts, { signal: options.signal });
+      } catch (err) {
+        throw indexError(err, 'embedding');
+      }
       if (!Array.isArray(vectors) || vectors.length !== texts.length
         || vectors.some((v) => !Array.isArray(v) || v.length !== dim || !v.every(Number.isFinite))) {
-        throw new Error('Embedding response does not match database dimensions');
+        throw indexError(new Error('Embedding response does not match database dimensions'), 'embedding');
       }
       return vectors;
     };
@@ -1028,10 +1089,28 @@ export class TriviumMemoryGraph {
     };
 
     const writeRecords = async ({ missing: records, buildPayload, reindex, inserted }, embedText, advance) => {
-      for (let start = 0; start < records.length; start += batchSize) {
+      const localBatch = !embedText && typeof db.batchInsert === 'function';
+      const limit = localBatch && typeof db.batchIndexAndLink === 'function' ? 128 : 32;
+      const batchSize = Math.min(limit, Math.max(1, Math.floor(Number(options.batchSize) || limit)));
+      const encoder = localBatch && new TextEncoder();
+      for (let start = 0; start < records.length;) {
         options.signal?.throwIfAborted();
-        const batch = records.slice(start, start + batchSize);
-        const payloads = batch.map(record => buildPayload(record));
+        const payloads = [];
+        // [1,0,...] takes 2*dim+1 bytes. Reserve both commas and room for the RPC envelope.
+        let bytes = 1024;
+        while (payloads.length < batchSize && start + payloads.length < records.length) {
+          const payload = buildPayload(records[start + payloads.length]);
+          if (localBatch) {
+            bytes += 2 * dim + 3 + encoder.encode(JSON.stringify(payload)).length;
+            if (bytes > 4 * 1024 * 1024) {
+              if (!payloads.length) throw new Error('单条本地索引记录超过 4 MiB');
+              break;
+            }
+          }
+          payloads.push(payload);
+        }
+        const batch = records.slice(start, start + payloads.length);
+        start += batch.length;
         const metaItems = payloads.map(p => {
           if (p.kind === 'raw_chunk') return { key: p.chunkKey, fp: p.fp };
           const key = p.kind === 'episode' ? `ep:${p.epId}` : `fact:${p.factId}`;
@@ -1095,7 +1174,7 @@ export class TriviumMemoryGraph {
         });
         await commitAux();
         advance(batch.length);
-        if (embedText && start + batchSize >= records.length) checkVisibility();
+        if (embedText && start === records.length) checkVisibility();
       }
     };
 
@@ -1194,6 +1273,7 @@ export class TriviumMemoryGraph {
       checkVisibility();
 
       // Publish verified commit marker ONLY after all nodes, edges, and text index succeeded
+      options.signal?.throwIfAborted();
       const nextCommitId = scannedMarker?.payload.commitId ?? fnv1aHex(`${Date.now()}:${ledger.nextSeq}:${activeEpisodes.length}:${activeFacts.length}:${Object.keys(ledger.indexMeta.nodeMap).length}`);
       const metaNodeId = scannedMarker?.id ?? await db.insert(this.zeroOrUnitVector(dim), {
         kind: 'meta',
@@ -1210,7 +1290,7 @@ export class TriviumMemoryGraph {
       finalizeAdvance(1);
       return db;
     } catch (reason) {
-      const err = reason instanceof Error ? reason : new Error(String(reason));
+      const err = indexError(reason, 'database');
       ledger.indexMeta.dirty = true;
       ledger.indexMeta.rebuild = false;
       ledger.indexMeta.schemaVer = 2;
@@ -1223,7 +1303,7 @@ export class TriviumMemoryGraph {
     }
   }
 
-  async inspectDatabase(stableId, ledger, embeddingConfig, { sampleLimit = 25 } = {}) {
+  async inspectDatabase(stableId, ledger, embeddingConfig, { sampleLimit = 25, signal } = {}) {
     const { useVec, validDims, dim, namespace } = this.resolveProfileInfo(stableId, embeddingConfig);
     if (useVec && !validDims) {
       throw new Error('请先测试向量接口并确认有效维度');
@@ -1235,9 +1315,9 @@ export class TriviumMemoryGraph {
       syncMode: 'normal',
       loadTextIndex: true,
       autoBuildQuiver: true,
-    });
+    }).catch(err => { throw indexError(err, 'database'); });
     const stats = typeof db.stats === 'function'
-      ? await db.stats()
+      ? await retryReadOnlyRpc(() => db.stats(), { signal })
       : {
         namespace,
         dim,
@@ -1258,7 +1338,7 @@ export class TriviumMemoryGraph {
     const sampleNodes = [];
     if (typeof db.query === 'function') {
       try {
-        const res = await db.query('MATCH (n) RETURN n');
+        const res = await retryReadOnlyRpc(() => db.query('MATCH (n) RETURN n'), { signal });
         if (res?.type === 'query' && Array.isArray(res.rows)) {
           const allNodes = [];
           for (const row of res.rows) {
@@ -1281,6 +1361,7 @@ export class TriviumMemoryGraph {
           }
         }
       } catch {
+        signal?.throwIfAborted();
         // Optional inspection sample
       }
     }

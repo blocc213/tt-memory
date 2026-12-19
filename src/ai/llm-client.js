@@ -2,7 +2,7 @@
 // Supports OpenAI-compatible (DeepSeek/SiliconFlow/OpenRouter/OneAPI), Gemini, and Claude formats,
 // plus TauriTavern's native `/proxy/<url>` route to bypass browser CORS restrictions.
 
-import { getStContext } from '../host/tt-host.js';
+import { getStContext, indexError, isTransientRpcError } from '../host/tt-host.js';
 import { buildManualHideFingerprint } from '../core/hide-manager.js';
 import { normalizeMaxTokens, normalizeReasoningEffort } from '../core/state.js';
 
@@ -622,7 +622,8 @@ export async function embedTexts(texts, embeddingConfig, { batchSize = 32, signa
   const all = [];
   for (let i = 0; i < texts.length; i += batchSize) {
     const slice = texts.slice(i, i + batchSize);
-    const vecs = await embedSingleBatch(slice, embeddingConfig, { signal, timeoutMs });
+    const vecs = await embedSingleBatch(slice, embeddingConfig, { signal, timeoutMs })
+      .catch(err => { throw indexError(err, 'embedding'); });
     if (all.length && vecs.some((vec) => vec.length !== all[0].length)) throw new Error('向量接口跨批次维度不一致');
     all.push(...vecs);
   }
@@ -735,7 +736,13 @@ export function explainApiError(err, scopeLabel = '接口请求') {
   const status = Number(err?.httpStatus) || Number(raw.match(/\bHTTP\s+(\d{3})\b/)?.[1] || 0);
 
   let hint = '';
-  if (/endpoint_authorization_required/i.test(raw)) {
+  if (err?.errorSource === 'ledger-store') {
+    hint = `索引进度保存失败${isTransientRpcError(err) ? '（网络已中断）' : ''}，已写入的向量将在下次同步时自动核验复用。请勿刷新页面，以保留内存缓存`;
+  } else if (err?.errorSource === 'database') {
+    if (isTransientRpcError(err) || /CORS|Load failed/i.test(raw)) {
+      hint = '与 tt-server 的数据库连接中断（可能是网络波动或代理节点切换），无需修改向量接口设置；待网络稳定后点「补齐缺漏」即可断点续传';
+    }
+  } else if (/endpoint_authorization_required/i.test(raw)) {
     hint = 'TauriTavern 后端代理要求授权该接口域名，请重试并在浏览器确认弹窗中点「确定」放行，或取消勾选「通过 tt-server 代理请求」改用直连';
   } else if (status === 401 || status === 403 || /invalid.*api.*key|unauthorized|authentication|insufficient_quota|余额不足/i.test(raw)) {
     hint = '密钥 (API Key) 填写有误、已过期或账户额度不足，请检查密钥与余额';
@@ -747,7 +754,7 @@ export function explainApiError(err, scopeLabel = '接口请求') {
     hint = '上游中转站或模型服务器暂时繁忙/抽风 (5xx)，稍后点击重试或更换稳定节点即可';
   } else if (status === 400) {
     hint = '请求参数被上游拒绝 (400)，请确认「接口协议格式」(OpenAI/Gemini/Claude) 与所填地址匹配';
-  } else if (/Failed to fetch|NetworkError|CORS|Load failed/i.test(raw)) {
+  } else if (/Failed to fetch|NetworkError|ERR_NETWORK|CORS|Load failed/i.test(raw)) {
     hint = '网络连接失败或被浏览器跨域拦截，请勾选「走 tt-server 后端代理」并检查网络与地址拼写';
   } else if (/请求超时|timeout/i.test(raw)) {
     hint = '上游模型响应超时，建议后台小秘书改用响应更快的轻量模型（如 flash / deepseek-chat），或调小单批楼层数';
